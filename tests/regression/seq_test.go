@@ -3,9 +3,11 @@
 package regression
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"slices"
 	"strconv"
@@ -24,6 +26,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/types"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -914,6 +917,49 @@ func TestMigration_Guards(t *testing.T) {
 		require.NoError(t, reader.Rollback().Error)
 		assert.Equal(t, "body json", bodyType(t, db), "表结构须保持不变")
 		require.NoError(t, dbmq.NewAdminClient(db).MigrateToSeq(bg, true), "可以重新执行")
+	})
+
+	t.Run("持锁的主机断电", func(t *testing.T) {
+		t.Parallel()
+		db := newDB(t)
+		proxy, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer proxy.Close()
+		var lost atomic.Bool
+		other := openWith(t, db, func(cfg *mysqldriver.Config) {
+			target := cfg.Addr
+			cfg.Addr = proxy.Addr().String()
+			relay := func(dst, src net.Conn) {
+				buf := make([]byte, 64<<10)
+				for {
+					n, err := src.Read(buf)
+					if bytes.Contains(buf[:n], []byte("DO RELEASE_LOCK")) {
+						lost.Store(true)
+					}
+					if err != nil || lost.Load() {
+						return // 不断开连接，数据库无从得知
+					}
+					_, _ = dst.Write(buf[:n])
+				}
+			}
+			go func() {
+				for {
+					client, err := proxy.Accept()
+					if err != nil {
+						return
+					}
+					server, err := net.Dial("tcp", target)
+					if err != nil {
+						return
+					}
+					go relay(server, client)
+					go relay(client, server)
+				}
+			}()
+		})
+		go func() { _ = dbmq.NewAdminClient(other).InitDB() }()
+		require.Eventually(t, lost.Load, 20*time.Second, 5*time.Millisecond)
+		require.NoError(t, dbmq.NewAdminClient(db).InitDB(), "其他实例仍须能启动")
 	})
 
 	t.Run("并发执行", func(t *testing.T) {

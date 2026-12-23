@@ -187,6 +187,10 @@ internal/query/
 - 生产者只接受空消息体或合法 JSON（保证可以回滚到旧版）
 - 在 SQL 中使用 JSON 函数需先转换字符集并排除空消息体：`JSON_EXTRACT(CONVERT(payload USING utf8mb4), '$.x')`
 
+**修改 Topic**
+- 分区数创建后不能修改；只能通过 SQL 修改 `mq_topics` 的 `configs`（如保留时间）
+- 写入事务对 Topic 行持有共享锁，防止写入已删除的 Topic。生产者主机断电会遗留该锁，此时直接 UPDATE 会一直等待，并使该 Topic 的发送排在它后面：先执行 `SET SESSION innodb_lock_wait_timeout = 1`，失败时用 `information_schema.INNODB_TRX` 找出遗留的事务并 `KILL`
+
 **数据库连接**（`internal/interfaces/session.go`）
 - 所有入口（Producer、Consumer、Coordinator、AdminClient、API）都用 `interfaces.Plain` 处理使用方的 DB，屏蔽其 `PrepareStmt`（语句缓存随发送量增长）、`CreateBatchSize`（破坏批内 ID 的推算）、`DisableNestedTransaction`（重试前无法撤销失败的写入）配置
 - 会被其他实例等待的多语句事务用 `interfaces.Guarded` 开启，主机失联时锁在 15 秒后释放；能写成单条语句的优先写成单条
@@ -277,7 +281,8 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 - 拉取总是从已提交的位置开始，因此会再次投递未提交的消息。**不能只投递其后的新消息**：处理失败的消息会被后续提交越过
 - 分区有已投递未提交的消息时，其新消息不使 Poll 提前返回，要等提交（自动提交模式下为 Acknowledge）后或等满 `timeout`；否则每到一条新消息，全部未提交的消息都会重投一次
 - `timeout` 按累计计算：ctx 先到期的 Poll，其等待时间计入下一次，否则 ctx 期限不长于 `timeout` 时，未提交的消息永远不会重投
-- 单次拉取的消息体总量不超过 8MB（至少一条），否则大消息积压时，每次拉取都会超时
+- 单次拉取的消息体总量不超过 8MB（至少一条），超时后减半、成功后逐步恢复，否则大消息积压或网络慢时，每次拉取都会超时，消费永久停住
+- 各分区的位置用 `UNION ALL` 合并查询：扫描行数与逐个查询相同，服务端耗时更少。**不要改回逐分区查询**：往返次数随分区数增长，网络延迟高时同样会一直超时
 - 因此处理完一批就提交，延迟最低；定时提交时，新消息的延迟约为提交间隔
 - 新消息可能尚未编号，因此会短暂重试；仍未编号时每秒检查一次，直到等满 `timeout`
 

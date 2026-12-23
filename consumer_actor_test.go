@@ -2061,9 +2061,7 @@ func TestConsumer_PollLoop_RebalanceFetchesWithoutLongWait(t *testing.T) {
 	case messages := <-received:
 		require.Len(t, messages, 1)
 		assert.Equal(t, int64(43), messages[0].ID)
-	case err := <-errCh:
-		t.Fatalf("PollLoop 在 rebalance 恢复前退出: %v", err)
-	case <-time.After(3 * time.Second):
+	case <-time.After(3 * time.Second): // 不同时等待 errCh：收到消息后 PollLoop 随即退出，两者可能同时就绪
 		t.Fatal("PollLoop 未在 rebalance 后及时拉取积压消息")
 	}
 

@@ -26,6 +26,7 @@ const (
 	insertChunkSize = 100  // 单条 INSERT 的消息数
 	batchChunkSize  = 500  // 单条 INSERT 的批次数
 	idChunkSize     = 1000 // 单条 SQL 中 IN 列表的 ID 数
+	fetchChunkSize  = 100  // 单条 SQL 中查询的分区数
 )
 
 type mysqlRepo struct {
@@ -38,6 +39,8 @@ type mysqlRepo struct {
 	purgeLagging  bool
 	nextPurgeLook time.Time
 
+	fetchBytes atomic.Int64 // 当前一次拉取的消息体总字节数上限，见 maxFetchBytes
+
 	cleanupMu     sync.Mutex
 	cleanupResume map[types.PartitionInfo]int64 // 清理扫描的续扫位置，见 DeleteExpired
 }
@@ -46,6 +49,7 @@ type mysqlRepo struct {
 func New(db interfaces.DB) message.Repo {
 	r := &mysqlRepo{db: db, cleanupResume: make(map[types.PartitionInfo]int64)}
 	r.idIncrement.Store(1)
+	r.fetchBytes.Store(maxFetchBytes)
 	return r
 }
 
@@ -176,23 +180,30 @@ func (r *mysqlRepo) checkIsolation(ctx context.Context) error {
 	return nil
 }
 
-// maxFetchBytes 一次拉取的消息体总字节数上限。没有上限的话，积压大消息时每次都在 PollFetchTimeout 内传输不完，会永远无法消费
-const maxFetchBytes = 8 << 20
+// 一次拉取的消息体总字节数上限。没有上限的话，积压大消息时每次都在 PollFetchTimeout 内传输不完，会永远无法消费。
+// 网络或磁盘更慢时，超时后减半，成功后逐步恢复；至少拉取一条，因此总能前进
+const (
+	maxFetchBytes = 8 << 20
+	minFetchBytes = 1 << 10
+)
 
-func (r *mysqlRepo) FetchBatch(ctx context.Context, requests []message.FetchRequest) ([]*message.Message, error) {
+func (r *mysqlRepo) FetchBatch(ctx context.Context, requests []message.FetchRequest) (ret []*message.Message, err error) {
 	if err := r.checkIsolation(ctx); err != nil {
 		return nil, err
 	}
-	var ret []*message.Message
-	budget := int64(maxFetchBytes)
+	limit := r.fetchBytes.Load()
+	defer func() {
+		if err == nil {
+			r.fetchBytes.Store(min(limit+limit/4, maxFetchBytes))
+		} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			r.fetchBytes.Store(max(limit/2, minFetchBytes))
+		}
+	}()
+	budget := limit
 	for len(requests) > 0 {
-		pages := make([][]messageRef, len(requests))
-		for i, req := range requests {
-			refs, err := r.nextRefs(ctx, req)
-			if err != nil {
-				return nil, err
-			}
-			pages[i] = refs
+		pages, err := r.nextRefs(ctx, requests)
+		if err != nil {
+			return nil, err
 		}
 		taken := takeWithin(pages, budget)
 		var ids []int64
@@ -262,29 +273,54 @@ func takeWithin(pages [][]messageRef, budget int64) []int {
 	return taken
 }
 
-// nextRefs 返回分区中 AfterSeq 之后最多 Limit 条消息的位置，按 seq 升序
-func (r *mysqlRepo) nextRefs(ctx context.Context, req message.FetchRequest) ([]messageRef, error) {
-	var batches []BatchPO
-	err := r.db.WithContext(ctx).
-		Raw("SELECT `first_id`, `last_id`, `last_seq`, `size_bytes` FROM "+BatchPO{}.TableName()+" FORCE INDEX (`idx_consume`)"+
-			" WHERE `topic` = ? AND `partition` = ? AND `last_seq` > ? ORDER BY `last_seq` ASC LIMIT ?",
-			req.Topic, req.Partition, req.AfterSeq, req.Limit).
-		Scan(&batches).Error
-	if err != nil {
-		return nil, err
+// nextRefs 返回各分区 AfterSeq 之后最多 Limit 条消息的位置，按 seq 升序。
+// 合并多个分区的查询：各分支仍各自只读索引中的所需部分，数据库的工作量不变，但网络往返次数不再随分区数增长；
+// 逐个查询时，分区多且网络延迟高的消费者会一直超过 PollFetchTimeout，永远无法消费。
+func (r *mysqlRepo) nextRefs(ctx context.Context, requests []message.FetchRequest) ([][]messageRef, error) {
+	type row struct {
+		Idx     int `gorm:"column:idx"`
+		BatchPO `gorm:"embedded"`
 	}
+	batches := make([][]BatchPO, len(requests))
+	for start := 0; start < len(requests); start += fetchChunkSize {
+		chunk := requests[start:min(start+fetchChunkSize, len(requests))]
+		selects := make([]string, len(chunk))
+		var args []any
+		for i, req := range chunk {
+			selects[i] = "(SELECT ? AS idx, `first_id`, `last_id`, `last_seq`, `size_bytes` FROM " + BatchPO{}.TableName() + " FORCE INDEX (`idx_consume`)" +
+				" WHERE `topic` = ? AND `partition` = ? AND `last_seq` > ? ORDER BY `last_seq` ASC LIMIT ?)"
+			args = append(args, start+i, req.Topic, req.Partition, req.AfterSeq, req.Limit)
+		}
+		var rows []row
+		if err := r.db.WithContext(ctx).Raw(strings.Join(selects, " UNION ALL "), args...).Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			batches[row.Idx] = append(batches[row.Idx], row.BatchPO)
+		}
+	}
+	pages := make([][]messageRef, len(requests))
+	for i, req := range requests {
+		slices.SortFunc(batches[i], func(a, b BatchPO) int { return cmp.Compare(*a.LastSeq, *b.LastSeq) })
+		pages[i] = refsAfter(batches[i], req)
+	}
+	return pages, nil
+}
+
+// refsAfter 返回 batches（按 seq 升序）中 AfterSeq 之后最多 Limit 条消息的位置
+func refsAfter(batches []BatchPO, req message.FetchRequest) []messageRef {
 	var refs []messageRef
 	for _, b := range batches {
 		firstSeq := *b.LastSeq - (b.LastID - b.FirstID)
 		size := b.SizeBytes / (b.LastID - b.FirstID + 1) // 批次只记录总大小，取平均值
 		for seq := max(firstSeq, req.AfterSeq+1); seq <= *b.LastSeq; seq++ {
 			if len(refs) == req.Limit {
-				return refs, nil
+				return refs
 			}
 			refs = append(refs, messageRef{id: b.LastID - (*b.LastSeq - seq), seq: seq, size: size})
 		}
 	}
-	return refs, nil
+	return refs
 }
 
 // HasNew 只在最近的批次中查找未编号的批次。

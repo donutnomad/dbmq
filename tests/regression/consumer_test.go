@@ -4,6 +4,7 @@ package regression
 
 import (
 	"context"
+	"net"
 	"os"
 	"strings"
 	"testing"
@@ -17,16 +18,78 @@ import (
 	"gorm.io/gorm"
 )
 
-// openLoc 以指定时区连接 db 所在的库，模拟各服务 DSN 的 loc 不一致
-func openLoc(t *testing.T, db *gorm.DB, loc *time.Location) *gorm.DB {
+// openWith 以修改后的 DSN 配置连接 db 所在的库
+func openWith(t *testing.T, db *gorm.DB, edit func(*mysqldriver.Config)) *gorm.DB {
 	t.Helper()
 	cfg, err := mysqldriver.ParseDSN(os.Getenv(envMySQLDSN))
 	require.NoError(t, err)
-	cfg.DBName, cfg.ParseTime, cfg.Loc = dbName(t, db), true, loc
+	cfg.DBName, cfg.ParseTime, cfg.Loc = dbName(t, db), true, time.Local
+	edit(cfg)
 	other, err := gorm.Open(mysql.Open(cfg.FormatDSN()), &gorm.Config{Logger: db.Logger})
 	require.NoError(t, err)
 	t.Cleanup(func() { closeDB(other) })
 	return other
+}
+
+// openLoc 以指定时区连接 db 所在的库，模拟各服务 DSN 的 loc 不一致
+func openLoc(t *testing.T, db *gorm.DB, loc *time.Location) *gorm.DB {
+	t.Helper()
+	return openWith(t, db, func(cfg *mysqldriver.Config) { cfg.Loc = loc })
+}
+
+// openSlow 经模拟的慢速网络连接 db 所在的库：单向延迟 delay，每个连接每方向每秒 rate 字节
+func openSlow(t *testing.T, db *gorm.DB, delay time.Duration, rate int) *gorm.DB {
+	t.Helper()
+	proxy, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = proxy.Close() })
+	type packet struct {
+		at   time.Time
+		data []byte
+	}
+	pipe := func(dst, src net.Conn) {
+		packets := make(chan packet, 1024)
+		go func() {
+			defer dst.Close()
+			for p := range packets {
+				time.Sleep(time.Until(p.at))
+				_, _ = dst.Write(p.data)
+			}
+		}()
+		defer close(packets)
+		var idle time.Time // 链路空闲的时刻
+		for {
+			buf := make([]byte, 16<<10)
+			n, err := src.Read(buf)
+			if err != nil {
+				return
+			}
+			if now := time.Now(); idle.Before(now) {
+				idle = now
+			}
+			idle = idle.Add(time.Duration(n) * time.Second / time.Duration(rate))
+			packets <- packet{idle.Add(delay), buf[:n]}
+		}
+	}
+	return openWith(t, db, func(cfg *mysqldriver.Config) {
+		target := cfg.Addr
+		cfg.Addr = proxy.Addr().String()
+		go func() {
+			for {
+				client, err := proxy.Accept()
+				if err != nil {
+					return
+				}
+				server, err := net.Dial("tcp", target)
+				if err != nil {
+					_ = client.Close()
+					continue
+				}
+				go pipe(server, client)
+				go pipe(client, server)
+			}
+		}()
+	})
 }
 
 // ctx 的期限不长于 timeout 时，处理失败而未提交的消息仍须重新投递，其后的新消息也不能永远收不到。
@@ -145,4 +208,53 @@ func TestFetch_LimitedBySize(t *testing.T) {
 		require.LessOrEqual(t, size, 10<<20)
 	}
 	assert.Len(t, received, 24)
+}
+
+// 分区很多、网络延迟较高时，一次拉取的往返次数不得随分区数增长，否则每次都超时，永远无法消费。
+func TestFetch_ManyPartitionsHighLatency(t *testing.T) {
+	t.Parallel()
+	const partitions = 150
+	db := newDB(t)
+	createTopic(t, db, "t", partitions, nil)
+	send(t, newProducer(t, db), "t", 2*partitions)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: openSlow(t, db, 10*time.Millisecond, 100<<20), GroupID: "g", PollFetchTimeout: time.Second}, "t")
+	waitReady(t, c)
+	received := make(map[int64]bool)
+	for start := time.Now(); len(received) < 2*partitions && time.Since(start) < 20*time.Second; {
+		ms, err := c.Poll(bg, time.Second)
+		require.NoError(t, err)
+		for _, m := range ms {
+			received[m.ID] = true
+		}
+		c.Acknowledge(ms...)
+		require.NoError(t, c.CommitSync(bg))
+	}
+	assert.Len(t, received, 2*partitions)
+}
+
+// 网络很慢时，拉取超时后须自动减少单次的数据量，而不是以同样的量反复失败。
+func TestFetch_SlowNetwork(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	p := newProducer(t, db)
+	body := []byte(`"` + strings.Repeat("x", 200<<10) + `"`)
+	for range 40 {
+		_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: body})
+		require.NoError(t, err)
+	}
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: openSlow(t, db, 0, 2<<20), GroupID: "g", PollFetchTimeout: time.Second}, "t")
+	waitReady(t, c)
+	received := make(map[int64]bool)
+	for start := time.Now(); len(received) < 40 && time.Since(start) < 30*time.Second; {
+		ms, _ := c.Poll(bg, time.Second)
+		for _, m := range ms {
+			received[m.ID] = true
+		}
+		c.Acknowledge(ms...)
+		require.NoError(t, c.CommitSync(bg))
+	}
+	assert.Len(t, received, 40)
 }
