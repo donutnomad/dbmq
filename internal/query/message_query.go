@@ -3,8 +3,8 @@ package query
 import (
 	"context"
 	"errors"
-	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
 
 	"github.com/donutnomad/dbmq/internal/interfaces"
@@ -53,16 +53,20 @@ func (q *messageQueryMySQL) Search(ctx context.Context, req MessageSearchRequest
 		query = query.Where("(message_key LIKE ? OR `payload` LIKE ?)", "%"+req.Search+"%", "%"+req.Search+"%")
 	}
 
+	// 按关键字搜索需要读取全部消息体。限制时长：客户端断开后，数据库仍会继续执行。
+	// 两条语句合计不超过 Server 的 WriteTimeout（30 秒），否则客户端收不到错误信息
+	const maxTime = "/*+ MAX_EXECUTION_TIME(14000) */ "
+
 	// 统计总数
 	var total int64
-	if err := query.Model(&messagerepo.MessagePO{}).Count(&total).Error; err != nil {
-		return nil, err
+	if err := query.Session(&gorm.Session{}).Model(&messagerepo.MessagePO{}).Select(maxTime + "COUNT(*)").Scan(&total).Error; err != nil {
+		return nil, searchError(err)
 	}
 
 	// 查询消息
 	var messages []messagerepo.MessagePO
-	if err := query.Order("created_at DESC, id DESC").Offset(int(req.Offset)).Limit(limit).Find(&messages).Error; err != nil {
-		return nil, err
+	if err := query.Session(&gorm.Session{}).Select(maxTime + "*").Order("created_at DESC, id DESC").Offset(int(req.Offset)).Limit(limit).Find(&messages).Error; err != nil {
+		return nil, searchError(err)
 	}
 
 	// 转换为查询层 DTO
@@ -85,6 +89,14 @@ func (q *messageQueryMySQL) Search(ctx context.Context, req MessageSearchRequest
 	}, nil
 }
 
+func searchError(err error) error {
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 3024 {
+		return errors.New("search took too long, narrow it down by partition or time range")
+	}
+	return err
+}
+
 // GetByID 按消息主键 ID 查询单条消息，未找到返回 (nil, nil)
 func (q *messageQueryMySQL) GetByID(ctx context.Context, id int64) (*MessageRecord, error) {
 	var msg messagerepo.MessagePO
@@ -105,16 +117,4 @@ func (q *messageQueryMySQL) GetByID(ctx context.Context, id int64) (*MessageReco
 		Headers:    msg.Headers.Data(),
 		CreatedAt:  msg.CreatedAt,
 	}, nil
-}
-
-// ParseTime 解析 RFC3339 时间字符串
-func ParseTime(s string) *time.Time {
-	if s == "" {
-		return nil
-	}
-	t, err := time.Parse(time.RFC3339, s)
-	if err != nil {
-		return nil
-	}
-	return &t
 }

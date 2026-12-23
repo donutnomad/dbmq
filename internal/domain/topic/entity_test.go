@@ -1,6 +1,7 @@
 package topic
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -17,7 +18,9 @@ func TestRetention(t *testing.T) {
 		"毫秒":       {map[string]any{"retention_ms": 1500.0}, 1500 * time.Millisecond},
 		"小时":       {map[string]any{"retention_hours": 720.0}, 720 * time.Hour},
 		"毫秒优先":     {map[string]any{"retention_ms": 1000.0, "retention_hours": 1.0}, time.Second},
-		"非正数视为未配置": {map[string]any{"retention_ms": 0.0, "retention_hours": -1.0}, fallback},
+		"零视为未配置":   {map[string]any{"retention_ms": 0.0, "retention_hours": 0.0}, fallback},
+		"负数为永久保留":  {map[string]any{"retention_ms": -1.0}, math.MaxInt64},
+		"溢出时为永久保留": {map[string]any{"retention_hours": 1e9}, math.MaxInt64},
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Equal(t, tt.want, (&Topic{Configs: tt.configs}).Retention(fallback))

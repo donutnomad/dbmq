@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/spf13/cast"
 )
 
 // ================ swaggen ================
@@ -561,12 +560,12 @@ func (a *DBMQAPIWrap) GetTopicMessages(ctx *gin.Context) {
 // @Tags DBMQ
 // @Produce json
 // @Param topicName path string true "topicName"
-// @Param partitionId path integer true "partitionId"
+// @Param partitionId path string true "partitionId"
 // @Success 200 {object} PartitionStats
 // @Router /topics/{topicName}/partitions/{partitionId}/stats [get]
 func (a *DBMQAPIWrap) GetPartitionStats(ctx *gin.Context) {
 	topicName := ctx.Param("topicName")
-	partitionId := cast.ToUint(ctx.Param("partitionId"))
+	partitionId := ctx.Param("partitionId")
 	result, err := a.inner.GetPartitionStats(ctx.Request.Context(), topicName, partitionId)
 	onGinResponse[PartitionStats](ctx, result, err)
 }
@@ -875,11 +874,11 @@ func (a *ManualAssignmentAPIWrap) List(ctx *gin.Context) {
 // @Tags Manual-Assignment
 // @Accept json
 // @Produce json
-// @Param id path integer true "id"
+// @Param id path string true "id"
 // @Success 200 {object} MessageResp
 // @Router /manual-assignments/{id} [delete]
 func (a *ManualAssignmentAPIWrap) Delete(ctx *gin.Context) {
-	id := cast.ToInt64(ctx.Param("id"))
+	id := ctx.Param("id")
 	result, err := a.inner.Delete(ctx.Request.Context(), id)
 	onGinResponse[MessageResp](ctx, result, err)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/donutnomad/dbmq"
@@ -24,7 +25,7 @@ type DBMQAPI interface {
 	GetTopicMessages(ctx context.Context, topicName string, req GetTopicMessagesReq) (TopicMessagesResp, error)
 	// GetPartitionStats 获取分区统计信息
 	// @GET(/topics/{topicName}/partitions/{partitionId}/stats)
-	GetPartitionStats(ctx context.Context, topicName string, partitionId uint) (PartitionStats, error)
+	GetPartitionStats(ctx context.Context, topicName string, partitionId string) (PartitionStats, error)
 	// GetConsumerGroupExtended 获取消费组扩展信息
 	// @GET(/consumer-groups/{groupId}/extended)
 	GetConsumerGroupExtended(ctx context.Context, groupId string) (ConsumerGroupExtendedResp, error)
@@ -102,10 +103,31 @@ func (a *dbmqAPI) GetStats(ctx context.Context) (DBMQStatsResp, error) {
 	return buildStatsFromSummary(topicStats, consumerGroupCount, messageTableStats, uptime), nil
 }
 
+// parseTime 解析可选的 RFC3339 时间参数
+func parseTime(name, value string) (*time.Time, error) {
+	if value == "" {
+		return nil, nil
+	}
+	t, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return nil, badRequest("%s must be an RFC3339 time: %q", name, value)
+	}
+	return &t, nil
+}
+
 func (a *dbmqAPI) GetTopicMessages(ctx context.Context, topicName string, req GetTopicMessagesReq) (TopicMessagesResp, error) {
 	limit := req.Limit
 	if limit <= 0 || limit > 500 {
 		limit = 50
+	}
+
+	from, err := parseTime("from_time", req.FromTime)
+	if err != nil {
+		return TopicMessagesResp{}, err
+	}
+	to, err := parseTime("to_time", req.ToTime)
+	if err != nil {
+		return TopicMessagesResp{}, err
 	}
 
 	// 使用查询层搜索消息
@@ -114,8 +136,8 @@ func (a *dbmqAPI) GetTopicMessages(ctx context.Context, topicName string, req Ge
 		Offset:   req.Offset,
 		Limit:    limit,
 		Search:   req.Search,
-		FromTime: query.ParseTime(req.FromTime),
-		ToTime:   query.ParseTime(req.ToTime),
+		FromTime: from,
+		ToTime:   to,
 	}
 	if req.Partition != nil {
 		searchReq.Partition = req.Partition
@@ -158,9 +180,12 @@ func (a *dbmqAPI) GetTopicMessages(ctx context.Context, topicName string, req Ge
 	}, nil
 }
 
-func (a *dbmqAPI) GetPartitionStats(ctx context.Context, topicName string, partitionId uint) (PartitionStats, error) {
-	// 使用查询层获取分区统计信息
-	stats, err := a.deps.TopicQuery.GetPartitionStats(ctx, topicName, partitionId)
+func (a *dbmqAPI) GetPartitionStats(ctx context.Context, topicName string, partitionId string) (PartitionStats, error) {
+	partition, err := strconv.ParseUint(partitionId, 10, 32)
+	if err != nil {
+		return PartitionStats{}, badRequest("invalid partition: %q", partitionId)
+	}
+	stats, err := a.deps.TopicQuery.GetPartitionStats(ctx, topicName, uint(partition))
 	if err != nil {
 		return PartitionStats{}, err
 	}
@@ -283,7 +308,7 @@ func (a *dbmqAPI) GetConsumerGroupExtended(ctx context.Context, groupId string) 
 
 func (a *dbmqAPI) ResendMessages(ctx context.Context, req ResendMessagesReq) (ResendMessagesResp, error) {
 	if len(req.Messages) == 0 {
-		return ResendMessagesResp{}, fmt.Errorf("messages cannot be empty")
+		return ResendMessagesResp{}, badRequest("messages cannot be empty")
 	}
 
 	if a.deps.Producer == nil {

@@ -2,7 +2,9 @@ package dbmq
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,98 +47,171 @@ func (NoopWaiter) Wait(ctx context.Context, timeout time.Duration) <-chan struct
 // 使用普通的 PUBLISH/SUBSCRIBE，Redis Cluster 会把消息广播到所有节点，因此无论订阅在哪个节点都能收到。
 // 不使用 SPUBLISH/SSUBSCRIBE：一个消费者的多个分区位于不同 slot，而一条连接只能订阅同一节点上的分片频道；
 // 且需先探测 Redis 版本，探测失败时发布端与订阅端可能选用不同的命令，通知从此失效。
+//
+// 所有网络操作都在后台 goroutine 中进行：Subscribe 由消费者的主循环调用，Redis 不通时不能阻塞它，否则会耽误心跳。
+// 订阅生效前后到达的通知可能丢失，因此每次生效都会唤醒一次等待者，由其重新检查。
 type RedisNotifier struct {
 	redis   redis.UniversalClient
-	pubsub  *redis.PubSub
 	healthy atomic.Bool
 
 	mu       sync.Mutex
+	channels map[string]struct{} // 要订阅的频道
+	changed  chan struct{}       // channels 变化时关闭并重建
+	exited   chan struct{}       // 后台 goroutine 退出后关闭；未启动时为 nil
+
 	notifyCh chan NotifyMessage
 	waitCh   chan struct{} // 用于 Wait() 的 channel
 	done     chan struct{}
 	closed   atomic.Bool
 
-	forwarding chan struct{} // 转发 goroutine 退出后关闭；未启动时为 nil
-
-	// 用于跟踪最后活动时间
-	lastActivity atomic.Int64
+	uncommittedAt atomic.Int64 // 最近一次收到 notifyUncommitted 的时间（Unix 纳秒）
 }
+
+const (
+	// pubsubIdle 空闲多久后探测连接；探测后同样时间内仍无应答，则认为连接已失效
+	pubsubIdle = 3 * time.Second
+	// pubsubRetry 订阅失败或连接断开后的重连间隔
+	pubsubRetry = 500 * time.Millisecond
+	// notifierCloseTimeout Close 等待后台 goroutine 退出的时间上限。Redis 不通时，go-redis 可能长时间不返回
+	notifierCloseTimeout = time.Second
+)
 
 // NewRedisNotifier 创建一个新的 RedisNotifier
 func NewRedisNotifier(client redis.UniversalClient) *RedisNotifier {
-	n := &RedisNotifier{
+	return &RedisNotifier{
 		redis:    client,
+		channels: make(map[string]struct{}),
+		changed:  make(chan struct{}),
 		notifyCh: make(chan NotifyMessage, 100),
 		waitCh:   make(chan struct{}, 1),
 		done:     make(chan struct{}),
 	}
-	n.healthy.Store(false)
-	n.lastActivity.Store(time.Now().Unix())
-	return n
 }
 
-// Subscribe 订阅指定分区的通知
+// Subscribe 订阅指定分区的通知，在后台生效
 func (n *RedisNotifier) Subscribe(partitions []types.PartitionInfo) error {
-	if len(partitions) == 0 {
-		return nil
-	}
-
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
 	if n.closed.Load() {
 		return fmt.Errorf("notifier is closed")
 	}
-
-	// 如果 pubsub 未初始化，先初始化
-	if n.pubsub == nil {
-		n.pubsub = n.redis.Subscribe(context.Background())
-		n.healthy.Store(true)
-		n.lastActivity.Store(time.Now().Unix())
-
-		// 启动消息转发 goroutine
-		n.forwarding = make(chan struct{})
-		go n.forwardMessages(n.pubsub.Channel(), n.forwarding)
+	before := len(n.channels)
+	for _, c := range partitionToChannels(partitions) {
+		n.channels[c] = struct{}{}
 	}
-
-	channels := partitionToChannels(partitions)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	if err := n.pubsub.Subscribe(ctx, channels...); err != nil {
-		n.healthy.Store(false)
-		return fmt.Errorf("failed to subscribe: %w", err)
+	n.channelsChanged(before)
+	if n.exited == nil && len(n.channels) > 0 {
+		n.exited = make(chan struct{})
+		go n.run()
 	}
-
-	n.healthy.Store(true)
-	n.lastActivity.Store(time.Now().Unix())
 	return nil
 }
 
-// Unsubscribe 取消订阅指定分区的通知
+// Unsubscribe 取消订阅指定分区的通知，在后台生效
 func (n *RedisNotifier) Unsubscribe(partitions []types.PartitionInfo) error {
-	if len(partitions) == 0 {
-		return nil
-	}
-
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	if n.pubsub == nil || !n.healthy.Load() {
-		return nil
+	before := len(n.channels)
+	for _, c := range partitionToChannels(partitions) {
+		delete(n.channels, c)
 	}
-
-	channels := partitionToChannels(partitions)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	if err := n.pubsub.Unsubscribe(ctx, channels...); err != nil {
-		n.healthy.Store(false)
-		return fmt.Errorf("failed to unsubscribe: %w", err)
-	}
-
-	n.lastActivity.Store(time.Now().Unix())
+	n.channelsChanged(before)
 	return nil
+}
+
+// channelsChanged 频道数量与之前不同时唤醒后台 goroutine，调用时须持有 mu
+func (n *RedisNotifier) channelsChanged(before int) {
+	if len(n.channels) != before {
+		close(n.changed)
+		n.changed = make(chan struct{})
+	}
+}
+
+// run 按 channels 维持订阅，直到 Close
+func (n *RedisNotifier) run() {
+	defer close(n.exited)
+	defer close(n.notifyCh)
+	for {
+		n.mu.Lock()
+		channels, changed := lo.Keys(n.channels), n.changed
+		n.mu.Unlock()
+
+		var retry <-chan time.Time
+		if len(channels) > 0 {
+			n.receive(channels, changed)
+			n.healthy.Store(false)
+			retry = time.After(pubsubRetry)
+		}
+		select {
+		case <-n.done:
+			return
+		case <-changed:
+		case <-retry:
+		}
+	}
+}
+
+// receive 订阅频道并接收通知，直到连接失效、频道变化或 Close。
+// 不使用 go-redis 的 PubSub.Channel：它只在 PING 写入失败时重连，对端断电或挂起而连接未断开时会一直收不到通知。
+func (n *RedisNotifier) receive(channels []string, changed <-chan struct{}) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pubsub := n.redis.Subscribe(ctx, channels...)
+	stop := make(chan struct{})
+	go func() {
+		select {
+		case <-n.done:
+		case <-changed:
+		case <-stop:
+		}
+		cancel()
+		_ = pubsub.Close() // 使阻塞中的 Receive 返回
+	}()
+	defer close(stop)
+
+	confirmed, pinged := 0, false
+	for {
+		msg, err := pubsub.ReceiveTimeout(ctx, pubsubIdle)
+		if err != nil {
+			var netErr net.Error
+			if pinged || ctx.Err() != nil || !errors.As(err, &netErr) || !netErr.Timeout() || pubsub.Ping(ctx) != nil {
+				return
+			}
+			pinged = true
+			continue
+		}
+		pinged = false
+		switch m := msg.(type) {
+		case *redis.Subscription:
+			if confirmed++; confirmed == len(channels) {
+				n.healthy.Store(true)
+				n.wake()
+			}
+		case *redis.Message:
+			partition, err := channelToPartition(m.Channel)
+			if err != nil {
+				continue // 忽略无法解析的消息
+			}
+			if m.Payload == notifyUncommitted {
+				n.uncommittedAt.Store(time.Now().UnixNano())
+			}
+			select {
+			case n.notifyCh <- NotifyMessage{Partition: partition}:
+			default:
+				// channel 已满，丢弃消息
+			}
+			n.wake()
+		}
+	}
+}
+
+func (n *RedisNotifier) wake() {
+	select {
+	case n.waitCh <- struct{}{}:
+	default:
+	}
 }
 
 // ResetMerge 删除生产者侧的通知去重键，使下一条消息重新发布通知
@@ -159,29 +234,31 @@ func (n *RedisNotifier) NotifyCh() <-chan NotifyMessage {
 	return n.notifyCh
 }
 
+// UncommittedNotifiedAt 返回最近一次收到“消息已写入但事务尚未提交”通知的时间
+func (n *RedisNotifier) UncommittedNotifiedAt() time.Time {
+	return time.Unix(0, n.uncommittedAt.Load())
+}
+
 // Close 关闭 notifier
 func (n *RedisNotifier) Close() error {
 	if !n.closed.CompareAndSwap(false, true) {
 		return nil // 已经关闭
 	}
-
 	close(n.done)
 
 	n.mu.Lock()
-	defer n.mu.Unlock()
-
-	n.healthy.Store(false)
-
-	var err error
-	if n.pubsub != nil {
-		err = n.pubsub.Close()
-		n.pubsub = nil
+	exited := n.exited
+	n.mu.Unlock()
+	if exited == nil {
+		close(n.notifyCh)
+		return nil
 	}
-	if n.forwarding != nil {
-		<-n.forwarding // 转发 goroutine 可能正在写入 notifyCh，必须等它退出后才能关闭
+	select {
+	case <-exited:
+		return nil
+	case <-time.After(notifierCloseTimeout):
+		return errors.New("redis is not responding, the subscription will be closed in the background")
 	}
-	close(n.notifyCh)
-	return err
 }
 
 // IsHealthy 返回连接是否健康
@@ -215,43 +292,11 @@ func (n *RedisNotifier) Wait(ctx context.Context, timeout time.Duration) <-chan 
 	return ch
 }
 
-// forwardMessages 将 Redis 消息转发到 notifyCh 和 waitCh
-func (n *RedisNotifier) forwardMessages(ch <-chan *redis.Message, exited chan<- struct{}) {
-	defer close(exited)
-
-	for {
-		select {
-		case <-n.done:
-			return
-		case msg, ok := <-ch:
-			if !ok {
-				n.healthy.Store(false)
-				return
-			}
-
-			partition, err := channelToPartition(msg.Channel)
-			if err != nil {
-				continue // 忽略无法解析的消息
-			}
-
-			n.lastActivity.Store(time.Now().Unix())
-
-			// 发送到 notifyCh
-			select {
-			case n.notifyCh <- NotifyMessage{Partition: partition}:
-			default:
-				// channel 已满，丢弃消息
-			}
-
-			// 发送到 waitCh
-			select {
-			case n.waitCh <- struct{}{}:
-			default:
-				// channel 已满
-			}
-		}
-	}
-}
+// 通知的内容
+const (
+	notifyCommitted   = "new_message"
+	notifyUncommitted = "uncommitted" // 在使用方的事务中写入，提交后才可见
+)
 
 // notifyKeySlot 构造用于 Redis Cluster hash tag 的内容，使同一 topic/partition
 // 的状态键与通知频道 hash 到同一个 slot。go-redis 仅取 {} 内的内容计算 slot。

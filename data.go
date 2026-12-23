@@ -18,9 +18,9 @@ import (
 
 // TopicConfig Topic配置结构，模仿Kafka的TopicConfig
 type TopicConfig struct {
-	RetentionMs    *int64 `json:"retention_ms,omitempty"`    // 消息保留时间（毫秒）
-	RetentionHours *int   `json:"retention_hours,omitempty"` // 消息保留时间（小时）
-	CleanupPolicy  string `json:"cleanup_policy,omitempty"`  // 清理策略：delete或compact
+	RetentionMs    *int64 `json:"retention_ms,omitempty"`    // 消息保留时间（毫秒），优先于 RetentionHours。-1 表示永久保留；0 表示使用协调器的 DefaultRetentionAge
+	RetentionHours *int   `json:"retention_hours,omitempty"` // 消息保留时间（小时），-1 与 0 的含义同上
+	CleanupPolicy  string `json:"cleanup_policy,omitempty"`  // 清理策略，只支持 delete（默认）
 }
 
 // NewTopicRequest 创建Topic的请求结构
@@ -46,7 +46,7 @@ type CreateTopicsResult struct {
 // 包含数据库连接、Redis连接和通知相关配置
 type ProducerConfig struct {
 	NotificationEnabled  bool                  // 启用Redis实时通知优化. 这是一个"即发即忘"的操作，失败不影响消息发送
-	NotificationStateTTL time.Duration         // 设置Redis中通知状态键的过期时间, 默认60秒
+	NotificationStateTTL time.Duration         // 设置Redis中通知状态键的过期时间, 默认60秒, 精度为毫秒
 	TopicMetadataTTL     time.Duration         // Topic 元数据缓存存活时间，默认30秒
 	DB                   repo.DB               // 数据库连接，用于消息持久化
 	Redis                redis.UniversalClient // Redis连接，用于实时通知（可选）
@@ -69,9 +69,9 @@ func (c ProducerConfig) GetTopicMetadataTTL() time.Duration {
 // ProducerMessage 生产者发送的消息结构（重复定义，为了保持兼容性）
 type ProducerMessage struct {
 	Topic   string            // 目标Topic名称
-	Key     string            // 消息Key，用于分区路由
+	Key     string            // 消息Key，用于分区路由，最长255个字符，必须是合法的 UTF-8
 	Value   []byte            // 消息内容，必须是合法的 JSON 或为空；原样投递给消费者
-	Headers map[string]string // 消息头，键值对格式；发送时不会被修改
+	Headers map[string]string // 消息头，键值对格式，非法的 UTF-8 字节会被替换；发送时不会被修改
 }
 
 // SendResult 消息发送后返回的结果（重复定义，为了保持兼容性）
@@ -88,6 +88,8 @@ const (
 	// ConsumeFromEarliest 从最早的消息开始消费（偏移量0）
 	ConsumeFromEarliest ConsumeStrategy = iota
 	// ConsumeFromLatest 从最新的消息开始消费（跳过历史消息）
+	// 起点是消费组首次分到该分区时的最新位置，订阅之后、分到分区之前（默认配置下最长约 13 秒）的消息也会跳过，
+	// 包括订阅之后才创建的 Topic；不能接受时使用 ConsumeFromEarliest
 	ConsumeFromLatest
 )
 
@@ -109,13 +111,13 @@ type ConsumerConfig struct {
 	DB                        repo.DB               // 数据库连接，用于消息拉取和偏移量提交
 	Redis                     redis.UniversalClient // Redis连接，用于实时通知（可选）
 	GroupID                   string                // 消费组ID，同一消费组内的消费者共同消费Topic
-	ClientID                  string                // 用户自定义的稳定标识，为空则自动生成 {hostname}:{mac地址}
+	ClientID                  string                // 用户自定义的稳定标识，组内必须唯一：相同的 ClientID 会被视为同一个消费者，各自消费全部分区。为空则自动生成
 	NotificationEnabled       bool                  // 是否启用Redis实时通知优化
 	HeartbeatInterval         time.Duration         // 心跳间隔，用于向协调器报告存活状态
 	HeartbeatOperationTimeout time.Duration         // 单次心跳数据库操作的超时时间
 	Topics                    []string              // 要订阅的Topic列表
-	PollFetchLimit            int                   // 每次Poll操作从单个分区最多拉取的消息数
-	PollFetchTimeout          time.Duration         // Poll操作中数据库查询的超时时间
+	PollFetchLimit            int                   // 每次Poll操作从单个分区最多拉取的消息数，一次拉取的总字节数另有上限（见 message.Repo.FetchBatch）
+	PollFetchTimeout          time.Duration         // Poll操作中数据库查询的超时时间，默认5秒；须足以传输最大的单条消息
 	ConsumeStrategy           ConsumeStrategy       // 消费策略，决定消费者首次注册时从哪里开始消费
 
 	// 自动提交相关配置

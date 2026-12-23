@@ -2,6 +2,8 @@ package dbmq
 
 import (
 	"context"
+	"errors"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -12,32 +14,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// 关闭时恰有通知到达，不得向已关闭的 channel 写入（会使整个进程崩溃）。
-func TestRedisNotifier_CloseWhileForwarding(t *testing.T) {
-	ch := make(chan *redis.Message)
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	for range 4 {
-		wg.Go(func() {
-			for {
-				select {
-				case ch <- &redis.Message{Channel: notifyChannel("t", 0)}:
-				case <-stop:
-					return
-				}
-			}
-		})
-	}
-	for range 5000 {
-		n := NewRedisNotifier(nil)
-		n.forwarding = make(chan struct{})
-		go n.forwardMessages(ch, n.forwarding)
-		<-n.notifyCh // 转发已开始
-		require.NoError(t, n.Close())
-		require.NoError(t, n.Close())
-	}
-	close(stop)
-	wg.Wait()
+// Redis 主机不通时，订阅与取消订阅不得阻塞消费者的主循环（会耽误心跳），关闭只等待有限的时间。
+func TestRedisNotifier_Unreachable(t *testing.T) {
+	hang := make(chan struct{})
+	client := redis.NewClient(&redis.Options{Dialer: func(context.Context, string, string) (net.Conn, error) {
+		<-hang
+		return nil, errors.New("unreachable")
+	}})
+	defer client.Close()
+	defer close(hang)
+
+	n := NewRedisNotifier(client)
+	start := time.Now()
+	require.NoError(t, n.Subscribe([]types.PartitionInfo{{Topic: "t", Partition: 0}, {Topic: "t", Partition: 1}}))
+	require.NoError(t, n.Unsubscribe([]types.PartitionInfo{{Topic: "t", Partition: 0}}))
+	assert.Less(t, time.Since(start), 100*time.Millisecond)
+	assert.False(t, n.IsHealthy())
+	assert.Error(t, n.Close())
+	assert.Less(t, time.Since(start), notifierCloseTimeout+time.Second)
+	require.NoError(t, n.Close())
+	assert.Error(t, n.Subscribe([]types.PartitionInfo{{Topic: "t", Partition: 0}}))
 	require.NoError(t, NewRedisNotifier(nil).Close(), "从未订阅也能关闭")
 }
 

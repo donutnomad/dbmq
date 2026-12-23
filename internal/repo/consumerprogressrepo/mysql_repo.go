@@ -9,8 +9,11 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
+	"github.com/donutnomad/dbmq/internal/domain/topic"
 	"github.com/donutnomad/dbmq/internal/interfaces"
+	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/types"
+	"gorm.io/gorm"
 )
 
 type mysqlRepo struct {
@@ -117,31 +120,56 @@ func (r *mysqlRepo) CommitWithSubscriptionRegistration(ctx context.Context, grou
 	})
 }
 
-type lowWatermark struct {
-	Topic              string `gorm:"column:topic"`
-	Partition          uint   `gorm:"column:partition"`
-	LowWatermarkOffset int64  `gorm:"column:low_watermark"`
-}
+func (r *mysqlRepo) GetLowWatermarks(ctx context.Context, topics []*topic.Topic) (map[types.PartitionInfo]int64, error) {
+	db := r.db.WithContext(ctx)
+	online := db.Model(&heartbeatrepo.HeartbeatPO{}).Where("`offline` = FALSE")
 
-func (r *mysqlRepo) GetLowWatermarks(ctx context.Context) (map[types.PartitionInfo]int64, error) {
-	var results []lowWatermark
-	sql := `SELECT p.topic, p.` + "`partition`" + `, MIN(p.last_consumed_seq) as low_watermark
-		FROM mq_consumer_group_progress p
-		INNER JOIN (
-			SELECT DISTINCT group_id FROM mq_consumer_heartbeats WHERE offline = FALSE
-		) h ON p.group_id = h.group_id
-		GROUP BY p.topic, p.` + "`partition`"
-	err := r.db.WithContext(ctx).Raw(sql).Scan(&results).Error
-	if err != nil {
+	var members []heartbeatrepo.HeartbeatPO
+	if err := online.Session(&gorm.Session{}).Select("group_id", "subscribed_topics").Find(&members).Error; err != nil {
+		return nil, err
+	}
+	var rows []ProgressPO
+	if err := db.Select("group_id", "topic", "`partition`", "last_consumed_seq").
+		Where("`group_id` IN (?)", online.Session(&gorm.Session{}).Select("group_id")).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 
-	watermarks := make(map[types.PartitionInfo]int64, len(results))
-	for _, res := range results {
-		p := types.PartitionInfo{Topic: res.Topic, Partition: res.Partition}
-		watermarks[p] = res.LowWatermarkOffset
+	// 数据库比较消费组与 Topic 时不区分大小写，此处保持一致
+	type key struct {
+		group, topic string
+		partition    uint
+	}
+	progress := make(map[key]int64, len(rows))
+	for _, p := range rows {
+		progress[key{strings.ToLower(p.GroupID), strings.ToLower(p.Topic), p.Partition}] = p.LastConsumedSeq
+	}
+	subscribers := make(map[string]map[string]bool) // Topic -> 消费组
+	for _, m := range members {
+		for _, name := range m.SubscribedTopics {
+			name = strings.ToLower(name)
+			if subscribers[name] == nil {
+				subscribers[name] = make(map[string]bool)
+			}
+			subscribers[name][strings.ToLower(m.GroupID)] = true
+		}
 	}
 
+	watermarks := make(map[types.PartitionInfo]int64)
+	for _, t := range topics {
+		name := strings.ToLower(t.Name)
+		for group := range subscribers[name] {
+			for i := range t.PartitionCount {
+				seq, ok := progress[key{group, name, i}]
+				if !ok {
+					seq = -1
+				}
+				p := types.PartitionInfo{Topic: t.Name, Partition: i}
+				if low, ok := watermarks[p]; !ok || seq < low {
+					watermarks[p] = seq
+				}
+			}
+		}
+	}
 	return watermarks, nil
 }
 

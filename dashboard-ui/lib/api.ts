@@ -64,7 +64,7 @@ export class DBMQAPIClient {
 
   // 获取单个Topic信息
   static async getTopic(topicName: string): Promise<TopicMetrics> {
-    const response = await apiClient.get<APIResponse<TopicMetrics>>(`/topics/${topicName}`);
+    const response = await apiClient.get<APIResponse<TopicMetrics>>(`/topics/${encodeURIComponent(topicName)}`);
     if (response.data.success && response.data.data) {
       return response.data.data;
     }
@@ -81,7 +81,7 @@ export class DBMQAPIClient {
 
   // 删除Topic
   static async deleteTopic(topicName: string): Promise<void> {
-    const response = await apiClient.delete<APIResponse>(`/topics/${topicName}`);
+    const response = await apiClient.delete<APIResponse>(`/topics/${encodeURIComponent(topicName)}`);
     if (!response.data.success) {
       throw new Error(response.data.error || 'Failed to delete topic');
     }
@@ -108,7 +108,7 @@ export class DBMQAPIClient {
   // 获取消费指定 Topic 的消费组
   static async getTopicConsumerGroups(topicName: string): Promise<ConsumerGroupMetrics[]> {
     const response = await apiClient.get<APIResponse<ConsumerGroupMetrics[]>>(
-      `/topics/${topicName}/consumer-groups`
+      `/topics/${encodeURIComponent(topicName)}/consumer-groups`
     );
     if (response.data.success && response.data.data) {
       return response.data.data;
@@ -120,7 +120,7 @@ export class DBMQAPIClient {
   static async getConsumerGroup(groupId: string): Promise<ConsumerGroupMetrics> {
     try {
       // 获取基本信息
-      const response = await apiClient.get<APIResponse<ConsumerGroupMetrics>>(`/consumer-groups/${groupId}`);
+      const response = await apiClient.get<APIResponse<ConsumerGroupMetrics>>(`/consumer-groups/${encodeURIComponent(groupId)}`);
       if (!response.data.success || !response.data.data) {
         throw new Error(response.data.error || 'Failed to fetch consumer group');
       }
@@ -129,7 +129,7 @@ export class DBMQAPIClient {
 
       // 获取扩展信息（如果有）
       try {
-        const extendedResponse = await apiClient.get<APIResponse<any>>(`/consumer-groups/${groupId}/extended`);
+        const extendedResponse = await apiClient.get<APIResponse<any>>(`/consumer-groups/${encodeURIComponent(groupId)}/extended`);
         if (extendedResponse.data.success && extendedResponse.data.data) {
           Object.assign(groupData, extendedResponse.data.data);
         }
@@ -186,7 +186,7 @@ export class DBMQAPIClient {
     }
 
     const response = await apiClient.get<APIResponse<{ messages: Message[]; total: number }>>(
-      `/topics/${topicName}/messages?${searchParams.toString()}`
+      `/topics/${encodeURIComponent(topicName)}/messages?${searchParams.toString()}`
     );
     if (response.data.success && response.data.data) {
       return response.data.data;
@@ -215,7 +215,7 @@ export class DBMQAPIClient {
   // 获取分区统计信息
   static async getPartitionStats(topicName: string, partitionId: number): Promise<PartitionStats> {
     const response = await apiClient.get<APIResponse<PartitionStats>>(
-      `/topics/${topicName}/partitions/${partitionId}/stats`
+      `/topics/${encodeURIComponent(topicName)}/partitions/${partitionId}/stats`
     );
     if (response.data.success && response.data.data) {
       return response.data.data;
@@ -280,7 +280,7 @@ export class DBMQAPIClient {
 
   // 获取集群指标
   static async getClusterMetrics(clusterId: string): Promise<ClusterMetricsDetail> {
-    const response = await apiClient.get<APIResponse<ClusterMetricsDetail>>(`/clusters/${clusterId}/metrics`);
+    const response = await apiClient.get<APIResponse<ClusterMetricsDetail>>(`/clusters/${encodeURIComponent(clusterId)}/metrics`);
     if (response.data.success && response.data.data) {
       return response.data.data;
     }
@@ -289,7 +289,7 @@ export class DBMQAPIClient {
 
   // 获取 Broker 列表
   static async getClusterBrokers(clusterId: string): Promise<BrokerInfo[]> {
-    const response = await apiClient.get<APIResponse<BrokerInfo[]>>(`/clusters/${clusterId}/brokers`);
+    const response = await apiClient.get<APIResponse<BrokerInfo[]>>(`/clusters/${encodeURIComponent(clusterId)}/brokers`);
     if (response.data.success && response.data.data) {
       return response.data.data;
     }
@@ -307,7 +307,7 @@ export class DBMQAPIClient {
 
   // 获取 Topic 指标
   static async getTopicMetrics(topicName: string): Promise<TopicMetrics> {
-    const response = await apiClient.get<APIResponse<TopicMetrics>>(`/topics/${topicName}/metrics`);
+    const response = await apiClient.get<APIResponse<TopicMetrics>>(`/topics/${encodeURIComponent(topicName)}/metrics`);
     if (response.data.success && response.data.data) {
       return response.data.data;
     }

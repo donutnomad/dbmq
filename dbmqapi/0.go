@@ -2,6 +2,8 @@ package dbmqapi
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/donutnomad/dbmq"
@@ -11,7 +13,9 @@ import (
 	"github.com/donutnomad/dbmq/internal/domain/manualassignment"
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/query"
+	"github.com/donutnomad/dbmq/internal/repo/manualassignmentrepo"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 //go:generate go tool gogen ./...
@@ -24,7 +28,7 @@ type Deps struct {
 	ClusterQuery  query.ClusterQuery
 
 	AdminClient          *dbmq.AdminClient
-	Producer             *dbmq.Producer // 用于重发消息
+	Producer             *dbmq.Producer // 用于重发消息。没有 Redis，不发送通知：空闲的消费者最长在一次 Poll 的 timeout 后收到
 	ManualAssignmentRepo manualassignment.Repo
 	ConsumerGroupRepo    consumergroup.Repo
 	HeartbeatRepo        heartbeat.Repo
@@ -61,10 +65,37 @@ func onGinBind(c *gin.Context, val any, typ string) bool {
 	return true
 }
 
+// apiError 由请求方造成的错误，以指定的状态码返回；其他错误一律返回 500
+type apiError struct {
+	status int
+	msg    string
+}
+
+func (e *apiError) Error() string { return e.msg }
+
+func badRequest(format string, args ...any) error {
+	return &apiError{http.StatusBadRequest, fmt.Sprintf(format, args...)}
+}
+
+func notFound(format string, args ...any) error {
+	return &apiError{http.StatusNotFound, fmt.Sprintf(format, args...)}
+}
+
+func conflict(format string, args ...any) error {
+	return &apiError{http.StatusConflict, fmt.Sprintf(format, args...)}
+}
+
 // onGinResponse 响应处理
 func onGinResponse[T any](c *gin.Context, data T, err error) {
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+		status := http.StatusInternalServerError
+		var apiErr *apiError
+		if errors.As(err, &apiErr) {
+			status = apiErr.status
+		} else if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, manualassignmentrepo.ErrNotFound) {
+			status = http.StatusNotFound
+		}
+		c.JSON(status, gin.H{"success": false, "error": err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": data})

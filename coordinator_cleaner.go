@@ -53,7 +53,7 @@ func (c *cleanerTask) clean(ctx context.Context) {
 	}
 
 	// 2. Calculate global low watermark for all consumed partitions
-	watermarks, err := c.progressRepo.GetLowWatermarks(ctx)
+	watermarks, err := c.progressRepo.GetLowWatermarks(ctx, allTopics)
 	if err != nil {
 		log.Error("Cleanup failed to get low watermarks", "error", err)
 		return
@@ -92,7 +92,6 @@ func (c *cleanerTask) cleanHeartbeats(ctx context.Context, log *slog.Logger) {
 	const cleanupBatchSize = 500
 
 	startTime := time.Now()
-	before := time.Now().Add(-c.cfg.HeartbeatRetentionAge)
 
 	var totalDeleted int64
 	for {
@@ -101,7 +100,7 @@ func (c *cleanerTask) cleanHeartbeats(ctx context.Context, log *slog.Logger) {
 			break
 		}
 
-		deletedCount, err := c.heartbeatRepo.DeleteExpired(ctx, before, cleanupBatchSize)
+		deletedCount, err := c.heartbeatRepo.DeleteExpired(ctx, c.cfg.HeartbeatRetentionAge, cleanupBatchSize)
 		if err != nil {
 			log.Error("Failed to clean expired heartbeats", "error", err)
 			break

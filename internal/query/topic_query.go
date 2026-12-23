@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
@@ -33,6 +36,11 @@ type TopicQuery interface {
 // topicQueryMySQL Topic 查询 MySQL 实现
 type topicQueryMySQL struct {
 	db interfaces.DB
+
+	// 各 Topic 统计的缓存，键为小写的 Topic 名，见 topicTotals
+	totalsMu     sync.Mutex
+	totals       map[string]TopicStats
+	totalsExpire time.Time
 }
 
 // NewTopicQuery 创建 Topic 查询实例
@@ -161,11 +169,19 @@ func (q *topicQueryMySQL) GetAllTopicsMetrics(ctx context.Context) ([]TopicMetri
 		return nil, nil
 	}
 
+	totals, err := q.topicTotals(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get topic stats: %w", err)
+	}
+
 	metricsSlice := make([]TopicMetrics, 0, len(topics))
 	for _, t := range topics {
 		metrics := TopicMetrics{
 			TopicName:      t.TopicName,
 			PartitionCount: int(t.PartitionCount),
+			MessageCount:   totals[strings.ToLower(t.TopicName)].TotalMessages,
+			SizeBytes:      totals[strings.ToLower(t.TopicName)].TotalSize,
+			LatestOffset:   totals[strings.ToLower(t.TopicName)].LatestOffset,
 			CreatedAt:      t.CreatedAt,
 			Config:         make(map[string]string),
 		}
@@ -189,6 +205,32 @@ func (q *topicQueryMySQL) GetAllTopicsMetrics(ctx context.Context) ([]TopicMetri
 	}
 
 	return metricsSlice, nil
+}
+
+// topicTotals 返回各 Topic 的消息总数与大小（不含分区明细），键为小写的 Topic 名。
+// 需要扫描整个批次表，而仪表板每隔几秒刷新一次，因此缓存结果，使其最多占用约 2% 的时间
+func (q *topicQueryMySQL) topicTotals(ctx context.Context) (map[string]TopicStats, error) {
+	q.totalsMu.Lock()
+	defer q.totalsMu.Unlock()
+	if time.Now().Before(q.totalsExpire) {
+		return q.totals, nil
+	}
+	start := time.Now()
+	batches, err := loadBatchStats(q.db.WithContext(ctx), "")
+	if err != nil {
+		return nil, err
+	}
+	totals := make(map[string]TopicStats)
+	for _, row := range batches.exact {
+		name := strings.ToLower(row.Topic)
+		t := totals[name]
+		t.TotalMessages += row.MessageCount
+		t.TotalSize += row.SizeBytes
+		t.LatestOffset = max(t.LatestOffset, row.LastSeq)
+		totals[name] = t
+	}
+	q.totals, q.totalsExpire = totals, time.Now().Add(50*time.Since(start))
+	return totals, nil
 }
 
 func (q *topicQueryMySQL) GetAllTopicPartitionStats(ctx context.Context) (map[string][]PartitionStats, error) {

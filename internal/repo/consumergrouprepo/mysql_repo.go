@@ -41,7 +41,7 @@ func (r *mysqlRepo) GetGeneration(ctx context.Context, groupID string) (*consume
 }
 
 func (r *mysqlRepo) IncrementGenerationID(ctx context.Context, groupID string) (uint, error) {
-	return r.incrementGenerationID(ctx, r.db, groupID)
+	return r.incrementGenerationID(ctx, interfaces.Guarded(r.db), groupID)
 }
 
 func (r *mysqlRepo) incrementGenerationID(ctx context.Context, db interfaces.DB, groupID string) (uint, error) {
@@ -99,18 +99,17 @@ func (r *mysqlRepo) IncrementAndUpdateAssignments(ctx context.Context, groupID s
 			updates := map[string]any{
 				"generation_id":       newGenerationID,
 				"assigned_partitions": datatypes.NewJSONSlice(hbPartitions),
-				"offline":             false,
-				"offline_at":          gorm.Expr("NULL"),
 			}
 			result := tx.Model(&heartbeatrepo.HeartbeatPO{}).
 				Where("`group_id` = ?", groupID).
 				Where("`consumer_id` = ?", consumerID).
+				Where("`offline` = FALSE"). // 读取成员之后可能已正常下线，此时放弃本次分配，由下一轮重新计算
 				Updates(updates)
 			if result.Error != nil {
 				return fmt.Errorf("failed to update assignment for consumer %s: %w", consumerID, result.Error)
 			}
 			if result.RowsAffected == 0 {
-				return fmt.Errorf("consumer %s not found in group %s", consumerID, groupID)
+				return fmt.Errorf("consumer %s of group %s is offline or not found", consumerID, groupID)
 			}
 		}
 
@@ -137,7 +136,7 @@ func (r *mysqlRepo) FindAllActiveGroups(ctx context.Context, timeout time.Durati
 	var groupIDs []string
 	err := r.db.WithContext(ctx).
 		Model(&heartbeatrepo.HeartbeatPO{}).
-		Where("`last_heartbeat` > ?", time.Now().Add(-timeout)).
+		Where("`last_heartbeat` > NOW(3) - INTERVAL ? MICROSECOND", timeout.Microseconds()).
 		Distinct("`group_id`").
 		Pluck("`group_id`", &groupIDs).Error
 	return groupIDs, err
@@ -151,7 +150,7 @@ func (r *mysqlRepo) FindAllGroups(ctx context.Context) ([]string, error) {
 }
 
 func (r *mysqlRepo) Delete(ctx context.Context, groupID string) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return interfaces.Guarded(r.db).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := heartbeatrepo.New(tx).DeleteByGroup(ctx, groupID); err != nil {
 			return err
 		}

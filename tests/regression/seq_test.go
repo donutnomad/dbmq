@@ -804,6 +804,16 @@ func TestMigration_Body(t *testing.T) {
 	assert.True(t, tableExists(t, db, "mq_consumer_group_progress"))
 	assert.Equal(t, append(slices.Clone(legacy), number, "", "1e400"), bodies(t, db))
 	require.NoError(t, db.Exec("DELETE FROM mq_messages WHERE id = ?", bad.Offset).Error)
+	for _, body := range []string{
+		`{"` + strings.Repeat("k", 65536) + `":1}`,          // 键过长，只在存储时才报错
+		strings.Repeat("[", 101) + strings.Repeat("]", 101), // 嵌套过深
+	} {
+		bad, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(body)})
+		require.NoError(t, err)
+		send(t, p, "t", 2)
+		require.ErrorContains(t, admin.RollbackFromSeq(bg, false), fmt.Sprintf("[%d]", bad.Offset))
+		require.NoError(t, db.Exec("DELETE FROM mq_messages WHERE id >= ?", bad.Offset).Error)
+	}
 
 	require.NoError(t, admin.RollbackFromSeq(bg, false))
 	// 大整数被 MySQL 转为 double，末位的写法因平台而异
@@ -867,6 +877,43 @@ func TestMigration_Guards(t *testing.T) {
 		close(stop)
 		<-stopped
 		require.NoError(t, admin.MigrateToSeq(bg, false), "消费者全部停止后应允许迁移")
+	})
+
+	t.Run("拒绝运行中的协调器", func(t *testing.T) {
+		t.Parallel()
+		db := newLegacyDB(t, 3, 0)
+		admin := dbmq.NewAdminClient(db)
+		renew := func() {
+			assert.NoError(t, db.Exec("REPLACE INTO mq_coordinator_leader_lock (lock_name, leader_ip, expire_time) VALUES ('l', '', NOW(3) + INTERVAL 10 SECOND)").Error)
+		}
+		renew()
+		renewed := time.AfterFunc(5*time.Second, renew)
+		defer renewed.Stop()
+		require.ErrorContains(t, admin.MigrateToSeq(bg, false), "仍有协调器在运行")
+		require.NoError(t, admin.MigrateToSeq(bg, false), "协调器停止后应允许迁移")
+	})
+
+	t.Run("中断后数据库不再继续执行", func(t *testing.T) {
+		t.Parallel()
+		db := newLegacyDB(t, 3, 0)
+		reader := db.Begin() // 长查询占用表，使改表语句一直等待
+		defer reader.Rollback()
+		require.NoError(t, reader.Exec("SELECT COUNT(*) FROM mq_messages").Error)
+		altering := func() (n int64) {
+			require.NoError(t, db.Raw("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE DB = DATABASE() AND INFO LIKE 'ALTER TABLE%'").Scan(&n).Error)
+			return n
+		}
+		ctx, cancel := context.WithCancel(bg)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- dbmq.NewAdminClient(db).MigrateToSeq(ctx, true) }()
+		require.Eventually(t, func() bool { return altering() == 1 }, 10*time.Second, 20*time.Millisecond)
+		cancel()
+		require.Error(t, <-done)
+		require.Eventually(t, func() bool { return altering() == 0 }, 5*time.Second, 20*time.Millisecond)
+		require.NoError(t, reader.Rollback().Error)
+		assert.Equal(t, "body json", bodyType(t, db), "表结构须保持不变")
+		require.NoError(t, dbmq.NewAdminClient(db).MigrateToSeq(bg, true), "可以重新执行")
 	})
 
 	t.Run("并发执行", func(t *testing.T) {

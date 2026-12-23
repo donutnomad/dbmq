@@ -9,8 +9,14 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// EmbeddedDashboardPath 内嵌的前端按此路径构建，静态资源使用该路径下的绝对地址。
+// 挂载到其他路径时，需以该路径作为 DASHBOARD_BASE_PATH 重新构建（见 build-single-html.sh）
+const EmbeddedDashboardPath = "/console/dbmq/ui"
+
+// RegisterAPIs 把接口与前端挂载到已有的路由上。
+// 前端从 dashboardPath 的父路径推导接口地址：dashboardPath 为 /x/ui 时，apiPath 必须为 /x/api
 func RegisterAPIs(routes gin.IRouter, dashboardPath, apiPath, accessToken string, db interfaces.DB, preHandlers ...gin.HandlerFunc) {
-	registerAPIs(routes, dashboardPath, apiPath, accessToken, newDeps(db), preHandlers...)
+	registerAPIs(routes, dashboardPath, []string{apiPath}, accessToken, newDeps(db), preHandlers...)
 }
 
 type name interface {
@@ -26,20 +32,26 @@ func (w *wrapperBasePath) BasePath() string {
 	return w.basePath
 }
 
-func registerAPIs(routes gin.IRouter, dashboardPath, apiPath, accessToken string, deps *Deps, preHandlers ...gin.HandlerFunc) {
+func registerAPIs(routes gin.IRouter, dashboardPath string, apiPaths []string, accessToken string, deps *Deps, preHandlers ...gin.HandlerFunc) {
 	if accessToken != "" {
 		preHandlers = append(preHandlers, accessTokenMiddleware(accessToken))
 	}
 
 	// Dashboard UI（不需要 token，认证由前端 AuthGuard 通过 API 请求判断）
-	dashPath := dashboardPath
+	dashPath := strings.TrimRight(dashboardPath, "/")
 	if dashPath == "" {
 		panic("dashPath is empty")
 	}
 	routes.GET(dashPath+"/*filepath", dashboardHandler(dashPath))
 
+	for _, apiPath := range apiPaths {
+		bindAPIs(routes.Group(apiPath), deps, preHandlers)
+	}
+}
+
+func bindAPIs(routes gin.IRouter, deps *Deps, preHandlers []gin.HandlerFunc) {
 	// 替换掉默认前缀: "/dbmq/api/v1/"
-	group := &wrapperBasePath{"/dbmq/api/v1/", routes.Group(apiPath)}
+	group := &wrapperBasePath{"/dbmq/api/v1/", routes}
 
 	h := &implHandlers{preHandlers}
 	NewHealthAPIWrap(NewHealthAPI(deps), h).BindAll(group)
@@ -60,20 +72,18 @@ func dashboardHandler(prefix string) gin.HandlerFunc {
 	}
 	fileServer := http.StripPrefix(prefix, http.FileServer(http.FS(sub)))
 	return func(c *gin.Context) {
-		// 去掉前缀后的路径
-		path := strings.TrimPrefix(c.Request.URL.Path, prefix)
-		path = strings.TrimPrefix(path, "/")
-		// 尝试打开文件，如果不存在则回退到 index.html（SPA 路由支持）
-		if path != "" {
-			if _, err := fs.Stat(sub, path); err != nil {
-				// 尝试 path.html (Next.js 静态导出格式)
-				if _, err := fs.Stat(sub, path+".html"); err == nil {
-					c.Request.URL.Path = prefix + "/" + path + ".html"
-				} else {
-					// 回退到 index.html
-					c.Request.URL.Path = prefix + "/index.html"
-				}
-			}
+		isFile := func(name string) bool {
+			info, err := fs.Stat(sub, name)
+			return err == nil && !info.IsDir()
+		}
+		path := strings.Trim(strings.TrimPrefix(c.Request.URL.Path, prefix), "/")
+		switch {
+		case path != "index.html" && isFile(path):
+			c.Request.URL.Path = prefix + "/" + path
+		case isFile(path + ".html"): // Next.js 静态导出格式，可能同时存在同名目录
+			c.Request.URL.Path = prefix + "/" + path + ".html"
+		default: // 回退到首页（SPA 路由支持）。不能写 index.html：FileServer 会把它重定向到 "./"
+			c.Request.URL.Path = prefix + "/"
 		}
 		fileServer.ServeHTTP(c.Writer, c.Request)
 	}

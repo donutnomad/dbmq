@@ -11,6 +11,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
 	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
 	"github.com/donutnomad/dbmq/internal/domain/message"
+	"github.com/donutnomad/dbmq/internal/domain/topic"
 	"github.com/donutnomad/dbmq/internal/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -100,7 +101,7 @@ func (m *mockHeartbeatRepo) FindAll(ctx context.Context, groupID string, timeout
 	return nil, nil
 }
 
-func (m *mockHeartbeatRepo) DeleteExpired(ctx context.Context, before time.Time, limit int) (int64, error) {
+func (m *mockHeartbeatRepo) DeleteExpired(ctx context.Context, age time.Duration, limit int) (int64, error) {
 	return 0, nil
 }
 
@@ -186,7 +187,7 @@ func (m *mockProgressRepo) CommitWithSubscriptionRegistration(ctx context.Contex
 	return nil
 }
 
-func (m *mockProgressRepo) GetLowWatermarks(ctx context.Context) (map[types.PartitionInfo]int64, error) {
+func (m *mockProgressRepo) GetLowWatermarks(ctx context.Context, _ []*topic.Topic) (map[types.PartitionInfo]int64, error) {
 	return nil, nil
 }
 

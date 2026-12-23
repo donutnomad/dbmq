@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/donutnomad/dbmq"
@@ -25,7 +26,7 @@ import (
 const envDSN = "DBMQ_MYSQL_DSN"
 
 func main() {
-	force := flag.Bool("force", false, "跳过在线消费者检查")
+	force := flag.Bool("force", false, "跳过在线消费者与协调器检查")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "用法: %s=<dsn> dbmq-migrate [-force] up|down\n", envDSN)
 		flag.PrintDefaults()
@@ -58,7 +59,7 @@ func run(action string, force bool) error {
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	admin := dbmq.NewAdminClient(db)
@@ -67,6 +68,9 @@ func run(action string, force bool) error {
 		err = admin.MigrateToSeq(ctx, force)
 	} else {
 		err = admin.RollbackFromSeq(ctx, force)
+	}
+	if err != nil && ctx.Err() != nil {
+		return fmt.Errorf("已中断，请重新执行 %s（已通知数据库终止正在执行的语句，撤销大表的改动可能需要一些时间）: %w", action, err)
 	}
 	if err != nil {
 		return err

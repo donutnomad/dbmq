@@ -132,7 +132,14 @@ func (a *consumerGroupAPI) TriggerRebalance(ctx context.Context, groupId string)
 	// 通过递增 mq_consumer_group_generations 表的 generation_id 触发重新均衡。
 	// 协调器在下一轮 scan 时会检测到 generation_id 与内存快照不一致，
 	// 从而执行完整的 rebalance 流程（重新计算分区分配并更新数据库）。
-	_, err := a.deps.ConsumerGroupRepo.IncrementGenerationID(ctx, groupId)
+	generation, err := a.deps.ConsumerGroupRepo.GetGeneration(ctx, groupId)
+	if err != nil {
+		return MessageResp{}, err
+	}
+	if generation == nil { // 直接递增会新建一个空的消费组
+		return MessageResp{}, notFound("consumer group not found: %s", groupId)
+	}
+	_, err = a.deps.ConsumerGroupRepo.IncrementGenerationID(ctx, groupId)
 	if err != nil {
 		return MessageResp{}, err
 	}
@@ -148,7 +155,7 @@ func (a *consumerGroupAPI) Delete(ctx context.Context, groupId string) (MessageR
 		return MessageResp{}, err
 	}
 	if len(activeMembers) > 0 {
-		return MessageResp{}, fmt.Errorf("active consumer group cannot be deleted")
+		return MessageResp{}, conflict("active consumer group cannot be deleted")
 	}
 
 	if err := a.deps.ConsumerGroupRepo.Delete(ctx, groupId); err != nil {

@@ -23,6 +23,7 @@ import (
 // 优化器不会利用索引顺序，每行进度都要扫描并排序整个分区。
 func (q *consumerQueryMySQL) GetStaleProgress(ctx context.Context, staleDays uint) ([]StaleProgressDTO, error) {
 	var result []StaleProgressDTO
+	var stale []consumerprogressrepo.ProgressPO // 与 result 一一对应
 	err := readSnapshot(ctx, q.db, func(tx *gorm.DB) error {
 		var progress []consumerprogressrepo.ProgressPO
 		if err := tx.Where("last_consumed_seq >= 0").Find(&progress).Error; err != nil {
@@ -61,9 +62,16 @@ func (q *consumerQueryMySQL) GetStaleProgress(ctx context.Context, staleDays uin
 				LatestMsgID:       *last.MaxSeq,
 				LatestMsgAt:       *last.MaxAt,
 				StaleDays:         days,
-				LagCount:          *last.MaxSeq - p.LastConsumedSeq,
 				ProgressUpdatedAt: p.UpdatedAt,
 			})
+			stale = append(stale, p)
+		}
+		counts, err := loadLagCounts(tx, stale, nil)
+		if err != nil {
+			return err
+		}
+		for i := range result {
+			result[i].LagCount = counts[i].LagCount
 		}
 		return nil
 	})
@@ -74,9 +82,9 @@ func (q *consumerQueryMySQL) GetStaleProgress(ctx context.Context, staleDays uin
 }
 
 type latestMessage struct {
-	Idx    int
-	MaxSeq *int64
-	MaxAt  *time.Time
+	Idx    int        `gorm:"column:idx"`
+	MaxSeq *int64     `gorm:"column:max_seq"`
+	MaxAt  *time.Time `gorm:"column:max_at"`
 }
 
 // loadLatest 查询各分区最新的 seq 与消息时间
@@ -94,9 +102,9 @@ func loadLatest(tx *gorm.DB, partitions []lagLookupKey) (map[lagLookupKey]latest
 // loadConsumedAt 查询各位置上消息的创建时间，消息已被清理的位置不在结果中
 func loadConsumedAt(tx *gorm.DB, positions []seqPosition) (map[seqPosition]time.Time, error) {
 	type row struct {
-		Idx       int
-		CreatedAt time.Time
-		FirstSeq  int64
+		Idx       int       `gorm:"column:idx"`
+		CreatedAt time.Time `gorm:"column:created_at"`
+		FirstSeq  int64     `gorm:"column:first_seq"`
 	}
 	result := make(map[seqPosition]time.Time)
 	err := unionAll(tx, lo.Uniq(positions), func(i int, pos seqPosition) (string, []any) {
@@ -112,9 +120,9 @@ func loadConsumedAt(tx *gorm.DB, positions []seqPosition) (map[seqPosition]time.
 
 // partitionTimes 分区中最早与最新消息的时间
 type partitionTimes struct {
-	Idx       int
-	CreatedAt string
-	UpdatedAt string
+	Idx       int    `gorm:"column:idx"`
+	CreatedAt string `gorm:"column:created_at"`
+	UpdatedAt string `gorm:"column:updated_at"`
 }
 
 // loadPartitionTimes 从消息表的索引首尾读取，无需扫描。
@@ -131,7 +139,7 @@ func loadPartitionTimes(tx *gorm.DB, partitions []lagLookupKey) (map[lagLookupKe
 // unionAll 把每个 key 的查询合并为若干条 UNION ALL 执行，减少往返次数。
 // branch 生成的查询须在结果中带上 key 的序号 i，由 index 取出。
 func unionAll[K, R any](tx *gorm.DB, keys []K, branch func(i int, key K) (string, []any), collect func(key K, row R), index func(R) int) error {
-	const branchesPerQuery = 50
+	const branchesPerQuery = 100
 	for chunk := range slices.Chunk(keys, branchesPerQuery) {
 		var sb strings.Builder
 		var args []any

@@ -4,11 +4,11 @@ package regression
 
 import (
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -100,25 +100,7 @@ func TestNotification_RedisDownAtStartup(t *testing.T) {
 
 	proxy, err := net.Listen("tcp", proxyAddr)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = proxy.Close() })
-	go func() {
-		for {
-			client, err := proxy.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer client.Close()
-				server, err := net.Dial("tcp", addr)
-				if err != nil {
-					return
-				}
-				defer server.Close()
-				go func() { _, _ = io.Copy(server, client); _ = server.Close() }()
-				_, _ = io.Copy(client, server)
-			}()
-		}
-	}()
+	forward(t, proxy, addr)
 	recovered := false
 	for range 5 { // 等待重连，并等过重置合并状态的冷却时间
 		if recovered = wokenByNotification(t, c, p, topic); recovered {
@@ -127,6 +109,104 @@ func TestNotification_RedisDownAtStartup(t *testing.T) {
 	}
 	require.True(t, recovered, "Redis 恢复后通知未恢复")
 	assertWoken(t, c, p, topic, 4)
+}
+
+// forward 把 proxy 收到的连接转发到 addr。返回的函数冻结已有的连接：不再转发，也不断开
+func forward(t *testing.T, proxy net.Listener, addr string) (freeze func()) {
+	t.Helper()
+	t.Cleanup(func() { _ = proxy.Close() })
+	var epoch atomic.Int64
+	pipe := func(dst, src net.Conn, born int64) {
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := src.Read(buf)
+			if epoch.Load() != born {
+				<-t.Context().Done()
+			}
+			if err != nil {
+				_ = dst.Close()
+				return
+			}
+			_, _ = dst.Write(buf[:n])
+		}
+	}
+	go func() {
+		for {
+			client, err := proxy.Accept()
+			if err != nil {
+				return
+			}
+			server, err := net.Dial("tcp", addr)
+			if err != nil {
+				_ = client.Close()
+				continue
+			}
+			go pipe(server, client, epoch.Load())
+			go pipe(client, server, epoch.Load())
+		}
+	}()
+	return func() { epoch.Add(1) }
+}
+
+// 对端断电或挂起、连接却没有断开时，订阅须能自行发现并重连。
+func TestNotification_FrozenConnection(t *testing.T) {
+	t.Parallel()
+	addr := os.Getenv(envRedisAddr)
+	if addr == "" {
+		t.Skipf("%s 未设置", envRedisAddr)
+	}
+	proxy, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	freeze := forward(t, proxy, addr)
+	db := newDB(t)
+	topic := fmt.Sprintf("regression-frozen-%d", time.Now().UnixNano())
+	createTopic(t, db, topic, 1, nil)
+	c, p := startNotified(t, db, redis.NewClient(&redis.Options{Addr: proxy.Addr().String()}), topic)
+	waitReady(t, c)
+	freeze()
+	time.Sleep(8 * time.Second)
+	recovered := false
+	for range 3 { // 合并状态可能仍为“已通知”，须等一次重置
+		recovered = recovered || wokenByNotification(t, c, p, topic)
+	}
+	require.True(t, recovered, "连接失效后通知未恢复")
+}
+
+// 在使用方的事务中发送：通知先于提交到达，提交后仍须及时收到，而不是等满 timeout。
+func TestNotification_InTransaction(t *testing.T) {
+	t.Parallel()
+	addr := os.Getenv(envRedisAddr)
+	if addr == "" {
+		t.Skipf("%s 未设置", envRedisAddr)
+	}
+	db := newDB(t)
+	topic := fmt.Sprintf("regression-tx-%d", time.Now().UnixNano())
+	createTopic(t, db, topic, 1, nil)
+	rdb := redis.NewClient(&redis.Options{Addr: addr})
+	c, _ := startNotified(t, db, rdb, topic)
+	waitReady(t, c)
+	time.Sleep(time.Second) // 等待订阅生效
+	for range 3 {
+		committed := make(chan time.Time, 1)
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			assert.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+				p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: tx, Redis: rdb, NotificationEnabled: true})
+				if err != nil {
+					return err
+				}
+				_, err = p.Send(bg, dbmq.ProducerMessage{Topic: topic, Value: []byte(`1`)})
+				time.Sleep(400 * time.Millisecond)
+				return err
+			}))
+			committed <- time.Now()
+		}()
+		ms, err := c.Poll(bg, 10*time.Second)
+		require.NoError(t, err)
+		require.Len(t, ms, 1)
+		assert.Less(t, time.Since(<-committed), 3*time.Second)
+		require.NoError(t, c.CommitMessage(bg, ms[0]))
+	}
 }
 
 // Redis 不响应但不断开时，发送消息不得堆积 goroutine。

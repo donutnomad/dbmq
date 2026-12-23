@@ -3,6 +3,7 @@ package consumerprogress
 import (
 	"context"
 
+	"github.com/donutnomad/dbmq/internal/domain/topic"
 	"github.com/donutnomad/dbmq/internal/types"
 )
 
@@ -18,8 +19,9 @@ type Repo interface {
 	BatchCommitOffsetsWithWatermark(ctx context.Context, groupID string, generationID uint, progressWithWatermarks map[types.PartitionInfo]ProgressWithWatermark) error
 	// CommitWithSubscriptionRegistration 提交消费进度并注册订阅
 	CommitWithSubscriptionRegistration(ctx context.Context, groupID string, generationID uint, partition types.PartitionInfo, lastConsumedMessageID, subscriptionStartWatermark int64) error
-	// GetLowWatermarks 获取消费组低水位线
-	GetLowWatermarks(ctx context.Context) (map[types.PartitionInfo]int64, error)
+	// GetLowWatermarks 返回各分区的消费低水位线，即在线且订阅了该 Topic 的消费组中最低的消费位置；
+	// 其中有消费组尚无进度时为 -1。没有这样的消费组的分区不在结果中
+	GetLowWatermarks(ctx context.Context, topics []*topic.Topic) (map[types.PartitionInfo]int64, error)
 	// DeleteByGroup 删除消费组的消费进度
 	DeleteByGroup(ctx context.Context, groupID string) error
 	// DeleteByGroupTopicPartition 删除消费组在指定 (topic, partition) 上的进度

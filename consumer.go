@@ -151,8 +151,8 @@ func (c *Consumer) Acknowledge(messages ...ConsumerMessage) {
 	c.actor.Acknowledge(messages...)
 }
 
-// CommitSync 同步提交所有当前分配分区的消费进度
-// 这是一个阻塞操作，提交所有已拉取但尚未提交的消息ID
+// CommitSync 同步提交已由 Acknowledge 确认的消费进度
+// 只拉取而未确认的消息不会提交，会再次投递；没有已确认的消息时直接返回 nil
 // ctx 用于控制超时，因为提交涉及数据库操作
 func (c *Consumer) CommitSync(ctx context.Context) error {
 	return c.actor.CommitSync(ctx)

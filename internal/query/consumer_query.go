@@ -3,11 +3,13 @@ package query
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
+	"github.com/samber/lo"
 	"gorm.io/gorm"
 )
 
@@ -33,6 +35,8 @@ type ConsumerQuery interface {
 	GetAllConsumerGroupsSummary(ctx context.Context) ([]ConsumerGroupMetrics, error)
 	// GetConsumerGroupsByTopic 获取消费指定 Topic 的消费组信息
 	GetConsumerGroupsByTopic(ctx context.Context, topic string) ([]ConsumerGroupMetrics, error)
+	// GetTopicSubscribers 返回订阅了 Topic 的消费组：有消费进度的，以及在线但尚无进度的
+	GetTopicSubscribers(ctx context.Context, topic string) ([]string, error)
 	// GetStaleProgress 列出消费严重滞后的进度。
 	// staleDays 表示进度上次消费的消息时间与该 partition 最新消息时间相差至少多少天才视为 stale。
 	GetStaleProgress(ctx context.Context, staleDays uint) ([]StaleProgressDTO, error)
@@ -89,6 +93,25 @@ func (q *consumerQueryMySQL) GetSubscribedTopics(ctx context.Context, groupID st
 		topics = append(topics, t)
 	}
 	return topics, nil
+}
+
+func (q *consumerQueryMySQL) GetTopicSubscribers(ctx context.Context, topic string) ([]string, error) {
+	var groups []string
+	if err := q.db.WithContext(ctx).Model(&consumerprogressrepo.ProgressPO{}).Distinct("group_id").
+		Where("topic = ? AND group_id IN (SELECT group_id FROM mq_consumer_group_generations)", topic).
+		Pluck("group_id", &groups).Error; err != nil {
+		return nil, err
+	}
+	var online []heartbeatrepo.HeartbeatPO
+	if err := onlineHeartbeats(q.db.WithContext(ctx)).Select("group_id", "subscribed_topics").Find(&online).Error; err != nil {
+		return nil, err
+	}
+	for _, hb := range online {
+		if lo.SomeBy(hb.SubscribedTopics, func(name string) bool { return strings.EqualFold(name, topic) }) {
+			groups = append(groups, hb.GroupID)
+		}
+	}
+	return lo.Uniq(groups), nil
 }
 
 // GetProgressRecords 获取消费组的消费进度记录
@@ -151,9 +174,9 @@ func (q *consumerQueryMySQL) GetConsumerGroupExtended(ctx context.Context, group
 
 	// 获取代际信息
 	var generationInfo struct {
-		GenerationID int    `gorm:"column:generation_id"`
-		LeaderID     string `gorm:"column:leader_id"`
-		UpdatedAt    string `gorm:"column:updated_at"`
+		GenerationID int       `gorm:"column:generation_id"`
+		LeaderID     string    `gorm:"column:leader_id"`
+		UpdatedAt    time.Time `gorm:"column:updated_at"`
 	}
 	err := q.db.WithContext(ctx).Table("mq_consumer_group_generations").
 		Select("generation_id, leader_id, updated_at").
@@ -164,17 +187,25 @@ func (q *consumerQueryMySQL) GetConsumerGroupExtended(ctx context.Context, group
 	}
 	result.GenerationID = generationInfo.GenerationID
 	result.LeaderID = generationInfo.LeaderID
+	result.UpdatedAt = generationInfo.UpdatedAt
 
 	// 获取成员信息
 	var members []ConsumerMemberExtended
 	err = q.db.WithContext(ctx).Table("mq_consumer_heartbeats").
 		Select("consumer_id, generation_id, subscribed_topics, assigned_partitions, offline, last_heartbeat, offline_at").
 		Where("group_id = ?", groupID).
-		Where("offline = ? AND last_heartbeat > DATE_SUB(NOW(), INTERVAL 1 HOUR)", false).
+		Where("offline = FALSE AND last_heartbeat > NOW(3) - INTERVAL 1 HOUR").
 		Order("offline ASC, last_heartbeat DESC, consumer_id ASC").
 		Find(&members).Error
 	if err != nil {
 		return nil, err
+	}
+	offset, err := heartbeatrepo.ClockOffset(ctx, q.db)
+	if err != nil {
+		return nil, err
+	}
+	for i := range members {
+		members[i].LastHeartbeat = members[i].LastHeartbeat.Add(offset)
 	}
 	result.Members = members
 
@@ -185,7 +216,7 @@ func (q *consumerQueryMySQL) GetConsumerGroupExtended(ctx context.Context, group
 		CommittedOffset            int64         `gorm:"column:committed_offset"`
 		GenerationID               int           `gorm:"column:generation_id"`
 		Metadata                   string        `gorm:"column:metadata"`
-		UpdatedAt                  string        `gorm:"column:updated_at"`
+		UpdatedAt                  time.Time     `gorm:"column:updated_at"`
 		SubscriptionStartWatermark sql.NullInt64 `gorm:"column:subscription_start_watermark"`
 	}
 	err = q.db.WithContext(ctx).Table("mq_consumer_group_progress").
@@ -204,6 +235,7 @@ func (q *consumerQueryMySQL) GetConsumerGroupExtended(ctx context.Context, group
 			CommittedOffset: p.CommittedOffset,
 			GenerationID:    p.GenerationID,
 			Metadata:        p.Metadata,
+			UpdatedAt:       p.UpdatedAt,
 		}
 		if p.SubscriptionStartWatermark.Valid {
 			w := p.SubscriptionStartWatermark.Int64
@@ -246,9 +278,17 @@ func (q *consumerQueryMySQL) GetAllConsumers(ctx context.Context) ([]ConsumerMet
 		return nil, err
 	}
 
+	offset, err := heartbeatrepo.ClockOffset(ctx, q.db)
+	if err != nil {
+		return nil, err
+	}
 	timeoutCutoff := time.Now().Add(-consumerHeartbeatTimeout)
 	result := make([]ConsumerMetrics, 0, len(heartbeats))
 	for _, hb := range heartbeats {
+		hb.LastHeartbeat = hb.LastHeartbeat.Add(offset)
+		if hb.OfflineAt != nil {
+			hb.OfflineAt = lo.ToPtr(hb.OfflineAt.Add(offset))
+		}
 		assignment := make([]PartitionInfo, 0, len(hb.AssignedPartitions))
 		for _, part := range hb.AssignedPartitions {
 			assignment = append(assignment, PartitionInfo{

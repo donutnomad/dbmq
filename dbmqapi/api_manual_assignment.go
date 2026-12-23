@@ -2,6 +2,7 @@ package dbmqapi
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/donutnomad/dbmq/internal/domain/manualassignment"
 )
@@ -18,7 +19,7 @@ type ManualAssignmentAPI interface {
 	List(ctx context.Context, req ListManualAssignmentsReq) ([]ManualAssignmentResp, error)
 	// Delete 删除手动分区分配
 	// @DELETE(/{id})
-	Delete(ctx context.Context, id int64) (MessageResp, error)
+	Delete(ctx context.Context, id string) (MessageResp, error)
 }
 
 type manualAssignmentAPI struct {
@@ -67,8 +68,12 @@ func (a *manualAssignmentAPI) List(ctx context.Context, req ListManualAssignment
 	return buildManualAssignmentResponses(assignments), nil
 }
 
-func (a *manualAssignmentAPI) Delete(ctx context.Context, id int64) (MessageResp, error) {
-	if err := a.repo.Delete(ctx, id); err != nil {
+func (a *manualAssignmentAPI) Delete(ctx context.Context, id string) (MessageResp, error) {
+	assignmentID, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return MessageResp{}, badRequest("invalid manual assignment id: %q", id)
+	}
+	if err := a.repo.Delete(ctx, assignmentID); err != nil {
 		return MessageResp{}, err
 	}
 

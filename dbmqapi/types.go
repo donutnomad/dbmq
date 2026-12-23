@@ -110,7 +110,8 @@ type CreateTopicReq struct {
 
 // TopicConfigReq Topic 配置
 type TopicConfigReq struct {
-	RetentionMs *int64 `json:"retention_ms,omitempty"` // 消息保留时间（毫秒）
+	RetentionMs    *int64 `json:"retention_ms,omitempty"`    // 消息保留时间（毫秒），优先于 retention_hours；-1 表示永久保留
+	RetentionHours *int   `json:"retention_hours,omitempty"` // 消息保留时间（小时）；-1 表示永久保留
 }
 
 // ==================== Topic Messages API Types ====================

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
@@ -77,12 +76,12 @@ func (q *consumerQueryMySQL) GetAllConsumerGroupsSummary(ctx context.Context) ([
 		}
 		lags := make(map[string]int64)
 		for i, p := range progress {
-			lags[p.GroupID] += counts[i].LagCount
+			lags[strings.ToLower(p.GroupID)] += counts[i].LagCount
 		}
 		for _, g := range groups {
-			m := newGroupMetrics(g.GroupID, heartbeats[g.GroupID], "")
+			m := newGroupMetrics(g.GroupID, heartbeats[strings.ToLower(g.GroupID)], "")
 			m.GenerationID = g.GenerationID
-			m.Lag = lags[g.GroupID]
+			m.Lag = lags[strings.ToLower(g.GroupID)]
 			metrics = append(metrics, m)
 		}
 		return nil
@@ -113,7 +112,7 @@ func (q *consumerQueryMySQL) GetConsumerGroupsByTopic(ctx context.Context, topic
 		for i := range progress {
 			p := &progress[i]
 			if i == 0 || p.GroupID != progress[i-1].GroupID {
-				m := newGroupMetrics(p.GroupID, heartbeats[p.GroupID], topic)
+				m := newGroupMetrics(p.GroupID, heartbeats[strings.ToLower(p.GroupID)], topic)
 				m.AssignedTopics = []string{topic}
 				metrics = append(metrics, m)
 			}
@@ -163,7 +162,7 @@ func loadGroupMetrics(tx *gorm.DB, groups []groupGeneration) ([]ConsumerGroupMet
 	progressByGroup := make(map[string]map[lagLookupKey]int) // 值为 progress 的下标
 	assignedTopics := make(map[string][]string)
 	for i, p := range progress {
-		group := p.GroupID
+		group := strings.ToLower(p.GroupID)
 		if progressByGroup[group] == nil {
 			progressByGroup[group] = make(map[lagLookupKey]int)
 		}
@@ -175,7 +174,7 @@ func loadGroupMetrics(tx *gorm.DB, groups []groupGeneration) ([]ConsumerGroupMet
 
 	metrics := make([]ConsumerGroupMetrics, 0, len(groups))
 	for _, g := range groups {
-		group := g.GroupID
+		group := strings.ToLower(g.GroupID)
 		m := newGroupMetrics(g.GroupID, heartbeats[group], "")
 		m.GenerationID = g.GenerationID
 		m.AssignedTopics = append(m.AssignedTopics, assignedTopics[group]...)
@@ -205,19 +204,32 @@ func loadGenerations(tx *gorm.DB) ([]groupGeneration, error) {
 	return groups, nil
 }
 
+// loadHeartbeats 返回各消费组的在线成员，以小写的消费组 ID 为键：数据库比较消费组时不区分大小写
 func loadHeartbeats(tx *gorm.DB, groupIDs []string) (map[string][]heartbeatrepo.HeartbeatPO, error) {
 	var heartbeats []heartbeatrepo.HeartbeatPO
-	if err := tx.
+	if err := onlineHeartbeats(tx).
 		Where("group_id IN ?", groupIDs).
-		Where("offline = ? AND last_heartbeat > DATE_SUB(NOW(), INTERVAL 1 HOUR)", false).
 		Order("group_id ASC, consumer_id ASC").
 		Find(&heartbeats).Error; err != nil {
 		return nil, err
 	}
-	return lo.GroupBy(heartbeats, func(h heartbeatrepo.HeartbeatPO) string { return h.GroupID }), nil
+	offset, err := heartbeatrepo.ClockOffset(tx.Statement.Context, tx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range heartbeats {
+		heartbeats[i].LastHeartbeat = heartbeats[i].LastHeartbeat.Add(offset)
+	}
+	return lo.GroupBy(heartbeats, func(h heartbeatrepo.HeartbeatPO) string { return strings.ToLower(h.GroupID) }), nil
 }
 
-// newGroupMetrics 根据心跳生成消费组的成员与状态。topic 非空时，成员只列出该 Topic 的分区
+// onlineHeartbeats 筛选未下线且心跳未超时的消费者。心跳由数据库写入时间，因此也以数据库时间判断
+func onlineHeartbeats(tx *gorm.DB) *gorm.DB {
+	return tx.Model(&heartbeatrepo.HeartbeatPO{}).
+		Where("offline = FALSE AND last_heartbeat > NOW(3) - INTERVAL ? SECOND", int(consumerHeartbeatTimeout.Seconds()))
+}
+
+// newGroupMetrics 根据在线成员的心跳生成消费组的成员与状态。topic 非空时，成员只列出该 Topic 的分区
 func newGroupMetrics(groupID string, heartbeats []heartbeatrepo.HeartbeatPO, topic string) ConsumerGroupMetrics {
 	metrics := ConsumerGroupMetrics{
 		GroupID:        groupID,
@@ -227,7 +239,6 @@ func newGroupMetrics(groupID string, heartbeats []heartbeatrepo.HeartbeatPO, top
 		Members:        make([]ConsumerMemberMetrics, 0, len(heartbeats)),
 		PartitionLags:  []PartitionLagMetrics{},
 	}
-	cutoff := time.Now().Add(-consumerHeartbeatTimeout)
 	for _, item := range heartbeats {
 		var assignment []PartitionInfo
 		for _, p := range item.AssignedPartitions {
@@ -242,10 +253,8 @@ func newGroupMetrics(groupID string, heartbeats []heartbeatrepo.HeartbeatPO, top
 			LastHeartbeat: item.LastHeartbeat,
 			Assignment:    assignment,
 		})
-		if !item.LastHeartbeat.Before(cutoff) {
-			metrics.State = "Active"
-			metrics.LastHeartbeat = item.LastHeartbeat
-		}
+		metrics.State = "Active"
+		metrics.LastHeartbeat = item.LastHeartbeat
 	}
 	return metrics
 }

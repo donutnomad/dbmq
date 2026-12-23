@@ -54,15 +54,20 @@ export function Dashboard() {
   useEffect(() => {
     loadData();
     
-    let interval: NodeJS.Timeout;
-    if (autoRefresh) {
-      interval = setInterval(loadData, 5000);
-    }
+    // 上一次请求完成后再计时，避免响应慢时请求越积越多
+    let timer: NodeJS.Timeout | undefined;
+    let stopped = false;
+    const scheduleNext = () => {
+      timer = setTimeout(async () => {
+        await loadData();
+        if (!stopped) scheduleNext();
+      }, 5000);
+    };
+    if (autoRefresh) scheduleNext();
 
     return () => {
-      if (interval) {
-        clearInterval(interval);
-      }
+      stopped = true;
+      clearTimeout(timer);
     };
   }, [autoRefresh]);
 

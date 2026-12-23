@@ -14,6 +14,8 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/manualassignmentrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/logger"
+	mysqldriver "github.com/go-sql-driver/mysql"
+	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 )
 
@@ -68,7 +70,7 @@ var (
 
 // MigrateToSeq 将旧版结构迁移为按 seq 消费。必须在停止所有 DBMQ 服务后执行。
 // 可重复执行：中途失败后重新运行即可；已完成迁移时直接返回。
-// force 跳过在线消费者检查。
+// force 跳过在线服务检查。
 func MigrateToSeq(ctx context.Context, db interfaces.DB, force bool) error {
 	return exclusive(ctx, db, 0, func(conn *gorm.DB) error { return migrateToSeq(ctx, conn, force) })
 }
@@ -101,7 +103,22 @@ func migrateToSeq(ctx context.Context, db interfaces.DB, force bool) error {
 
 	tx := db.WithContext(ctx)
 
-	// 1. 调整消息表的索引与消息体列，合并为一条语句以避免多次重建表。
+	// 1. 旧进度表仍在说明尚未切换，批次与计数器可能是上次中断的残留，丢弃重建。
+	// 放在重建消息表之前，缺少建表、删表权限时能立即发现
+	if err := dropBatchTables(tx); err != nil {
+		return err
+	}
+	// 沿用消息表的字符集与排序规则：库默认值可能不同，会使批次表与其他表无法比较 topic，或存不下其中的字符
+	charset, collation, err := topicCollation(db, messages)
+	if err != nil {
+		return err
+	}
+	if err := tx.Set("gorm:table_options", "ENGINE=InnoDB DEFAULT CHARSET="+charset+" COLLATE="+collation).
+		AutoMigrate(messagerepo.BatchPO{}, messagerepo.SequencePO{}); err != nil {
+		return err
+	}
+
+	// 2. 调整消息表的索引与消息体列，合并为一条语句以避免多次重建表。
 	// 必须先于编号：列改名后漏停的旧版生产者写入会直接报错，否则编号之后写入的消息没有批次，永远不会被消费
 	changes, err := dropIndexClauses(db, messages, append(slices.Clone(legacyMessageIndexes), legacyUnusedIndex))
 	if err != nil {
@@ -123,20 +140,6 @@ func migrateToSeq(ctx context.Context, db interfaces.DB, force bool) error {
 		return err
 	}
 	log.Info("消息表调整完成")
-
-	// 2. 旧进度表仍在说明尚未切换，批次与计数器可能是上次中断的残留，丢弃重建
-	if err := dropBatchTables(tx); err != nil {
-		return err
-	}
-	// 沿用消息表的字符集与排序规则：库默认值可能不同，会使批次表与其他表无法比较 topic，或存不下其中的字符
-	charset, collation, err := topicCollation(db, messages)
-	if err != nil {
-		return err
-	}
-	if err := tx.Set("gorm:table_options", "ENGINE=InnoDB DEFAULT CHARSET="+charset+" COLLATE="+collation).
-		AutoMigrate(messagerepo.BatchPO{}, messagerepo.SequencePO{}); err != nil {
-		return err
-	}
 	if err := backfillBatches(tx, messages); err != nil {
 		return err
 	}
@@ -278,8 +281,46 @@ func rollbackFromSeq(ctx context.Context, db interfaces.DB, force bool) error {
 // ensureBodiesFitJSON 检查所有消息体都能转回 JSON 列，避免回滚到一半才失败。
 // 生产者只校验 JSON 语法，MySQL 还会拒绝超出 double 范围的数字、不成对的代理项和非法 UTF-8。
 func ensureBodiesFitJSON(db *gorm.DB, messages, body string) error {
+	// 无法转换时，MySQL 通常直接报错而不说明是哪一行，因此逐次对半缩小 ID 范围来定位。
+	// 必须转换到存储格式（JSON_STORAGE_SIZE）：键的长度等限制在那时才检查
+	unfit := func(from, to int64) (bool, error) {
+		var n int64
+		err := db.Raw("SELECT COUNT(*) FROM `"+messages+"` WHERE `id` BETWEEN ? AND ? AND `"+body+"` <> ''"+
+			" AND JSON_STORAGE_SIZE(CAST(CONVERT(`"+body+"` USING utf8mb4) AS JSON)) IS NULL", from, to).Scan(&n).Error
+		var mysqlErr *mysqldriver.MySQLError
+		if errors.As(err, &mysqlErr) && mysqlErr.Number >= 3140 && mysqlErr.Number <= 3158 { // ER_INVALID_JSON_TEXT 等 JSON 错误
+			return true, nil
+		}
+		return n > 0, err
+	}
 	var ids []int64
-	if err := db.Raw("SELECT `id` FROM `" + messages + "` WHERE `" + body + "` <> '' AND COALESCE(JSON_VALID(CONVERT(`" + body + "` USING utf8mb4)), 0) = 0 LIMIT 10").Scan(&ids).Error; err != nil {
+	var locate func(from, to int64) error
+	locate = func(from, to int64) error {
+		if from > to || len(ids) == 10 {
+			return nil
+		}
+		if bad, err := unfit(from, to); err != nil || !bad {
+			return err
+		}
+		if from == to {
+			ids = append(ids, from)
+			return nil
+		}
+		mid := from + (to-from)/2
+		if err := locate(from, mid); err != nil {
+			return err
+		}
+		return locate(mid+1, to)
+	}
+	var bounds struct {
+		First int64 `gorm:"column:first_id"`
+		Last  int64 `gorm:"column:last_id"`
+	}
+	err := db.Raw("SELECT COALESCE(MIN(`id`), 1) AS first_id, COALESCE(MAX(`id`), 0) AS last_id FROM `" + messages + "`").Scan(&bounds).Error
+	if err == nil {
+		err = locate(bounds.First, bounds.Last)
+	}
+	if err != nil {
 		return fmt.Errorf("检查消息体能否转为 JSON: %w", err)
 	}
 	if len(ids) > 0 {
@@ -293,7 +334,31 @@ func ensureBodiesFitJSON(db *gorm.DB, messages, body string) error {
 func exclusive(ctx context.Context, db interfaces.DB, wait int, fn func(conn *gorm.DB) error) error {
 	const name = "CONCAT('dbmq-migrate:', MD5(DATABASE()))" // 命名锁在整个实例内有效
 	return db.WithContext(ctx).Connection(func(conn *gorm.DB) error {
-		conn = conn.Session(&gorm.Session{NewDB: true})
+		// 重新构造实例，只用这条连接：使用方注册的读写分离等插件会把语句改发到其他连接，使命名锁无法释放
+		conn, err := gorm.Open(mysql.New(mysql.Config{Conn: conn.Statement.ConnPool}), &gorm.Config{Logger: conn.Logger})
+		if err != nil {
+			return err
+		}
+		conn = conn.WithContext(ctx)
+
+		// 取消只会断开连接，服务端仍会执行完已发出的 DDL，因此从另一条连接终止它
+		var id int64
+		if err := conn.Raw("SELECT CONNECTION_ID()").Scan(&id).Error; err != nil {
+			return err
+		}
+		killed := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(killed)
+			killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			_ = db.WithContext(killCtx).Exec(fmt.Sprintf("KILL %d", id)).Error
+		})
+		defer func() {
+			if !stop() {
+				<-killed
+			}
+		}()
+
 		var locked int
 		if err := conn.Raw(fmt.Sprintf("SELECT COALESCE(GET_LOCK(%s, %d), 0)", name, wait)).Scan(&locked).Error; err != nil {
 			return err
@@ -357,11 +422,18 @@ func ensureNoActiveConsumers(ctx context.Context, db interfaces.DB, force bool) 
 		return nil
 	}
 	before, err := onlineHeartbeats(ctx, db)
-	if err != nil || len(before) == 0 {
+	if err != nil {
 		return err
 	}
+	leaderBefore, err := leaderLock(db)
+	if err != nil {
+		return err
+	}
+	if len(before) == 0 && leaderBefore == "" {
+		return nil
+	}
 	// 心跳由各应用按自己的时区写入，不能与本机时间比较，只能观察是否仍在更新
-	logger.GetLogger().Info("检查是否仍有在线消费者", "component", "migration", "wait", heartbeatObservation)
+	logger.GetLogger().Info("检查是否仍有服务在运行", "component", "migration", "wait", heartbeatObservation)
 	select {
 	case <-time.After(heartbeatObservation):
 	case <-ctx.Done():
@@ -377,11 +449,27 @@ func ensureNoActiveConsumers(ctx context.Context, db interfaces.DB, force bool) 
 			active = append(active, consumer)
 		}
 	}
+	if leaderAfter, err := leaderLock(db); err != nil {
+		return err
+	} else if leaderAfter != leaderBefore {
+		return errors.New("仍有协调器在运行，请先停止所有服务")
+	}
 	if len(active) > 0 {
 		slices.Sort(active)
 		return fmt.Errorf("仍有在线消费者，请先停止所有服务: %s", strings.Join(active[:min(len(active), 10)], ", "))
 	}
 	return nil
+}
+
+// leaderLock 返回默认选主锁表的内容，协调器运行时会不断续期；没有协调器运行过时为空
+func leaderLock(db interfaces.DB) (string, error) {
+	ok, err := hasTable(db, defaultLeaderLockTable)
+	if err != nil || !ok {
+		return "", err
+	}
+	var locks string
+	err = db.Raw("SELECT COALESCE(GROUP_CONCAT(`lock_name`, ' ', `expire_time` ORDER BY `lock_name`), '') FROM `" + defaultLeaderLockTable + "`").Scan(&locks).Error
+	return locks, err
 }
 
 // onlineHeartbeats 返回未主动下线的消费者及其最近心跳

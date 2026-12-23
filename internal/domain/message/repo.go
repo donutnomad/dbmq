@@ -17,7 +17,7 @@ type Repo interface {
 	CreateBatch(ctx context.Context, messages []*Message) error
 	// Fetch 获取单分区消息
 	Fetch(ctx context.Context, topic string, partition uint, afterSeq int64, limit int) ([]*Message, error)
-	// FetchBatch 批量获取多分区消息
+	// FetchBatch 批量获取多分区消息。总字节数有上限，积压大消息时部分分区可能本次没有返回
 	FetchBatch(ctx context.Context, requests []FetchRequest) ([]*Message, error)
 	// HasNew 是否存在 AfterSeq 之后的消息，包括已提交但尚未编号的消息
 	HasNew(ctx context.Context, requests []FetchRequest) (bool, error)

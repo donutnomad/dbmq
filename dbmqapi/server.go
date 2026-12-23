@@ -1,11 +1,14 @@
 package dbmqapi
 
 import (
+	"cmp"
 	"context"
 	"embed"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"path"
+	"strings"
 	"time"
 
 	"github.com/donutnomad/dbmq"
@@ -27,7 +30,7 @@ type ServerConfig struct {
 	DB            interfaces.DB
 	Port          int
 	Host          string
-	DashboardPath string            // Dashboard UI 挂载路径，默认 "/dbmq/api/v1/ui"
+	DashboardPath string            // Dashboard UI 挂载路径，必须以 /ui 结尾，默认 EmbeddedDashboardPath
 	APIHandler    []gin.HandlerFunc // API 前置中间件，传 nil 则无中间件
 	AccessToken   string            // 访问令牌，为空则不校验
 }
@@ -70,6 +73,7 @@ func NewServer(config ServerConfig) (*Server, error) {
 	if config.Host == "" {
 		config.Host = "localhost"
 	}
+	config.DashboardPath = cmp.Or(strings.TrimRight(config.DashboardPath, "/"), EmbeddedDashboardPath)
 	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
 	engine.Use(gin.Recovery())
@@ -80,35 +84,31 @@ func NewServer(config ServerConfig) (*Server, error) {
 		startTime: time.Now(),
 		deps:      newDeps(db),
 		engine:    engine,
+		server: &http.Server{
+			Addr:         fmt.Sprintf("%s:%d", config.Host, config.Port),
+			Handler:      engine,
+			ReadTimeout:  30 * time.Second,
+			WriteTimeout: 30 * time.Second,
+			IdleTimeout:  60 * time.Second,
+		},
 	}, nil
 }
 
+// RegisterAPIs 注册接口与前端。接口同时挂载到 /dbmq/api/v1 与前端推导出的地址（DashboardPath 父路径下的 api）
 func (s *Server) RegisterAPIs() {
-	registerAPIs(s.engine, s.config.DashboardPath, "/dbmq/api/v1/", s.config.AccessToken, s.deps, s.config.APIHandler...)
+	apiPaths := []string{"/dbmq/api/v1/", path.Join(path.Dir(s.config.DashboardPath), "api")}
+	registerAPIs(s.engine, s.config.DashboardPath, apiPaths, s.config.AccessToken, s.deps, s.config.APIHandler...)
 }
 
 func (s *Server) Start() error {
 	s.RegisterAPIs()
-
-	addr := fmt.Sprintf("%s:%d", s.config.Host, s.config.Port)
-	s.server = &http.Server{
-		Addr:         addr,
-		Handler:      s.engine.(*gin.Engine),
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  60 * time.Second,
-	}
-
-	slog.Info("starting DBMQ API server", "addr", addr)
+	slog.Info("starting DBMQ API server", "addr", s.server.Addr)
 	return s.server.ListenAndServe()
 }
 
 // Stop 停止服务器
 func (s *Server) Stop(ctx context.Context) error {
-	if s.server != nil {
-		return s.server.Shutdown(ctx)
-	}
-	return nil
+	return s.server.Shutdown(ctx)
 }
 
 // Engine 返回 gin 引擎（用于测试或自定义路由）

@@ -24,13 +24,13 @@ type BrokerStats struct {
 }
 
 type TableStats struct {
-	EstimatedRows int64 // 估算行数
-	TotalBytes    int64 // 数据和索引总大小
+	EstimatedRows int64 `gorm:"column:estimated_rows"` // 估算行数
+	TotalBytes    int64 `gorm:"column:total_bytes"`    // 数据和索引总大小
 }
 
 type TopicSummaryStats struct {
-	TopicCount     int
-	PartitionCount int
+	TopicCount     int `gorm:"column:topic_count"`
+	PartitionCount int `gorm:"column:partition_count"`
 }
 
 // =============================================================================
@@ -86,13 +86,13 @@ type ConsumerGroupExtended struct {
 
 // ConsumerMemberExtended 消费者成员扩展信息
 type ConsumerMemberExtended struct {
-	ConsumerID         string     // 消费者 ID
-	GenerationID       int        // 代际 ID
-	SubscribedTopics   string     // 订阅的 Topic 列表 (JSON)
-	AssignedPartitions string     // 分配的分区 (JSON)
-	Offline            bool       // 是否离线
-	LastHeartbeat      time.Time  // 最后心跳时间
-	OfflineAt          *time.Time // 离线时间
+	ConsumerID         string     `gorm:"column:consumer_id"`         // 消费者 ID
+	GenerationID       int        `gorm:"column:generation_id"`       // 代际 ID
+	SubscribedTopics   string     `gorm:"column:subscribed_topics"`   // 订阅的 Topic 列表 (JSON)
+	AssignedPartitions string     `gorm:"column:assigned_partitions"` // 分配的分区 (JSON)
+	Offline            bool       `gorm:"column:offline"`             // 是否离线
+	LastHeartbeat      time.Time  `gorm:"column:last_heartbeat"`      // 最后心跳时间
+	OfflineAt          *time.Time `gorm:"column:offline_at"`          // 离线时间
 }
 
 // SubscribedProgress 订阅的消费进度

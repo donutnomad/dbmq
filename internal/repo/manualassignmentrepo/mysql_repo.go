@@ -30,8 +30,11 @@ func (r *mysqlRepo) Create(ctx context.Context, assignment *manualassignment.Ass
 		Topic:             assignment.Topic,
 		Partition:         assignment.Partition,
 	}
-	err := r.db.WithContext(ctx).Create(dbAssignment).Error
-	if err != nil {
+	if err := r.db.WithContext(ctx).Create(dbAssignment).Error; err != nil {
+		return err
+	}
+	// 时间由数据库生成，需要重新读取
+	if err := r.db.WithContext(ctx).First(dbAssignment, dbAssignment.ID).Error; err != nil {
 		return err
 	}
 	assignment.ID = dbAssignment.ID

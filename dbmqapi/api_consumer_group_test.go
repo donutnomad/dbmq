@@ -22,6 +22,13 @@ func (s *stubConsumerGroupRepoForRebalance) IncrementGenerationID(_ context.Cont
 	return s.generation, nil
 }
 
+func (s *stubConsumerGroupRepoForRebalance) GetGeneration(_ context.Context, groupID string) (*consumergroup.Generation, error) {
+	if groupID != "orders-group" {
+		return nil, nil
+	}
+	return &consumergroup.Generation{}, nil
+}
+
 func TestTriggerRebalanceIncrementsGeneration(t *testing.T) {
 	repo := &stubConsumerGroupRepoForRebalance{generation: 8}
 	api := NewConsumerGroupAPI(&Deps{ConsumerGroupRepo: repo})
@@ -30,6 +37,11 @@ func TestTriggerRebalanceIncrementsGeneration(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "orders-group", repo.calledGroupID)
 	require.Contains(t, resp.Message, "重新均衡已触发")
+
+	repo.calledGroupID = ""
+	_, err = api.TriggerRebalance(context.Background(), "missing")
+	require.Error(t, err)
+	require.Empty(t, repo.calledGroupID, "不存在的消费组不能被新建")
 }
 
 // stubConsumerQueryForCleanup 仅实现 cleanup 测试需要的两个方法，其他方法 panic 防止误用。

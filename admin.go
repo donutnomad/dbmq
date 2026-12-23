@@ -176,8 +176,7 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 		}
 	}
 
-	return interfaces.Guarded(ac.db).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// 删除Topic相关的所有数据
+	deleteAll := func(tx *gorm.DB) error {
 		for _, topicName := range topicNames {
 			// 1. 删除上一步之后新写入的消息
 			if err := tx.Where("topic = ?", topicName).Delete(&messagerepo.MessagePO{}).Error; err != nil {
@@ -203,6 +202,10 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 			}
 		}
 		return nil
+	}
+	// 与正在写入或编号的事务加锁顺序不同，可能死锁
+	return interfaces.RetryDeadlock(func() error {
+		return interfaces.Guarded(ac.db).WithContext(ctx).Transaction(deleteAll)
 	})
 }
 
@@ -227,6 +230,10 @@ func (ac *AdminClient) validateTopicRequest(req NewTopicRequest) error {
 	// 验证Topic名称格式（模仿Kafka的验证规则）
 	if len(req.Name) > 255 {
 		return fmt.Errorf("topic name is too long, max length is 255 characters")
+	}
+
+	if req.Config != nil && req.Config.CleanupPolicy != "" && req.Config.CleanupPolicy != "delete" {
+		return fmt.Errorf("unsupported cleanup policy %q, only \"delete\" is supported", req.Config.CleanupPolicy)
 	}
 
 	// 检查Topic是否已存在

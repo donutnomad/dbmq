@@ -8,6 +8,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
+	"gorm.io/gorm"
 )
 
 // ClusterQuery 集群级别查询接口
@@ -57,20 +58,29 @@ func (q *clusterQueryMySQL) getBasicStats(ctx context.Context) (topicCount int, 
 		partitionCount += int(topic.PartitionCount)
 	}
 
-	err = q.db.WithContext(ctx).Model(&messagerepo.MessagePO{}).Count(&messageCount).Error
+	// 从批次表累加，远少于逐条统计消息表
+	err = q.db.WithContext(ctx).Model(&messagerepo.BatchPO{}).
+		Select("COALESCE(SUM(last_id - first_id + 1), 0)").Scan(&messageCount).Error
 	return
 }
 
 func (q *clusterQueryMySQL) GetMessageTableStats(ctx context.Context) (*TableStats, error) {
 	var stats TableStats
-	err := q.db.WithContext(ctx).Raw(`
-		SELECT
-			COALESCE(TABLE_ROWS, 0) AS estimated_rows,
-			COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0) AS total_bytes
-		FROM information_schema.TABLES
-		WHERE TABLE_SCHEMA = DATABASE()
-			AND TABLE_NAME = ?
-	`, messagerepo.MessagePO{}.TableName()).Scan(&stats).Error
+	err := q.db.WithContext(ctx).Connection(func(conn *gorm.DB) error {
+		// MySQL 默认把这些统计缓存 24 小时
+		if err := conn.Exec("SET @dbmq_stats_expiry = @@SESSION.information_schema_stats_expiry, SESSION information_schema_stats_expiry = 0").Error; err != nil {
+			return err
+		}
+		defer conn.WithContext(context.WithoutCancel(ctx)).Exec("SET SESSION information_schema_stats_expiry = @dbmq_stats_expiry")
+		return conn.Raw(`
+			SELECT
+				COALESCE(TABLE_ROWS, 0) AS estimated_rows,
+				COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0) AS total_bytes
+			FROM information_schema.TABLES
+			WHERE TABLE_SCHEMA = DATABASE()
+				AND TABLE_NAME = ?
+		`, messagerepo.MessagePO{}.TableName()).Scan(&stats).Error
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -131,9 +141,8 @@ func (q *clusterQueryMySQL) GetBrokerStats(ctx context.Context) (*BrokerStats, e
 // GetActiveConsumerCount 获取活跃消费者数量
 func (q *clusterQueryMySQL) GetActiveConsumerCount(ctx context.Context, heartbeatTimeout time.Duration) (int, error) {
 	var count int64
-	cutoff := time.Now().Add(-heartbeatTimeout)
 	err := q.db.WithContext(ctx).Model(&heartbeatrepo.HeartbeatPO{}).
-		Where("last_heartbeat > ?", cutoff).
+		Where("offline = FALSE AND last_heartbeat > NOW(3) - INTERVAL ? MICROSECOND", heartbeatTimeout.Microseconds()).
 		Count(&count).Error
 	if err != nil {
 		return 0, err
@@ -144,9 +153,8 @@ func (q *clusterQueryMySQL) GetActiveConsumerCount(ctx context.Context, heartbea
 // GetActiveGroupCount 获取活跃消费组数量
 func (q *clusterQueryMySQL) GetActiveGroupCount(ctx context.Context, heartbeatTimeout time.Duration) (int, error) {
 	var count int64
-	cutoff := time.Now().Add(-heartbeatTimeout)
 	err := q.db.WithContext(ctx).Model(&heartbeatrepo.HeartbeatPO{}).
-		Where("last_heartbeat > ? AND offline = ?", cutoff, false).
+		Where("offline = FALSE AND last_heartbeat > NOW(3) - INTERVAL ? MICROSECOND", heartbeatTimeout.Microseconds()).
 		Distinct("group_id").
 		Count(&count).Error
 	if err != nil {

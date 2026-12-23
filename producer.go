@@ -8,9 +8,11 @@ import (
 	"hash/fnv"
 	"log/slog"
 	"maps"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/domain/topic"
@@ -26,6 +28,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	semconv "go.opentelemetry.io/otel/semconv/v1.28.0"
 	"go.opentelemetry.io/otel/trace"
+	"gorm.io/gorm"
 )
 
 type contextKey string
@@ -41,16 +44,18 @@ const (
 	// PUBLISH 由 Go 侧在脚本返回 1 后调用；Cluster 会将其广播到所有节点。
 	//
 	// KEYS[1]: 状态键 (例如: "mq_notify_state:{topic:partition}")
-	// ARGV[1]: 状态键的过期时间（秒）
+	// ARGV[1]: 状态键的过期时间（毫秒）
 	//
 	// 返回值: 1表示获得通知权（需要 PUBLISH），0表示通知被合并（已有其他通知在处理中）
 	producerNotifyScript = `
-if redis.call("SET", KEYS[1], "notified", "NX", "EX", ARGV[1]) then
+if redis.call("SET", KEYS[1], "notified", "NX", "PX", ARGV[1]) then
   return 1
 else
   return 0
 end
 `
+	maxKeyLength = 255 // 与 message_key 列一致。非严格 sql_mode 下，数据库会截断过长的 Key 而不报错
+
 	defaultNotificationStateTTL = 60 * time.Second // 默认通知状态TTL
 )
 
@@ -83,7 +88,13 @@ type Producer struct {
 	roundRobinCounters sync.Map              // 轮询分区计数器，map[string]*atomic.Uint32，用于线程安全的分区轮询
 	topicRepo          topic.Repo            // Topic 仓储
 	messageRepo        message.Repo          // 消息仓储
-	notifying          sync.Map              // types.PartitionInfo -> *atomic.Int64，各分区请求发送通知的次数，0 表示没有在发送
+	notifying          sync.Map              // notifyTarget -> *atomic.Int64，请求发送通知的次数，0 表示没有在发送
+}
+
+// notifyTarget 通知的对象。uncommitted 表示消息在使用方的事务中写入，尚未提交
+type notifyTarget struct {
+	types.PartitionInfo
+	uncommitted bool
 }
 
 type cachedTopicMetadata struct {
@@ -158,6 +169,12 @@ func (p *Producer) SendBatch(ctx context.Context, messages ...ProducerMessage) (
 			span.SetStatus(codes.Error, err.Error())
 			return nil, err
 		}
+		if !utf8.ValidString(msg.Key) || utf8.RuneCountInString(msg.Key) > maxKeyLength {
+			err := fmt.Errorf("message at index %d: key must be valid UTF-8 of at most %d characters", i, maxKeyLength)
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			return nil, err
+		}
 		// 消息体原样存储，数据库不再校验 JSON；非 JSON 的消息体会导致无法回滚到旧版（JSON 列），仍予以拒绝
 		if len(msg.Value) > 0 && !json.Valid(msg.Value) {
 			err := fmt.Errorf("message at index %d: value must be empty or valid JSON", i)
@@ -199,7 +216,10 @@ func (p *Producer) SendBatch(ctx context.Context, messages ...ProducerMessage) (
 		}
 	}
 
-	p.sendBatchNotifications(context.Background(), lo.Map(domainMessages, func(m *message.Message, _ int) types.PartitionInfo { return m.PartitionInfo() }))
+	_, inTx := p.config.DB.WithContext(ctx).Statement.ConnPool.(gorm.TxCommitter)
+	p.sendBatchNotifications(context.Background(), lo.Map(domainMessages, func(m *message.Message, _ int) notifyTarget {
+		return notifyTarget{PartitionInfo: m.PartitionInfo(), uncommitted: inTx}
+	}))
 
 	span.SetStatus(codes.Ok, "")
 
@@ -258,12 +278,12 @@ func (p *Producer) routeMessages(ctx context.Context, messages []ProducerMessage
 
 // sendBatchNotifications 批量发送通知，去重相同的topic-partition组合。
 // 每个分区同时只有一个 goroutine 在发送，避免 Redis 响应缓慢或挂起时随消息数量堆积
-func (p *Producer) sendBatchNotifications(ctx context.Context, partitions []types.PartitionInfo) {
+func (p *Producer) sendBatchNotifications(ctx context.Context, targets []notifyTarget) {
 	if p.redis == nil || !p.config.NotificationEnabled {
 		return
 	}
-	for _, partition := range lo.Uniq(partitions) {
-		v, _ := p.notifying.LoadOrStore(partition, new(atomic.Int64))
+	for _, target := range lo.Uniq(targets) {
+		v, _ := p.notifying.LoadOrStore(target, new(atomic.Int64))
 		requested := v.(*atomic.Int64)
 		if requested.Add(1) > 1 {
 			continue // 正在发送，完成后会再发送一次
@@ -271,7 +291,7 @@ func (p *Producer) sendBatchNotifications(ctx context.Context, partitions []type
 		go func() {
 			for {
 				n := requested.Load()
-				p.sendNotification(ctx, partition.Topic, partition.Partition)
+				p.sendNotification(ctx, target)
 				if requested.CompareAndSwap(n, 0) {
 					return
 				}
@@ -282,14 +302,22 @@ func (p *Producer) sendBatchNotifications(ctx context.Context, partitions []type
 
 // sendNotification 发送智能通知到Redis
 // 使用Lua脚本确保原子性，实现"智能通知合并"逻辑
-func (p *Producer) sendNotification(ctx context.Context, topic string, partition uint) {
+func (p *Producer) sendNotification(ctx context.Context, target notifyTarget) {
 	// 构造Redis键名。状态键使用 hash tag {topic:partition}，
 	// 与通知频道 hash 到同一 slot，保证 Redis Cluster 下行为可控。
-	stateKey := notifyStateKey(topic, partition)  // 状态键，用于防止重复通知
-	channelKey := notifyChannel(topic, partition) // 通知频道
+	stateKey := notifyStateKey(target.Topic, target.Partition)  // 状态键，用于防止重复通知
+	channelKey := notifyChannel(target.Topic, target.Partition) // 通知频道
+
+	if target.uncommitted {
+		// 不参与合并：消费者此时查不到消息，会以为通知已处理完并继续等待；收到该内容后则会反复检查一段时间
+		if err := p.redis.Publish(ctx, channelKey, notifyUncommitted).Err(); err != nil {
+			p.logger().Error("❌ [生产者通知] Redis发布通知失败", "channel", channelKey, "error", err)
+		}
+		return
+	}
 
 	// 执行Lua脚本：仅做原子去重判断，只访问单个 key，规避 CROSSSLOT 限制
-	res, err := notifyScript.Run(ctx, p.redis, []string{stateKey}, p.config.GetNotificationStateTTL().Seconds()).Result()
+	res, err := notifyScript.Run(ctx, p.redis, []string{stateKey}, max(1, p.config.GetNotificationStateTTL().Milliseconds())).Result()
 	if err != nil {
 		// 记录错误但不影响消息发送操作
 		// 通知失败不应该影响消息的可靠性
@@ -299,7 +327,7 @@ func (p *Producer) sendNotification(ctx context.Context, topic string, partition
 
 	// 脚本返回 1 表示获得通知权，由客户端正确路由 PUBLISH（集群下也能广播到订阅节点）
 	if val, ok := res.(int64); ok && val == 1 {
-		if err := p.redis.Publish(ctx, channelKey, "new_message").Err(); err != nil {
+		if err := p.redis.Publish(ctx, channelKey, notifyCommitted).Err(); err != nil {
 			// PUBLISH 失败时主动删除状态键，避免 TTL 内后续生产者被"合并"掉，
 			// 导致该分区实时通知在 TTL 窗口内静默丢失（正确性仍由 MySQL 轮询兜底）。
 			if delErr := p.redis.Del(ctx, stateKey).Err(); delErr != nil {
@@ -352,7 +380,13 @@ func (p *Producer) nextRoundRobinPartition(topic string, partitionCount uint) ui
 		return 0
 	}
 	// 获取或创建该Topic的计数器
-	counter, _ := p.roundRobinCounters.LoadOrStore(topic, &atomic.Uint32{})
+	counter, ok := p.roundRobinCounters.Load(topic)
+	if !ok {
+		// 从随机的分区开始：在事务中发送时，使用方通常为每个事务创建一个 Producer，都从 0 开始会使消息集中到分区 0
+		first := new(atomic.Uint32)
+		first.Store(rand.Uint32N(uint32(partitionCount)))
+		counter, _ = p.roundRobinCounters.LoadOrStore(topic, first)
+	}
 	// 原子性递增并取模，实现轮询
 	newVal := counter.(*atomic.Uint32).Add(1)
 	return uint(newVal-1) % partitionCount

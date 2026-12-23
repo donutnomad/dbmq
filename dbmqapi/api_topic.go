@@ -3,6 +3,7 @@ package dbmqapi
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/donutnomad/dbmq"
@@ -139,10 +140,8 @@ func (a *topicAPI) Create(ctx context.Context, req CreateTopicReq) (MessageResp,
 		Name:          req.Name,
 		NumPartitions: int(req.NumPartitions),
 	}
-	if req.Config != nil && req.Config.RetentionMs != nil {
-		topicReq.Config = &dbmq.TopicConfig{
-			RetentionMs: req.Config.RetentionMs,
-		}
+	if c := req.Config; c != nil && (c.RetentionMs != nil || c.RetentionHours != nil) {
+		topicReq.Config = &dbmq.TopicConfig{RetentionMs: c.RetentionMs, RetentionHours: c.RetentionHours}
 	}
 
 	if err := a.deps.AdminClient.CreateTopic(ctx, topicReq); err != nil {
@@ -155,21 +154,12 @@ func (a *topicAPI) Create(ctx context.Context, req CreateTopicReq) (MessageResp,
 }
 
 func (a *topicAPI) Delete(ctx context.Context, topicName string) (MessageResp, error) {
-	groups, err := a.deps.ConsumerQuery.GetAllConsumerGroupsMetrics(ctx)
+	groups, err := a.deps.ConsumerQuery.GetTopicSubscribers(ctx, topicName)
 	if err != nil {
 		return MessageResp{}, err
 	}
-	for _, group := range groups {
-		for _, assignedTopic := range group.AssignedTopics {
-			if assignedTopic == topicName {
-				return MessageResp{}, fmt.Errorf("topic %s is subscribed by consumer group %s", topicName, group.GroupID)
-			}
-		}
-		for _, lag := range group.PartitionLags {
-			if lag.Topic == topicName {
-				return MessageResp{}, fmt.Errorf("topic %s is subscribed by consumer group %s", topicName, group.GroupID)
-			}
-		}
+	if len(groups) > 0 {
+		return MessageResp{}, conflict("topic %s is subscribed by consumer group %s", topicName, strings.Join(groups, ", "))
 	}
 
 	if err := a.deps.AdminClient.DeleteTopics(ctx, []string{topicName}); err != nil {

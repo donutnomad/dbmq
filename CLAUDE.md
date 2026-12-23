@@ -78,8 +78,11 @@ DBMQ_TEST_MYSQL_DSN='user:pass@tcp(host:3306)/' DBMQ_TEST_REDIS_ADDR='host:6379'
 
 注意：
 - 迁移前确保空闲磁盘不少于 `mq_messages` 表文件的 3 倍，并结束长查询和备份，否则 DDL 会一直等待元数据锁
-- 存在未正常下线的消费者记录时，会先观察 10 秒心跳是否仍在更新；`HeartbeatInterval` 大于 10 秒时工具无法发现在线的消费者，需人工确认
+- 存在未正常下线的消费者或选主记录时，会先观察 10 秒，心跳或锁仍在更新则拒绝执行；`HeartbeatInterval` 大于 10 秒的消费者、使用自定义 `LockTable` 的协调器无法发现，需人工确认
 - 生产者没有心跳，工具无法检查；漏停的旧版生产者在迁移开始后写入会报错
+- 漏停的旧版消费者会参与分区分配却无法消费，分给它的分区会一直积压：迁移后若有消费组不消费，先检查 `mq_consumer_heartbeats` 中是否有旧版实例
+- 用 Ctrl-C 或 SIGTERM 中断时，工具会让数据库终止正在执行的语句；`kill -9` 则不会，需等它执行完才能重跑
+- 触发器、视图等引用了 `mq_messages.body` 的，需自行修改
 
 `up`、`down` 都会重建消息表（消息体列在 JSON 与 LONGBLOB 间转换），耗时与磁盘占用随表大小增长。`down` 时空消息体变为 `null`；若存在旧版无法保存的消息体，会在修改任何内容之前报错。
 
@@ -168,7 +171,7 @@ internal/query/
 - 编号以批次为单位：一次写入中同一分区的连续消息对应 `mq_message_batches` 一行（`first_id`、`last_id`、`last_seq`），与消息在同一事务写入；批次内消息的 `seq = last_seq - (last_id - id)`。`mq_messages` 写入后不再修改
 - 写入时 `last_seq` 为 NULL；提交后由编号器（`coordinator_sequencer.go` → `message.Repo.AssignSeqs`）统一编号，编号后才对消费者可见
 - **必须通过 `message.Repo.CreateBatch` 写入消息**：直接 INSERT `mq_messages` 而没有批次行的消息不会被消费，也不会被清理
-- 每个 Coordinator 实例都运行编号器，由 `mq_message_sequence` 计数行的行锁保证正确，与 Leader 无关；编号必须由单条自动提交的语句完成，**不能改为多语句事务**：持锁期间主机断电会使所有实例无法编号，直到 `wait_timeout`（默认 8 小时）。**没有 Coordinator 运行时，新消息不可消费**
+- 每个 Coordinator 实例都运行编号器，由 `mq_message_sequence` 计数行的行锁保证正确，与 Leader 无关；编号由单条自动提交的语句完成，**不能改为普通的多语句事务**：持锁期间主机断电会使所有实例无法编号，直到 `wait_timeout`（默认 8 小时）。唯一的例外是 `assignPurgeLagging`，它必须在扫描期间持有计数行的锁，因此用 `interfaces.Guarded`。**没有 Coordinator 运行时，新消息不可消费**
 - Leader 每 `SequenceInterval` 检查一次，其他实例每 500ms 检查一次；Leader 失联到重新选出期间，消息最多晚约 500ms 可消费
 - 批次的 `size_bytes` 记录消息体总字节数。**统计只查批次表，不要对 `mq_messages` 聚合 `payload`**：需读出全部消息体，会拖慢整个数据库。统计所用的列都在 `idx_consume` 中，**不要在其中聚合 `created_at`**：需要回表，耗时约为 3 倍；分区首末消息时间用 `loadPartitionTimes` 从索引首尾读取
 - 每行进度查一条消息的场景（如 `GetStaleProgress`）用常量条件逐个查询、`UNION ALL` 合并，不要写成关联子查询：优化器不会利用索引顺序，每行都会扫描整个分区
@@ -204,11 +207,16 @@ internal/query/
 ### REST API (`rest_api.go`)
 提供HTTP接口用于监控和管理，支持Dashboard UI的数据获取。
 
+由请求方造成的错误用 `badRequest`、`notFound`、`conflict`（`dbmqapi/0.go`）返回 4xx，其他错误返回 500。
+名称含 `/` 的 Topic 和消费组无法通过 HTTP 接口管理，请用 `AdminClient`。
+
 ### Dashboard UI (`dashboard-ui/`)
 基于Next.js的现代化Web管理界面：
 - 实时监控仪表板
 - Topic和消费组管理
 - 响应式设计，支持桌面和移动设备
+
+内嵌的前端由 `build-single-html.sh` 构建到 `dbmqapi/static`，**修改前端后需重新执行并提交**。它只能挂载在构建时的路径 `/console/dbmq/ui`，并从该路径推导接口地址 `/console/dbmq/api`；用 `RegisterAPIs` 自行挂载时两者须对应，`NewServer` 默认即如此。
 
 **前端 API 配置**：
 - 配置文件位置：`dashboard-ui/config/api.config.ts`（唯一配置源）
@@ -256,6 +264,10 @@ func corsMiddleware() gin.HandlerFunc {
 ### 智能通知合并
 Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避免高吞吐场景下的惊群效应。每个分区同时只有一个 goroutine 在发送通知，避免 Redis 挂起时堆积。
 
+在使用方的事务中发送时，通知早于提交，因此改发内容为 `uncommitted` 的通知，不参与合并；消费者收到后会在 5 秒内反复检查，提交更晚的消息要等到 `timeout`。
+
+消费者的订阅由后台 goroutine 维护（`notifier.go`），**主循环中不能有访问 Redis 的阻塞操作**，否则 Redis 失联时会耽误心跳。连接空闲 3 秒后主动探测，无应答则重连：go-redis 的 `PubSub.Channel` 在对端断电时不会重连，**不要改用它**。
+
 通知使用普通的 `PUBLISH`/`SUBSCRIBE`，单机、Sentinel、Cluster 行为一致。**不要改用 `SPUBLISH`/`SSUBSCRIBE`**：一个消费者的多个分区位于不同 slot，而一条连接只能订阅同一节点上的分片频道。
 
 消费者没有积压时，在空闲等待前重置合并状态（`ResetMerge`），之后必须再检查一次是否有新消息（`message.Repo.HasNew`），否则重置前后到达的消息会漏掉唤醒。有积压时不访问 Redis；重置失败后暂停 5 秒，避免 Redis 失联拖慢消费。
@@ -264,6 +276,8 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 - 等待前先查有没有尚未投递过的新消息，有就立即拉取，与是否启用通知无关；`timeout` 只在没有新消息时生效（自定义 Waiter 除外）
 - 拉取总是从已提交的位置开始，因此会再次投递未提交的消息。**不能只投递其后的新消息**：处理失败的消息会被后续提交越过
 - 分区有已投递未提交的消息时，其新消息不使 Poll 提前返回，要等提交（自动提交模式下为 Acknowledge）后或等满 `timeout`；否则每到一条新消息，全部未提交的消息都会重投一次
+- `timeout` 按累计计算：ctx 先到期的 Poll，其等待时间计入下一次，否则 ctx 期限不长于 `timeout` 时，未提交的消息永远不会重投
+- 单次拉取的消息体总量不超过 8MB（至少一条），否则大消息积压时，每次拉取都会超时
 - 因此处理完一批就提交，延迟最低；定时提交时，新消息的延迟约为提交间隔
 - 新消息可能尚未编号，因此会短暂重试；仍未编号时每秒检查一次，直到等满 `timeout`
 
@@ -273,8 +287,11 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 3. 安全提交被撤销分区的偏移量
 4. 获取新分配并恢复处理
 
+### 心跳与时间
+心跳的写入与超时判断都用数据库时间（`NOW(3)`），不受各服务时钟与 DSN 的 `loc` 影响。**不要与 `time.Now()` 直接比较**：需要在 Go 中比较时，先用 `heartbeatrepo.ClockOffset` 校正。
+
 ### 消息清理机制
-- 双重条件：消费低水位线 + 时间保留策略（Topic 的 `retention_ms` 优先于 `retention_hours`，均未配置时用 `DefaultRetentionAge`）
+- 双重条件：消费低水位线（在线且订阅了该 Topic 的消费组中最低的位置，尚无进度的按未消费计）+ 时间保留策略（Topic 的 `retention_ms` 优先于 `retention_hours`，均未配置或为 0 时用 `DefaultRetentionAge`，负数为永久保留）
 - 以批次为单位，消息与批次在同一事务删除
 - 批量删除避免长时间表锁
 - 仅在Leader Coordinator中执行
@@ -331,6 +348,9 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 - 必须连接主库，不能使用会把查询分发到从库的读写分离：从库延迟会使消费者越过尚未同步的消息
 - 异步复制下主库故障切换可能丢失最近的事务，包括消费序号计数器的推进；不能接受时使用半同步复制，并设置 `innodb_flush_log_at_trx_commit=1`、`sync_binlog=1`
 - 版本 >= 8.0
+- 隔离级别为 READ COMMITTED 或 REPEATABLE READ；READ UNCOMMITTED 会漏读消息，消费者与编号器会拒绝工作
+- `binlog_format` 为 ROW 或 MIXED；会话的 `autocommit` 不能关闭
+- 所有服务 DSN 的 `loc` 必须一致，并与会话 `time_zone` 相符：不一致时，刚发送的消息可能被当作过期清理，监控页显示的时间也不正确
 - 使用方必须设置连接池的 `SetMaxIdleConns`，建议与 `SetMaxOpenConns` 相同。Go 默认只保留 2 个空闲连接，并发高时会不断新建连接，耗尽本机端口后报 `can't assign requested address`，发送与消费随之停顿
 - 需要调优`innodb_buffer_pool_size`等参数
 - 建议启用慢查询日志监控
@@ -601,7 +621,7 @@ func corsMiddleware() gin.HandlerFunc {
 NEXT_PUBLIC_API_BASE_URL=https://api.your-domain.com
 
 # 生产环境后端配置
-MYSQL_DSN=user:pass@tcp(mysql-host:3306)/dbmq_prod?charset=utf8mb4
+MYSQL_DSN=user:pass@tcp(mysql-host:3306)/dbmq_prod?charset=utf8mb4&parseTime=true&loc=Local
 REDIS_ADDR=redis-host:6379
 REDIS_PASSWORD=your-redis-password
 ```

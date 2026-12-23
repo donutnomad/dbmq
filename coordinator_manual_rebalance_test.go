@@ -106,7 +106,7 @@ func (m *rebalanceHeartbeatRepo) DeleteByGroup(_ context.Context, _ string) erro
 	return nil
 }
 
-func (m *rebalanceHeartbeatRepo) DeleteExpired(_ context.Context, _ time.Time, _ int) (int64, error) {
+func (m *rebalanceHeartbeatRepo) DeleteExpired(_ context.Context, _ time.Duration, _ int) (int64, error) {
 	return 0, nil
 }
 
@@ -196,7 +196,7 @@ func (rebalanceProgressRepo) BatchCommitOffsetsWithWatermark(context.Context, st
 func (rebalanceProgressRepo) CommitWithSubscriptionRegistration(context.Context, string, uint, types.PartitionInfo, int64, int64) error {
 	return nil
 }
-func (rebalanceProgressRepo) GetLowWatermarks(context.Context) (map[types.PartitionInfo]int64, error) {
+func (rebalanceProgressRepo) GetLowWatermarks(context.Context, []*topic.Topic) (map[types.PartitionInfo]int64, error) {
 	return nil, nil
 }
 func (rebalanceProgressRepo) DeleteByGroup(context.Context, string) error {

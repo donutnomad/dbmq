@@ -2,17 +2,12 @@ package query
 
 import (
 	"fmt"
+	"math"
 	"slices"
-	"strings"
 
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"gorm.io/gorm"
-)
-
-const (
-	lagScansPerQuery    = 50  // 单条 SQL 中 UNION ALL 的分支数
-	lagPositionsPerScan = 200 // 单次扫描同时计算的位置数
 )
 
 type partitionLagCounts struct {
@@ -63,7 +58,7 @@ func loadLagCounts(tx *gorm.DB, progress []consumerprogressrepo.ProgressPO, stat
 }
 
 // countAfter 统计各位置之后（不含该位置）已编号的消息数。
-// 同一分区的所有位置合并为一次扫描，起点为其中最小的位置，因此开销取决于最大积压，与消费组数量无关。
+// 同一分区以相邻位置分段，每段只扫描一次再逐段累加，因此扫描的批次数取决于最大积压，与消费组数量无关。
 // stats 可为 nil；提供时，位于分区首尾之外的位置直接得出结果，不再扫描。
 func countAfter(tx *gorm.DB, positions []seqPosition, stats *batchStatsMap) (map[seqPosition]int64, error) {
 	result := make(map[seqPosition]int64, len(positions))
@@ -83,66 +78,47 @@ func countAfter(tx *gorm.DB, positions []seqPosition, stats *batchStatsMap) (map
 		seqs[pos.partition] = append(seqs[pos.partition], pos.seq)
 	}
 
-	type scan struct {
-		partition lagLookupKey
-		seqs      []int64 // 升序
+	type segment struct {
+		seqPosition
+		end int64 // 含
 	}
-	var scans []scan
+	type segmentCount struct {
+		Idx    int    `gorm:"column:idx"`
+		Count  int64  `gorm:"column:message_count"`
+		Before *int64 `gorm:"column:before_first"` // 段内首个批次的首条消息的 seq 减一
+	}
+	var segments []segment // 同一分区的各段相邻，位置降序
 	for partition, list := range seqs {
 		slices.Sort(list)
-		for chunk := range slices.Chunk(slices.Compact(list), lagPositionsPerScan) {
-			scans = append(scans, scan{partition, chunk})
+		list = slices.Compact(list)
+		end := int64(math.MaxInt64)
+		for _, seq := range slices.Backward(list) {
+			segments = append(segments, segment{seqPosition{partition, seq}, end})
+			end = seq
 		}
 	}
-
-	query := func(scans []scan) error {
-		width := 0
-		for _, s := range scans {
-			width = max(width, len(s.seqs))
-		}
-		var sb strings.Builder
-		var args []any
-		for i, s := range scans {
-			if i > 0 {
-				sb.WriteString(" UNION ALL ")
-			}
-			fmt.Fprintf(&sb, "(SELECT %d", i)
-			for col := range width {
-				// UNION 各分支列数必须相同，不足的列重复最后一个位置
-				seq := s.seqs[min(col, len(s.seqs)-1)]
-				fmt.Fprintf(&sb, ", COALESCE(SUM(LEAST(`last_id` - `first_id` + 1, GREATEST(0, `last_seq` - (%d)))), 0)", seq)
-			}
-			// FORCE INDEX 且以常量作为下界，才能只扫描积压部分
-			fmt.Fprintf(&sb, " FROM "+messagerepo.BatchPO{}.TableName()+" FORCE INDEX (`idx_consume`)"+
-				" WHERE `topic` = ? AND `partition` = ? AND `last_seq` > (%d))", s.seqs[0])
-			args = append(args, s.partition.Topic, s.partition.Partition)
-		}
-
-		rows, err := tx.Raw(sb.String(), args...).Rows()
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		values := make([]int64, width+1)
-		dest := make([]any, len(values))
-		for i := range values {
-			dest[i] = &values[i]
-		}
-		for rows.Next() {
-			if err := rows.Scan(dest...); err != nil {
-				return err
-			}
-			s := scans[values[0]]
-			for i, seq := range s.seqs {
-				result[seqPosition{s.partition, seq}] = values[i+1]
-			}
-		}
-		return rows.Err()
+	counts := make(map[segment]segmentCount, len(segments))
+	// FORCE INDEX 且以常量作为边界，才能只扫描积压部分
+	err := unionAll(tx, segments, func(i int, s segment) (string, []any) {
+		return fmt.Sprintf("SELECT %d AS idx, COALESCE(SUM(`last_id` - `first_id` + 1), 0) AS message_count, MIN(`last_seq` - (`last_id` - `first_id`)) - 1 AS before_first"+
+			" FROM "+messagerepo.BatchPO{}.TableName()+" FORCE INDEX (`idx_consume`)"+
+			" WHERE `topic` = ? AND `partition` = ? AND `last_seq` > (%d) AND `last_seq` <= %d", i, s.seq, s.end), []any{s.partition.Topic, s.partition.Partition}
+	}, func(s segment, c segmentCount) { counts[s] = c }, func(c segmentCount) int { return c.Idx })
+	if err != nil {
+		return nil, err
 	}
-	for chunk := range slices.Chunk(scans, lagScansPerQuery) {
-		if err := query(chunk); err != nil {
-			return nil, err
+
+	var total, before int64
+	for i, s := range segments {
+		if i == 0 || s.partition != segments[i-1].partition {
+			total, before = 0, math.MaxInt64
 		}
+		total += counts[s].Count
+		if b := counts[s].Before; b != nil {
+			before = *b
+		}
+		// 位置可能落在其后首个批次的中间，减去该批次中不晚于此位置的部分
+		result[s.seqPosition] = total - max(0, s.seq-before)
 	}
 	return result, nil
 }
