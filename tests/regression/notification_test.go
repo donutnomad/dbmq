@@ -61,6 +61,35 @@ func wokenByNotification(t *testing.T, c *dbmq.Consumer, p *dbmq.Producer, topic
 	return r.at.Sub(sentAt) < timeout*2/3 // 短于收不到通知时的检查间隔 5 秒；磁盘卡顿时发送与编号可能各慢一两秒
 }
 
+// 收不到通知时，等待中的 Poll 仍须在约 5 秒内发现新消息，不能等满 timeout。
+// 订阅正常也可能收不到，例如 Redis Cluster 中另一个主节点故障，使发布失败。
+func TestNotification_Missed(t *testing.T) {
+	t.Parallel()
+	redisVariants(t, func(t *testing.T, db *gorm.DB, topic string, rdb redis.UniversalClient) {
+		createTopic(t, db, topic, 1, nil)
+		startCoordinator(t, db)
+		c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil, GroupID: "g"}, topic)
+		waitReady(t, c)
+		p := newProducer(t, db) // 不发送通知
+		for range 2 {
+			var sentAt time.Time
+			sent := make(chan struct{})
+			go func() {
+				defer close(sent)
+				time.Sleep(time.Second)
+				sentAt = time.Now()
+				send(t, p, topic, 1)
+			}()
+			ms, err := c.Poll(bg, 30*time.Second)
+			<-sent
+			require.NoError(t, err)
+			require.Len(t, ms, 1)
+			assert.Less(t, time.Since(sentAt), 8*time.Second)
+			require.NoError(t, c.CommitMessage(bg, ms[0]))
+		}
+	})
+}
+
 // 数据库匹配 Topic 时不区分大小写，生产者、消费者的写法与创建时不同也须能实时唤醒；发送结果保留调用方的写法。
 // 通知早于编号。编号推迟期间如果有大量其他消息写入，编号后消费者仍须很快收到，而不是等满 timeout。
 func TestNotification_NumberingDelayed(t *testing.T) {

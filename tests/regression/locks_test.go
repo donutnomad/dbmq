@@ -4,6 +4,7 @@ package regression
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"slices"
 	"testing"
@@ -101,6 +102,23 @@ func TestRebalance_LocksOnlyItsGroup(t *testing.T) {
 			assert.NoError(t, err, "被其他消费组的心跳阻塞")
 		})
 	}
+}
+
+// 事务的快照建立后，Topic 被其他会话删除：再创建时须真正创建，不能因快照中仍存在而报告成功。
+func TestAdmin_CreateTopicWithStaleSnapshot(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		require.EqualValues(t, 1, countRows(t, tx, "mq_topics")) // 建立快照
+		admin := dbmq.NewAdminClient(tx)
+		require.NoError(t, dbmq.NewAdminClient(db).DeleteTopics(bg, []string{"t"}))
+		require.NoError(t, admin.CreateTopicIfNotExist(bg, dbmq.NewTopicRequest{Name: "t", NumPartitions: 1}))
+		_, err := newProducer(t, tx).Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
+		return err
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}))
+	assert.EqualValues(t, 1, countRows(t, db, "mq_topics"))
+	assert.EqualValues(t, 1, countRows(t, db, "mq_message_batches"))
 }
 
 // 删除占大部分行的消费组时，不得等待或锁住其他消费组的心跳、进度与规则。

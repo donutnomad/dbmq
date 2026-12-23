@@ -14,6 +14,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
+	"github.com/donutnomad/dbmq/internal/types"
 	"github.com/donutnomad/dbmq/logger"
 	"github.com/redis/go-redis/v9"
 )
@@ -152,14 +153,14 @@ func (c *Consumer) Acknowledge(messages ...ConsumerMessage) {
 
 // CommitSync 同步提交已由 Acknowledge 确认的消费进度
 // 只拉取而未确认的消息不会提交，会再次投递；没有已确认的消息时直接返回 nil
-// ctx 用于控制超时，因为提交涉及数据库操作
+// ctx 用于控制超时，因为提交涉及数据库操作；在事务中提交见 CommitMessage
 func (c *Consumer) CommitSync(ctx context.Context) error {
 	return c.actor.CommitSync(ctx)
 }
 
 // CommitMessage 确认并提交单条消息及同分区在它之前的消息
 // 分区已在重新均衡中移走时忽略并返回 nil：该消息会由新的持有者再次处理
-// ctx 用于控制超时
+// ctx 用于控制超时。ConsumerConfig.DB 按 ctx 返回事务时，进度随该事务提交；事务回滚后，消息会重新投递
 func (c *Consumer) CommitMessage(ctx context.Context, msg ConsumerMessage) error {
 	c.logger().Debug(fmt.Sprintf("🔍 [CommitMessage] Topic: %s, Partition: %d, ID: %d, Seq: %d",
 		msg.Topic, msg.Partition, msg.ID, msg.Seq))
@@ -169,11 +170,7 @@ func (c *Consumer) CommitMessage(ctx context.Context, msg ConsumerMessage) error
 		return fmt.Errorf("commit message %d of %s-%d: Seq is required, pass the message returned by Poll", msg.ID, msg.Topic, msg.Partition)
 	}
 
-	// 先 Acknowledge，然后 CommitSync
-	if err := c.actor.acknowledge(ctx, msg); err != nil {
-		return err
-	}
-	return c.actor.CommitSync(ctx)
+	return c.actor.commit(ctx, map[types.PartitionInfo]int64{msg.PartitionInfo(): msg.Seq})
 }
 
 func (c *Consumer) logger() *slog.Logger {

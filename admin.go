@@ -281,9 +281,20 @@ func (ac *AdminClient) validateTopicRequest(ctx context.Context, req NewTopicReq
 		return fmt.Errorf("failed to check topic existence: %w", err)
 	}
 	for _, t := range similar {
-		if t.Same && strings.EqualFold(t.TopicName, req.Name) {
-			return &ErrTopicAlreadyExists{TopicName: req.Name}
+		if !t.Same || !strings.EqualFold(t.TopicName, req.Name) {
+			continue
 		}
+		if db := ac.db.WithContext(ctx); interfaces.InTransaction(db) {
+			// 事务的快照可能较旧，Topic 在此之后已被删除
+			var current []string
+			if err := db.Raw("SELECT topic_name FROM "+topicrepo.TopicPO{}.TableName()+" WHERE topic_name = ? FOR SHARE", req.Name).Scan(&current).Error; err != nil {
+				return fmt.Errorf("failed to check topic existence: %w", err)
+			}
+			if len(current) == 0 {
+				return nil
+			}
+		}
+		return &ErrTopicAlreadyExists{TopicName: req.Name}
 	}
 	if len(similar) > 0 {
 		// 分配分区时只忽略大小写，数据库则取决于排序规则。两者对名称是否相同的判断不一致时，消息会无人消费，或投递给另一个 Topic 的消费者

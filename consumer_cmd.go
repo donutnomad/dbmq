@@ -92,10 +92,13 @@ func NewSubscribeCmd(topics []string) SubscribeCmd {
 	return SubscribeCmd{BaseCmd: NewBaseCmd[SubscribeResult](context.Background()), Topics: topics}
 }
 
-type CommitCmd struct{ BaseCmd[error] }
+type CommitCmd struct {
+	BaseCmd[error]
+	Offsets map[types.PartitionInfo]int64 // 提交前先确认的位置，可为空
+}
 
-func NewCommitCmd(ctx context.Context) CommitCmd {
-	return CommitCmd{BaseCmd: NewBaseCmd[error](ctx)}
+func NewCommitCmd(ctx context.Context, offsets map[types.PartitionInfo]int64) CommitCmd {
+	return CommitCmd{BaseCmd: NewBaseCmd[error](ctx), Offsets: offsets}
 }
 
 type UpdateOffsetsCmd struct {

@@ -45,6 +45,7 @@ type ConsumerActor struct {
 	assignment      []types.PartitionInfo
 	consumedSeqs    map[types.PartitionInfo]int64
 	offsetsToCommit map[types.PartitionInfo]int64
+	unconfirmed     map[types.PartitionInfo]int64 // 在使用方的事务中提交、尚不知该事务是否回滚的位置，见 confirmProgress
 	topics          []string
 
 	// 依赖（接口）
@@ -166,6 +167,7 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 		assignment:      nil,
 		consumedSeqs:    make(map[types.PartitionInfo]int64),
 		offsetsToCommit: make(map[types.PartitionInfo]int64),
+		unconfirmed:     make(map[types.PartitionInfo]int64),
 		topics:          config.Topics,
 		clock:           NewRealClock(),
 		stopCh:          make(chan struct{}),
@@ -284,7 +286,7 @@ func (a *ConsumerActor) handleCommand(cmd Command) {
 	case SubscribeCmd:
 		sendResult(c.Result(), a.handleSubscribe(c.Topics))
 	case CommitCmd:
-		sendResult(c.Result(), a.handleCommit(c.context()))
+		sendResult(c.Result(), a.handleCommit(c.context(), c.Offsets))
 	case UpdateOffsetsCmd:
 		sendResult(c.Result(), a.handleUpdateOffsets(c.Offsets))
 	default:
@@ -337,7 +339,7 @@ func (a *ConsumerActor) autoCommitLoop() {
 	for {
 		select {
 		case <-ticker.C():
-			cmd := NewCommitCmd(a.loopCtx)
+			cmd := NewCommitCmd(a.loopCtx, nil)
 			result, err := sendCmd(a, cmd, cmd.ResultChan())
 			if err != nil {
 				if a.loopCtx.Err() != nil {
@@ -431,11 +433,32 @@ func (a *ConsumerActor) handleHeartbeat(ctx context.Context) error {
 // handlePollSnapshot 返回 Poll 流程所需的状态快照（纯读，快速返回）
 // Assignment 与 Offsets 在同一条命令内克隆，保证两者一致
 func (a *ConsumerActor) handlePollSnapshot() PollSnapshotResult {
+	a.confirmProgress()
 	return PollSnapshotResult{
 		State:        a.stateMachine.Get(),
 		GenerationID: a.generationID,
 		Assignment:   slices.Clone(a.assignment),
 		Offsets:      maps.Clone(a.consumedSeqs),
+	}
+}
+
+// confirmProgress 确认在使用方的事务中提交的进度：事务已提交的推进消费位置；已回滚的不变，消息会重新投递。
+// 事务尚未结束时同样读不到，留待下次 Poll 确认
+func (a *ConsumerActor) confirmProgress() {
+	maps.DeleteFunc(a.unconfirmed, func(p types.PartitionInfo, seq int64) bool { return seq <= a.consumedSeqs[p] })
+	if len(a.unconfirmed) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(a.lifecycleCtx, 5*time.Second)
+	defer cancel()
+	committed, err := a.progressRepo.GetCommittedOffsets(ctx, a.config.GroupID, slices.Collect(maps.Keys(a.unconfirmed)))
+	if err != nil {
+		a.logger().Warn("读取事务中提交的进度失败", "error", err, "consumer-id", a.id)
+		return
+	}
+	for _, c := range committed {
+		p := types.PartitionInfo{Topic: c.Topic, Partition: c.Partition}
+		a.consumedSeqs[p] = max(c.LastConsumedSeq, a.consumedSeqs[p])
 	}
 }
 
@@ -691,6 +714,7 @@ type mergedNotifier interface {
 }
 
 const (
+	idleRecheck        = 5 * time.Second // 空闲等待期间检查新消息的间隔，见 Poll
 	resetMergeTimeout  = time.Second     // 等待重置完成的时间上限
 	resetMergeCooldown = 5 * time.Second // 重置失败后暂停重置的时间
 )
@@ -805,14 +829,14 @@ var notifiedFetchRetryDelays = []time.Duration{
 const maxNotifiedFetchRetry = 500 * time.Millisecond
 
 // unnumberedRecheck 重试后新消息仍未编号时，再次检查的间隔。
-// 编号因 Leader 切换、磁盘卡顿等推迟时不会再有通知，等满 timeout 会使延迟远大于编号的耗时
+// 编号因 Leader 切换、磁盘卡顿等推迟时不会再有通知，只靠 idleRecheck 会使延迟远大于编号的耗时
 const unnumberedRecheck = time.Second
 
 // expectWatch 得知有新消息后，未取到之前持续检查的时长。
 // 通知只有一次，且早于编号；而 message.Repo.HasNew 只查最近的批次，编号之前若有大量其他批次写入，就查不到它了
 const expectWatch = 20 * time.Second
 
-// uncommittedWatch 收到事务中的消息的通知后，检查其是否已提交的时长。更晚提交的消息等满 timeout 才会被发现
+// uncommittedWatch 收到事务中的消息的通知后，检查其是否已提交的时长。更晚提交的消息每 idleRecheck 检查一次
 const uncommittedWatch = 5 * time.Second
 
 // notReadyDelay 尚未就绪时，Poll 返回 ErrRebalanceInProgress 之前的最长等待时间
@@ -970,6 +994,7 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 	// 清理被撤销分区的状态
 	for _, p := range revokedPartitions {
 		delete(a.offsetsToCommit, p)
+		delete(a.unconfirmed, p)
 		delete(a.consumedSeqs, p)
 	}
 
@@ -1067,7 +1092,8 @@ func (a *ConsumerActor) handleSubscribe(topics []string) SubscribeResult {
 }
 
 // handleCommit 处理提交命令
-func (a *ConsumerActor) handleCommit(ctx context.Context) error {
+func (a *ConsumerActor) handleCommit(ctx context.Context, offsets map[types.PartitionInfo]int64) error {
+	a.handleUpdateOffsets(offsets)
 	return a.commitOffsetsInternal(ctx)
 }
 
@@ -1080,7 +1106,15 @@ func (a *ConsumerActor) commitOffsetsInternal(ctx context.Context) error {
 	commitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	if err := a.progressRepo.BatchCommitOffsets(commitCtx, a.config.GroupID, a.generationID, a.offsetsToCommit); err != nil {
+	err := a.progressRepo.BatchCommitOffsets(commitCtx, a.config.GroupID, a.generationID, a.offsetsToCommit)
+	if a.config.DB != nil && interfaces.InTransaction(a.config.DB.WithContext(ctx)) {
+		// 该事务可能回滚，因此不推进消费位置；也不能留到之后再提交，否则回滚后消息会被越过
+		for p, seq := range a.offsetsToCommit {
+			a.unconfirmed[p] = max(seq, a.unconfirmed[p])
+		}
+		clear(a.offsetsToCommit)
+	}
+	if err != nil {
 		return errors.Wrap(err, "batch commit offsets")
 	}
 
@@ -1231,13 +1265,10 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 			if time.Now().Before(a.expectUntil) {
 				maxWait = min(maxWait, unnumberedRecheck)
 			}
-			// 重置失败后，后续通知可能一直被生产者合并掉，暂停期结束时须醒来重新重置，不能等满 timeout
-			if cooldown := time.Until(a.resetAfter); cooldown > 0 {
-				maxWait = min(maxWait, cooldown)
-			}
-			// 订阅未生效（Redis 宕机、没有订阅权限等）时收不到通知，生效时会被唤醒
-			if a.notifier != nil && !a.notifier.IsHealthy() {
-				maxWait = min(maxWait, resetMergeCooldown)
+			// 不能只依赖通知：订阅正常时也可能收不到。例如 Redis Cluster 中另一个主节点故障而发布失败；
+			// 主从切换后、旧主降级前，订阅仍在旧主上；重置失败后，通知一直被生产者合并掉
+			if !a.customWaiter || a.notifier != nil {
+				maxWait = min(maxWait, idleRecheck)
 			}
 		}
 
@@ -1282,7 +1313,13 @@ func (a *ConsumerActor) Close() {
 // CommitSync 同步提交所有当前分配分区的消费进度
 // ctx 用于控制超时，因为提交涉及数据库操作
 func (a *ConsumerActor) CommitSync(ctx context.Context) error {
-	cmd := NewCommitCmd(ctx)
+	return a.commit(ctx, nil)
+}
+
+// commit 确认 offsets 并提交，两者在同一个命令中完成：ctx 在两者之间到期时，不会留下已确认的位置，
+// 否则使用方因此回滚事务后，它们会随之后的提交一起提交
+func (a *ConsumerActor) commit(ctx context.Context, offsets map[types.PartitionInfo]int64) error {
+	cmd := NewCommitCmd(ctx, offsets)
 	result, err := sendCmd(a, cmd, cmd.ResultChan())
 	if err != nil {
 		return err
@@ -1326,14 +1363,6 @@ func (a *ConsumerActor) isReady(ctx context.Context) bool {
 // Acknowledge 确认一批消息已经成功处理
 // 这会将这批消息中最大的偏移量标记为准备提交
 func (a *ConsumerActor) Acknowledge(messages ...ConsumerMessage) {
-	_ = a.acknowledge(context.Background(), messages...)
-}
-
-func (a *ConsumerActor) acknowledge(ctx context.Context, messages ...ConsumerMessage) error {
-	if len(messages) == 0 {
-		return nil
-	}
-
 	// 按分区分组消息
 	offsets := make(map[types.PartitionInfo]int64)
 	for _, msg := range messages {
@@ -1346,12 +1375,11 @@ func (a *ConsumerActor) acknowledge(ctx context.Context, messages ...ConsumerMes
 		offsets[p] = max(msg.Seq, offsets[p])
 	}
 	if len(offsets) == 0 {
-		return nil
+		return
 	}
 
-	cmd := NewUpdateOffsetsCmd(ctx, offsets)
-	_, err := sendCmd(a, cmd, cmd.ResultChan())
-	return err
+	cmd := NewUpdateOffsetsCmd(context.Background(), offsets)
+	_, _ = sendCmd(a, cmd, cmd.ResultChan())
 }
 
 func (a *ConsumerActor) logger() *slog.Logger {

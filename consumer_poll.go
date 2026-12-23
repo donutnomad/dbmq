@@ -158,7 +158,7 @@ func (c *Consumer) PollLoop(ctx context.Context, timeout time.Duration, onMessag
 // Poll 从订阅的Topic和分区中拉取消息
 //
 // timeout 是没有新消息时的最长等待时间，调用时已有尚未投递过的消息则立即返回。注意：
-//   - 未启用 Redis 通知时，等待期间到达的消息要等满 timeout 才会返回
+//   - 未启用或收不到 Redis 通知时，等待期间到达的消息最多晚 5 秒返回
 //   - 每次都从已提交的位置开始拉取，未提交的消息会再次投递，每个分区一次最多 PollFetchLimit 条：
 //     处理完一批就应提交（自动提交模式下为 Acknowledge），攒很多批再提交会使大部分拉取都是重复的消息
 //   - 分区有已投递未提交的消息时，新到达的消息不会使 Poll 提前返回，要等提交后或等满 timeout

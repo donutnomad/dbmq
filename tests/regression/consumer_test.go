@@ -4,6 +4,7 @@ package regression
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"strings"
@@ -319,4 +320,72 @@ func TestProgress_RegisterKeepsExisting(t *testing.T) {
 	assert.EqualValues(t, 100, committed(t, db, "g", "t", 0))
 	require.NoError(t, progress.CommitOffset(bg, "g", 1, p, 150))
 	assert.EqualValues(t, 150, committed(t, db, "g", "t", 0))
+}
+
+// 在业务事务中提交进度：事务回滚后，消息须重新投递，也不得随之后的提交被越过；事务提交后，不得重复投递。
+func TestCommit_InUserTransaction(t *testing.T) {
+	t.Parallel()
+	expired, cancel := context.WithCancel(bg)
+	cancel()
+	for name, c := range map[string]struct {
+		ctx      context.Context // 提交进度所用的 ctx，不影响事务
+		rollback bool
+	}{"提交": {bg, false}, "回滚": {bg, true}, "提交进度失败后回滚": {expired, true}} {
+		for _, auto := range []bool{false, true} {
+			if auto && c.rollback {
+				continue // 自动提交模式下，确认后不会再次投递
+			}
+			t.Run(fmt.Sprintf("%s/自动提交=%v", name, auto), func(t *testing.T) {
+				t.Parallel()
+				db := newDB(t)
+				createTopic(t, db, "t", 2, nil)
+				startCoordinator(t, db)
+				consumer := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g", EnableAutoCommit: auto}, "t")
+				waitReady(t, consumer)
+				p := newProducer(t, db)
+				send(t, p, "t", 2) // 每个分区一条
+				ms := pollBatch(t, consumer, 2)
+
+				for range 20 { // ctx 到期时，命令可能送达也可能没有
+					tx := db.Begin()
+					require.NoError(t, tx.Error)
+					err := consumer.CommitMessage(context.WithValue(c.ctx, txKey{}, tx), ms[0])
+					if c.ctx == bg {
+						require.NoError(t, err)
+					}
+					if c.rollback {
+						require.NoError(t, tx.Rollback().Error)
+					} else {
+						require.NoError(t, tx.Commit().Error)
+					}
+				}
+				require.NoError(t, consumer.CommitMessage(bg, ms[1])) // 不得连同已回滚的一起提交
+
+				again := pollFor(t, consumer, 3*time.Second)
+				if c.rollback {
+					require.NotEmpty(t, again, "回滚后没有重新投递")
+					for _, m := range again {
+						assert.Equal(t, ms[0].ID, m.ID)
+					}
+					require.NoError(t, consumer.CommitMessage(bg, ms[0]))
+				} else {
+					assert.Empty(t, again)
+				}
+				next := send(t, p, "t", 2)
+				got := pollBatch(t, consumer, 2)
+				assert.ElementsMatch(t, next, []int64{got[0].ID, got[1].ID})
+			})
+		}
+	}
+}
+
+// pollFor 在 d 内反复拉取，返回收到的全部消息
+func pollFor(t *testing.T, c *dbmq.Consumer, d time.Duration) (all []dbmq.ConsumerMessage) {
+	t.Helper()
+	for end := time.Now().Add(d); time.Now().Before(end); {
+		ms, err := c.Poll(bg, 200*time.Millisecond)
+		require.NoError(t, err)
+		all = append(all, ms...)
+	}
+	return all
 }
