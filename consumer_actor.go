@@ -277,7 +277,7 @@ func (a *ConsumerActor) handleCommand(cmd Command) {
 	case HeartbeatCmd:
 		sendResult(c.Result(), a.handleHeartbeat(c.context()))
 	case PollSnapshotCmd:
-		sendResult(c.Result(), a.handlePollSnapshot())
+		sendResult(c.Result(), a.handlePollSnapshot(c.Committed))
 	case RebalanceCmd:
 		sendResult(c.Result(), a.handleRebalance(c.context(), c.NewGeneration, c.NewPartitions))
 	case CloseCmd:
@@ -289,7 +289,7 @@ func (a *ConsumerActor) handleCommand(cmd Command) {
 	case PrepareTxCommitCmd:
 		sendResult(c.Result(), a.handlePrepareTxCommit(c.Offsets))
 	case CommitCmd:
-		sendResult(c.Result(), a.handleCommit(c.context(), c.Offsets))
+		sendResult(c.Result(), a.handleCommit(c.context()))
 	case UpdateOffsetsCmd:
 		sendResult(c.Result(), a.handleUpdateOffsets(c.Offsets))
 	default:
@@ -342,7 +342,7 @@ func (a *ConsumerActor) autoCommitLoop() {
 	for {
 		select {
 		case <-ticker.C():
-			cmd := NewCommitCmd(a.loopCtx, nil)
+			cmd := NewCommitCmd(a.loopCtx)
 			result, err := sendCmd(a, cmd, cmd.ResultChan())
 			if err != nil {
 				if a.loopCtx.Err() != nil {
@@ -435,8 +435,13 @@ func (a *ConsumerActor) handleHeartbeat(ctx context.Context) error {
 
 // handlePollSnapshot 返回 Poll 流程所需的状态快照（纯读，快速返回）
 // Assignment 与 Offsets 在同一条命令内克隆，保证两者一致
-func (a *ConsumerActor) handlePollSnapshot() PollSnapshotResult {
-	a.confirmProgress()
+func (a *ConsumerActor) handlePollSnapshot(committed map[types.PartitionInfo]int64) PollSnapshotResult {
+	for p, seq := range committed {
+		if slices.Contains(a.assignment, p) {
+			a.consumedSeqs[p] = max(seq, a.consumedSeqs[p])
+		}
+	}
+	maps.DeleteFunc(a.unconfirmed, func(p types.PartitionInfo, seq int64) bool { return seq <= a.consumedSeqs[p] })
 	return PollSnapshotResult{
 		State:        a.stateMachine.Get(),
 		GenerationID: a.generationID,
@@ -445,26 +450,6 @@ func (a *ConsumerActor) handlePollSnapshot() PollSnapshotResult {
 
 		Unconfirmed:   maps.Clone(a.unconfirmed),
 		UnconfirmedAt: a.unconfirmedAt,
-	}
-}
-
-// confirmProgress 确认在使用方的事务中提交的进度：事务已提交的推进消费位置；已回滚的不变，消息会重新投递。
-// 事务尚未结束时同样读不到，留待下次 Poll 确认
-func (a *ConsumerActor) confirmProgress() {
-	maps.DeleteFunc(a.unconfirmed, func(p types.PartitionInfo, seq int64) bool { return seq <= a.consumedSeqs[p] })
-	if len(a.unconfirmed) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(a.lifecycleCtx, 5*time.Second)
-	defer cancel()
-	committed, err := a.progressRepo.GetCommittedOffsets(ctx, a.config.GroupID, slices.Collect(maps.Keys(a.unconfirmed)))
-	if err != nil {
-		a.logger().Warn("读取事务中提交的进度失败", "error", err, "consumer-id", a.id)
-		return
-	}
-	for _, c := range committed {
-		p := types.PartitionInfo{Topic: c.Topic, Partition: c.Partition}
-		a.consumedSeqs[p] = max(c.LastConsumedSeq, a.consumedSeqs[p])
 	}
 }
 
@@ -480,9 +465,31 @@ func checkPollable(state ConsumerState, groupID string) error {
 	}
 }
 
-// pollSnapshot 获取 actor 状态快照
+// pollSnapshot 获取 actor 状态快照，并确认在使用方的事务中提交的进度：事务已提交的推进消费位置；
+// 已回滚的不变，消息会重新投递。事务尚未结束时同样读不到，留待下次确认
 func (a *ConsumerActor) pollSnapshot(ctx context.Context) (PollSnapshotResult, error) {
-	cmd := NewPollSnapshotCmd(ctx)
+	cmd := NewPollSnapshotCmd(ctx, nil)
+	snap, err := sendCmd(a, cmd, cmd.ResultChan())
+	if err != nil || len(snap.Unconfirmed) == 0 {
+		return snap, err
+	}
+	// 在调用者 goroutine 中读取：连接池被业务事务占满时，若主循环等待空闲连接，这些事务又在等主循环处理提交，会互相等待。
+	// 不能使用调用方 ctx 中的事务，否则会读到其中尚未提交的进度
+	readCtx, cancel := context.WithTimeout(a.lifecycleCtx, a.config.GetPollFetchTimeout())
+	defer cancel()
+	defer context.AfterFunc(ctx, cancel)()
+	progress, err := a.progressRepo.GetCommittedOffsets(readCtx, a.config.GroupID, slices.Collect(maps.Keys(snap.Unconfirmed)))
+	if err != nil {
+		if ctx.Err() != nil {
+			return snap, ctx.Err()
+		}
+		a.logger().Warn("读取事务中提交的进度失败", "error", err, "consumer-id", a.id)
+		return snap, nil
+	}
+	committed := lo.SliceToMap(progress, func(c *consumerprogress.Progress) (types.PartitionInfo, int64) {
+		return types.PartitionInfo{Topic: c.Topic, Partition: c.Partition}, c.LastConsumedSeq
+	})
+	cmd = NewPollSnapshotCmd(ctx, committed)
 	return sendCmd(a, cmd, cmd.ResultChan())
 }
 
@@ -1106,8 +1113,7 @@ func (a *ConsumerActor) handleSubscribe(topics []string) SubscribeResult {
 }
 
 // handleCommit 处理提交命令
-func (a *ConsumerActor) handleCommit(ctx context.Context, offsets map[types.PartitionInfo]int64) error {
-	a.handleUpdateOffsets(offsets)
+func (a *ConsumerActor) handleCommit(ctx context.Context) error {
 	return a.commitOffsetsInternal(ctx)
 }
 
@@ -1347,15 +1353,10 @@ func (a *ConsumerActor) Close() {
 // CommitSync 同步提交所有当前分配分区的消费进度
 // ctx 用于控制超时，因为提交涉及数据库操作
 func (a *ConsumerActor) CommitSync(ctx context.Context) error {
-	return a.commit(ctx, nil)
-}
-
-// commit 确认 offsets 并提交；offsets 为 nil 时只提交此前确认的位置
-func (a *ConsumerActor) commit(ctx context.Context, offsets map[types.PartitionInfo]int64) error {
-	if a.config.DB != nil && interfaces.InTransaction(a.config.DB.WithContext(ctx)) {
-		return a.commitInTx(ctx, offsets)
+	if a.inUserTx(ctx) {
+		return a.commitInTx(ctx, nil)
 	}
-	cmd := NewCommitCmd(ctx, offsets)
+	cmd := NewCommitCmd(ctx)
 	result, err := sendCmd(a, cmd, cmd.ResultChan())
 	if err != nil {
 		return err
@@ -1363,11 +1364,35 @@ func (a *ConsumerActor) commit(ctx context.Context, offsets map[types.PartitionI
 	return result
 }
 
-// commitInTx 在使用方的事务中提交。事务结束后，由 confirmProgress 根据数据库中的进度推进消费位置。
+// commitOffsets 确认 offsets 并提交
+func (a *ConsumerActor) commitOffsets(ctx context.Context, offsets map[types.PartitionInfo]int64) error {
+	if a.inUserTx(ctx) {
+		return a.commitInTx(ctx, offsets)
+	}
+	// 分为两个命令：并发提交时，排队期间确认的位置会由一条 SQL 一起提交
+	cmd := NewUpdateOffsetsCmd(ctx, offsets)
+	if _, err := sendCmd(a, cmd, cmd.ResultChan()); err != nil {
+		return err
+	}
+	return a.CommitSync(ctx)
+}
+
+// inUserTx 使用方的 DB 是否按 ctx 返回了事务
+func (a *ConsumerActor) inUserTx(ctx context.Context) bool {
+	return a.config.DB != nil && interfaces.InTransaction(a.config.DB.WithContext(ctx))
+}
+
+// commitInTx 在使用方的事务中提交；offsets 为 nil 时提交此前确认的全部位置。
+// 事务结束后，由 pollSnapshot 根据数据库中的进度推进消费位置。
 //
 // 在调用者 goroutine 中写入：进度行的锁会持有到事务结束，若在主循环中写入，同一分区的下一个事务会使主循环一直等待，耽误心跳
 func (a *ConsumerActor) commitInTx(ctx context.Context, offsets map[types.PartitionInfo]int64) error {
-	cmd := NewPrepareTxCommitCmd(ctx, offsets)
+	cmdCtx := ctx
+	if offsets == nil {
+		// ctx 已到期也须送达，否则已确认的位置会留到之后再提交，而使用方会因此回滚事务，消息会被越过
+		cmdCtx = context.WithoutCancel(ctx)
+	}
+	cmd := NewPrepareTxCommitCmd(cmdCtx, offsets)
 	c, err := sendCmd(a, cmd, cmd.ResultChan())
 	if err != nil {
 		return err

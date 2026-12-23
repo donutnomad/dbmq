@@ -153,25 +153,38 @@ func (c *Consumer) Acknowledge(messages ...ConsumerMessage) {
 
 // CommitSync 同步提交已由 Acknowledge 确认的消费进度
 // 只拉取而未确认的消息不会提交，会再次投递；没有已确认的消息时直接返回 nil
-// ctx 用于控制超时，因为提交涉及数据库操作；在事务中提交见 CommitMessage
+// ctx 用于控制超时，因为提交涉及数据库操作；在事务中应改用 CommitMessages
 func (c *Consumer) CommitSync(ctx context.Context) error {
 	return c.actor.CommitSync(ctx)
 }
 
-// CommitMessage 确认并提交单条消息及同分区在它之前的消息
-// 分区已在重新均衡中移走时忽略并返回 nil：该消息会由新的持有者再次处理
-// ctx 用于控制超时。ConsumerConfig.DB 按 ctx 返回事务时，进度随该事务提交；事务回滚后，消息会重新投递。
-// 自动提交模式下，在事务中只能用本方法提交，不能用 Acknowledge 和 CommitSync：确认后不会再次投递
+// CommitMessage 确认并提交单条消息及同分区在它之前的消息，其余同 CommitMessages
 func (c *Consumer) CommitMessage(ctx context.Context, msg ConsumerMessage) error {
 	c.logger().Debug(fmt.Sprintf("🔍 [CommitMessage] Topic: %s, Partition: %d, ID: %d, Seq: %d",
 		msg.Topic, msg.Partition, msg.ID, msg.Seq))
+	return c.CommitMessages(ctx, msg)
+}
 
-	if msg.Seq <= 0 {
-		// 只有手工构造的消息才会没有 Seq。忽略并返回成功会使该消息反复投递而无从察觉
-		return fmt.Errorf("commit message %d of %s-%d: Seq is required, pass the message returned by Poll", msg.ID, msg.Topic, msg.Partition)
+// CommitMessages 确认并提交一批消息，以及各分区在它们之前的消息
+// 分区已在重新均衡中移走时忽略并返回 nil：其消息会由新的持有者再次处理
+//
+// ctx 用于控制超时。ConsumerConfig.DB 按 ctx 返回事务时，进度随该事务提交；事务回滚后，消息会重新投递。
+// 在事务中应使用本方法或 CommitMessage，不要用 Acknowledge 加 CommitSync：
+// 自动提交模式下，消息确认后不会再次投递；手动提交模式下，若确认后没有调用 CommitSync 就回滚，消息仍会随之后的提交被越过
+func (c *Consumer) CommitMessages(ctx context.Context, messages ...ConsumerMessage) error {
+	offsets := make(map[types.PartitionInfo]int64)
+	for _, msg := range messages {
+		if msg.Seq <= 0 {
+			// 只有手工构造的消息才会没有 Seq。忽略并返回成功会使该消息反复投递而无从察觉
+			return fmt.Errorf("commit message %d of %s-%d: Seq is required, pass the message returned by Poll", msg.ID, msg.Topic, msg.Partition)
+		}
+		p := msg.PartitionInfo()
+		offsets[p] = max(msg.Seq, offsets[p])
 	}
-
-	return c.actor.commit(ctx, map[types.PartitionInfo]int64{msg.PartitionInfo(): msg.Seq})
+	if len(offsets) == 0 {
+		return nil
+	}
+	return c.actor.commitOffsets(ctx, offsets)
 }
 
 func (c *Consumer) logger() *slog.Logger {

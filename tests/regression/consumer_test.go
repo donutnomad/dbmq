@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,10 +17,12 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/types"
 	mysqldriver "github.com/go-sql-driver/mysql"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 // openWith 以修改后的 DSN 配置连接 db 所在的库
@@ -343,10 +346,17 @@ func TestCommit_InUserTransaction(t *testing.T) {
 				send(t, p, "t", 2) // 每个分区一条
 				ms := pollBatch(t, consumer, 2)
 
-				for range 20 { // ctx 到期时，命令可能送达也可能没有
+				for i := range 20 { // ctx 到期时，命令可能送达也可能没有
 					tx := db.Begin()
 					require.NoError(t, tx.Error)
-					err := consumer.CommitMessage(context.WithValue(c.ctx, txKey{}, tx), ms[0])
+					ctx := context.WithValue(c.ctx, txKey{}, tx)
+					var err error
+					if auto || i%2 == 0 {
+						err = consumer.CommitMessages(ctx, ms[0])
+					} else {
+						consumer.Acknowledge(ms[0])
+						err = consumer.CommitSync(ctx)
+					}
 					if c.ctx == bg {
 						require.NoError(t, err)
 					}
@@ -446,6 +456,81 @@ func TestCommit_InUserTransactionBlocked(t *testing.T) {
 	require.NoError(t, first.Commit().Error)
 	require.NoError(t, <-second)
 	assert.Equal(t, ms[1].Seq, committed(t, db, "g", "t", 0))
+}
+
+// 连接池被业务事务占满时，等待提交的事务与消费者不得互相等待：Poll 确认进度时也需要连接。
+func TestCommit_InUserTransactionPoolSaturated(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 4, nil)
+	startCoordinator(t, db)
+	small := openWith(t, db, func(*mysqldriver.Config) {})
+	pool, err := small.DB()
+	require.NoError(t, err)
+	pool.SetMaxOpenConns(4)
+	pool.SetMaxIdleConns(4)
+	c, err := dbmq.NewConsumer(dbmq.ConsumerConfig{DB: dbOrTx{small}, GroupID: "g", HeartbeatInterval: 500 * time.Millisecond, HeartbeatOperationTimeout: time.Second})
+	require.NoError(t, err)
+	t.Cleanup(c.Close)
+	c.SubscribeTopics("t")
+	waitReady(t, c)
+	send(t, newProducer(t, db), "t", 4)
+	ms := pollBatch(t, c, 4)
+
+	// 先留下一个未确认的提交，使每次 Poll 都需要确认；再占满连接池，由各事务依次提交
+	tx := small.Begin()
+	require.NoError(t, tx.Error)
+	require.NoError(t, c.CommitMessage(context.WithValue(bg, txKey{}, tx), ms[0]))
+	require.NoError(t, tx.Rollback().Error)
+	txs := lo.Times(4, func(int) *gorm.DB { return small.Begin() })
+	ctx, cancel := context.WithTimeout(bg, 20*time.Second)
+	polling := make(chan struct{})
+	go func() {
+		defer close(polling)
+		for ctx.Err() == nil {
+			_, _ = c.Poll(ctx, 100*time.Millisecond)
+		}
+	}()
+	time.Sleep(200 * time.Millisecond) // Poll 已在等待连接
+	var slowest time.Duration
+	for i, tx := range txs {
+		require.NoError(t, tx.Error)
+		start := time.Now()
+		assert.NoError(t, c.CommitMessage(context.WithValue(ctx, txKey{}, tx), ms[i]))
+		slowest = max(slowest, time.Since(start))
+		require.NoError(t, tx.Rollback().Error)
+	}
+	cancel()
+	<-polling
+	assert.Less(t, slowest, 4*time.Second)
+}
+
+// 数据库往返较慢时，并发提交须合并为少量语句，否则吞吐受限于逐条提交，心跳也会被排队的提交推迟。
+func TestCommit_ConcurrentMerged(t *testing.T) {
+	t.Parallel()
+	const n = 64
+	db := newDB(t)
+	createTopic(t, db, "t", n, nil)
+	startCoordinator(t, db)
+	var writes atomic.Int64
+	slow := openSlow(t, db, 10*time.Millisecond, 100<<20)
+	slow.Logger = &sqlHook{Interface: logger.Default.LogMode(logger.Silent), fn: func(sql string, _ time.Duration) {
+		if strings.HasPrefix(sql, "INSERT INTO mq_consumer_group_progress") {
+			writes.Add(1)
+		}
+	}}
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: slow, GroupID: "g"}, "t")
+	waitReady(t, c)
+	send(t, newProducer(t, db), "t", n)
+	ms := pollBatch(t, c, n)
+	writes.Store(0)
+	var wg sync.WaitGroup
+	for _, m := range ms {
+		wg.Go(func() { assert.NoError(t, c.CommitMessage(bg, m)) })
+	}
+	wg.Wait()
+	assert.Less(t, writes.Load(), int64(n/2))
+	assert.Equal(t, ms[0].Seq, committed(t, db, "g", "t", ms[0].Partition))
 }
 
 // pollFor 在 d 内反复拉取，返回收到的全部消息

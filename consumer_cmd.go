@@ -48,10 +48,13 @@ type PollSnapshotResult struct {
 	Unconfirmed   map[types.PartitionInfo]int64
 	UnconfirmedAt time.Time
 }
-type PollSnapshotCmd struct{ BaseCmd[PollSnapshotResult] }
+type PollSnapshotCmd struct {
+	BaseCmd[PollSnapshotResult]
+	Committed map[types.PartitionInfo]int64 // 从数据库读到的进度，先据此推进消费位置，可为空
+}
 
-func NewPollSnapshotCmd(ctx context.Context) PollSnapshotCmd {
-	return PollSnapshotCmd{BaseCmd: NewBaseCmd[PollSnapshotResult](ctx)}
+func NewPollSnapshotCmd(ctx context.Context, committed map[types.PartitionInfo]int64) PollSnapshotCmd {
+	return PollSnapshotCmd{BaseCmd: NewBaseCmd[PollSnapshotResult](ctx), Committed: committed}
 }
 
 type RebalanceCmd struct {
@@ -112,13 +115,10 @@ func NewPrepareTxCommitCmd(ctx context.Context, offsets map[types.PartitionInfo]
 	return PrepareTxCommitCmd{BaseCmd: NewBaseCmd[TxCommit](ctx), Offsets: offsets}
 }
 
-type CommitCmd struct {
-	BaseCmd[error]
-	Offsets map[types.PartitionInfo]int64 // 提交前先确认的位置，可为空
-}
+type CommitCmd struct{ BaseCmd[error] }
 
-func NewCommitCmd(ctx context.Context, offsets map[types.PartitionInfo]int64) CommitCmd {
-	return CommitCmd{BaseCmd: NewBaseCmd[error](ctx), Offsets: offsets}
+func NewCommitCmd(ctx context.Context) CommitCmd {
+	return CommitCmd{BaseCmd: NewBaseCmd[error](ctx)}
 }
 
 type UpdateOffsetsCmd struct {

@@ -114,7 +114,10 @@ func (s ConsumeStrategy) String() string {
 // ConsumerConfig 消费者配置结构
 // 包含数据库连接、Redis连接、消费组设置和性能参数
 type ConsumerConfig struct {
-	DB                        repo.DB               // 数据库连接，用于消息拉取和偏移量提交
+	// DB 数据库连接，用于消息拉取和偏移量提交。
+	// 在业务事务中提交进度时，连接池的上限须大于同时进行的业务事务数：全部连接都被事务占用时，
+	// 事务等待消费者处理提交，消费者的心跳又在等待空闲连接，每次最长停顿 HeartbeatOperationTimeout
+	DB                        repo.DB
 	Redis                     redis.UniversalClient // Redis连接，用于实时通知（可选）
 	GroupID                   string                // 消费组ID，同一消费组内的消费者共同消费Topic。各组的名称不能只有大小写、重音、尾部空格或表情不同：数据库会视为同一个
 	ClientID                  string                // 用户自定义的稳定标识，组内必须唯一：相同的 ClientID 会被视为同一个消费者，各自消费全部分区。为空则自动生成
