@@ -172,7 +172,7 @@ internal/query/
 - 编号以批次为单位：一次写入中同一分区的连续消息对应 `mq_message_batches` 一行（`first_id`、`last_id`、`last_seq`），与消息在同一事务写入；批次内消息的 `seq = last_seq - (last_id - id)`。`mq_messages` 写入后不再修改
 - 写入时 `last_seq` 为 NULL；提交后由编号器（`coordinator_sequencer.go` → `message.Repo.AssignSeqs`）统一编号，编号后才对消费者可见
 - **必须通过 `message.Repo.CreateBatch` 写入消息**：直接 INSERT `mq_messages` 而没有批次行的消息不会被消费，也不会被清理
-- 每个 Coordinator 实例都运行编号器，由 `mq_message_sequence` 计数行的行锁保证正确，与 Leader 无关；编号由单条自动提交的语句完成，**不能改为普通的多语句事务**：持锁期间主机断电会使所有实例无法编号，直到 `wait_timeout`（默认 8 小时）。唯一的例外是 `lagCandidates`，它必须在扫描期间持有计数行的锁，因此用 `interfaces.Guarded`。**没有 Coordinator 运行时，新消息不可消费**
+- 每个 Coordinator 实例都运行编号器，由 `mq_message_sequence` 计数行的行锁保证正确，与 Leader 无关；编号由单条自动提交的语句完成，**不能改为普通的多语句事务**：持锁期间主机断电会使所有实例约 15 秒无法编号。唯一的例外是 `lagCandidates`，它必须在扫描期间持有计数行的锁。**没有 Coordinator 运行时，新消息不可消费**
 - Leader 每 `SequenceInterval` 检查一次，其他实例每 500ms 检查一次；Leader 失联到重新选出期间，消息最多晚约 500ms 编号，消费者最多晚约 1.5 秒收到
 - 批次的 `size_bytes` 记录消息体总字节数。**统计只查批次表，不要对 `mq_messages` 聚合 `payload`**：需读出全部消息体，会拖慢整个数据库。统计所用的列都在 `idx_consume` 中，**不要在其中聚合 `created_at`**：需要回表，耗时约为 3 倍；分区首末消息时间用 `loadPartitionTimes` 从索引首尾读取
 - 每行进度查一条消息的场景（如 `GetStaleProgress`）用常量条件逐个查询、`UNION ALL` 合并，不要写成关联子查询：优化器不会利用索引顺序，每行都会扫描整个分区
@@ -191,13 +191,16 @@ internal/query/
 **修改 Topic**
 - 分区数创建后不能修改；只能通过 SQL 修改 `mq_topics` 的 `configs`，如将保留时间改为 1 天（单位毫秒）：`UPDATE mq_topics SET configs = JSON_SET(configs, '$.retention_ms', 86400000) WHERE topic_name = 'x'`
 - 保留时间无法识别（如 `"7d"`）时不清理该 Topic 的消息，并每次清理都记录错误；键名写错则等同于未配置，按 `DefaultRetentionAge` 清理
-- 写入事务对 Topic 行持有共享锁，防止写入已删除的 Topic。生产者主机断电会遗留该锁，此时直接 UPDATE 会一直等待，并使该 Topic 的发送排在它后面：先执行 `SET SESSION innodb_lock_wait_timeout = 1`，失败时用 `information_schema.INNODB_TRX` 找出遗留的事务并 `KILL`
+- 写入事务对 Topic 行持有共享锁，防止写入已删除的 Topic。生产者主机断电会遗留该锁约 15 秒；在使用方的事务中发送时则会保留到 `wait_timeout`（默认 8 小时），此时直接 UPDATE 会一直等待，并使该 Topic 的发送排在它后面：先执行 `SET SESSION innodb_lock_wait_timeout = 1`，失败时用 `information_schema.INNODB_TRX` 找出遗留的事务并 `KILL`
 
 **数据库连接**（`internal/interfaces/session.go`）
 - 在使用方的事务中写入须用 `messagerepo.atomically`，不要用 gorm 的嵌套事务：ctx 到期后它不会回滚到保存点，也不报错，会留下没有批次的消息
 - 所有入口（Producer、Consumer、Coordinator、AdminClient、API）都用 `interfaces.Plain` 处理使用方的 DB，屏蔽其 `PrepareStmt`（语句缓存随发送量增长）、`CreateBatchSize`（破坏批内 ID 的推算）、`DisableNestedTransaction`（重试前无法撤销失败的写入）配置，并设置 `SkipDefaultTransaction`：gorm 默认把单条写入包在事务中，执行后、提交前主机断电会遗留行锁 8 小时，使整个消费组停止消费
-- 会被其他实例等待的多语句事务、只读快照事务用 `interfaces.Guarded` 开启，主机失联时锁与快照在 15 秒后释放（遗留的快照会使整个数据库停止 purge）；能写成单条语句的优先写成单条
-- 以上入口开启的事务由 `txPool` 实现，提交与回滚也受 ctx 限制。**不要改用 `sql.Tx`**：它的 `Commit` 不看 ctx，连接静默时 Leader 会一直挂起，却仍在续约，没有实例接管
+- 以上入口开启的事务由 `txPool` 实现，**不要改用 `sql.Tx`**：
+  - 主机失联时，事务在约 15 秒后结束，否则会保留到 `wait_timeout`（默认 8 小时）：锁使其他实例等待，快照使整个数据库停止 purge；只写入了消息的事务也会使消息表的 DDL 一直等待，其后的所有读写随之排队，收发全部停摆
+  - 提交与回滚受 ctx 限制，否则连接静默时 Leader 会一直挂起，却仍在续约，没有实例接管
+- 能写成单条语句的优先写成单条
+- 在使用方的事务中发送时没有上述保护，使用方可自行缩短会话的 `wait_timeout`。对消息表执行 DDL 前，先确认 `information_schema.INNODB_TRX` 中没有长时间未结束的事务，并设置较短的 `lock_wait_timeout`
 
 **消息表与批次表索引**
 - 每个二级索引都有写入成本，用途见 `messagerepo.MessagePO`、`BatchPO` 注释

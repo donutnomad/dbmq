@@ -754,6 +754,44 @@ func TestMigration_UpDown(t *testing.T) {
 	assert.Equal(t, backlog[0]-1, committed(t, db, "g", "t", 0))
 }
 
+// 库的默认字符集不是 utf8mb4 时，InitDB 建的表也须能保存任意 Key；补建的表须与已有的表排序规则一致。
+func TestInitDB_Charset(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct{ database, want string }{
+		"latin1":  {"latin1", "utf8mb4_unicode_ci"},
+		"utf8mb3": {"utf8mb3", "utf8mb4_unicode_ci"},
+		"utf8mb4": {"utf8mb4 COLLATE utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := newEmptyDB(t)
+			alter := "ALTER DATABASE " + dbName(t, db) + " CHARACTER SET "
+			require.NoError(t, db.Exec(alter+c.database).Error)
+			db = openDB(t, dbName(t, db)) // 使新的默认字符集在各连接上生效
+			defer closeDB(db)
+			require.NoError(t, dbmq.NewAdminClient(db).InitDB())
+
+			topic, key := "订单", "客户-😀"
+			createTopic(t, db, topic, 1, nil)
+			_, err := newProducer(t, db).Send(bg, dbmq.ProducerMessage{Topic: topic, Key: key, Value: []byte("1")})
+			require.NoError(t, err)
+			assignAll(t, db)
+			ms, err := messagerepo.New(db).Fetch(bg, topic, 0, 0, 1)
+			require.NoError(t, err)
+			require.Len(t, ms, 1)
+			assert.Equal(t, key, ms[0].MessageKey)
+
+			// 库的默认值此后被修改，缺少的表由 InitDB 补建
+			require.NoError(t, db.Exec(alter+"utf8mb4 COLLATE utf8mb4_bin").Error)
+			require.NoError(t, db.Exec("DROP TABLE mq_consumer_group_progress").Error)
+			require.NoError(t, dbmq.NewAdminClient(db).InitDB())
+			var collations []string
+			require.NoError(t, db.Raw("SELECT DISTINCT TABLE_COLLATION FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT LIKE 'mq_coordinator%'").Scan(&collations).Error)
+			assert.Equal(t, []string{c.want}, collations)
+		})
+	}
+}
+
 // 数据库开启 sql_safe_updates 时也能迁移、回滚和删除 Topic，且不影响使用方的会话设置。
 func TestMigration_SafeUpdates(t *testing.T) {
 	t.Parallel()

@@ -96,7 +96,11 @@ func ensureTables(db *gorm.DB, models ...any) error {
 		}
 		migrator := db.Migrator()
 		if !exists {
-			if err := migrator.CreateTable(model); err != nil {
+			options, err := tableOptions(db)
+			if err != nil {
+				return err
+			}
+			if err := db.Set("gorm:table_options", options).Migrator().CreateTable(model); err != nil {
 				return err
 			}
 			continue
@@ -134,6 +138,23 @@ func ensureTables(db *gorm.DB, models ...any) error {
 		}
 	}
 	return nil
+}
+
+// tableOptions 返回新建表的选项。
+//
+// 各表按 topic、group_id 关联，排序规则不同时会报错或无法使用索引，因此与已有的 mq_topics 保持一致。
+// 首次建表时使用库的默认设置，但字符集不是 utf8mb4 的除外：消息的 Key 等内容会无法保存，或变成问号
+func tableOptions(db *gorm.DB) (string, error) {
+	var collations []string
+	if err := db.Raw("SELECT TABLE_COLLATION FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?", topicrepo.TopicPO{}.TableName()).Scan(&collations).Error; err != nil {
+		return "", err
+	}
+	if len(collations) == 0 {
+		if err := db.Raw("SELECT IF(@@character_set_database = 'utf8mb4', @@collation_database, 'utf8mb4_unicode_ci')").Scan(&collations).Error; err != nil {
+			return "", err
+		}
+	}
+	return "ENGINE=InnoDB COLLATE=" + collations[0], nil
 }
 
 func applySchemas(db *gorm.DB) error {

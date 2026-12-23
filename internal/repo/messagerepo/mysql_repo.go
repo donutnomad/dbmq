@@ -603,7 +603,7 @@ func deleteBatches(ctx context.Context, db interfaces.DB, batches []BatchPO) err
 		return nil
 	}
 	return interfaces.RetryDeadlock(func() error {
-		return interfaces.Guarded(db).WithContext(ctx).Transaction(deleteAll)
+		return db.WithContext(ctx).Transaction(deleteAll)
 	})
 }
 
@@ -623,7 +623,7 @@ func deleteByIDs(tx *gorm.DB, table string, ids []int64) error {
 //   - 计数器未变说明读取之后没有其他实例编号过，待编号批次仍然有效；
 //   - 起始 seq 不小于数据库当前时间（微秒）：异步复制下主库故障切换会使计数器回退到尚未复制的位置，
 //     而运行中的消费者仍以切换前的 seq 为消费位置；若重复使用这些 seq，切换后写入的消息会被永久越过。
-//   - 语句自动提交，锁不跨越网络往返。若改为普通的多语句事务，持锁期间主机断电会使所有实例无法编号，直到 wait_timeout。
+//   - 语句自动提交，锁不跨越网络往返。若改为普通的多语句事务，持锁期间主机断电会使所有实例约 15 秒无法编号。
 //
 // 编号后，idx_last_seq 中 NULL 的旧条目只是标记删除，由 purge 清除。备份、长报表等长事务会使 purge 停滞，旧条目随写入量累积；
 // 若同时有未提交的写入，一致性读还要逐条回表判断可见性，空查也需数百毫秒。
@@ -733,7 +733,7 @@ func (r *mysqlRepo) assignPurgeLagging(ctx context.Context, limit int) (int, err
 // 按 ID 降序扫描：扫描到 B 时，先于它写入的 A 已经存在且 ID 更小，稍后必能扫描到。升序扫描则可能先经过 A 的位置，之后 A、B 才写入。
 func (r *mysqlRepo) lagCandidates(ctx context.Context, size int) (ids []int64, more, slow bool, err error) {
 	const pending = " FROM " + batchTable + " FORCE INDEX (`idx_last_seq`) WHERE `last_seq` IS NULL"
-	err = interfaces.Guarded(r.db).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		ids, more = nil, false
 		start := time.Now()
 		var counter []int64
@@ -780,8 +780,7 @@ func (r *mysqlRepo) assignCommitted(ctx context.Context, ids []int64, limit int)
 		NextSeq int64 `gorm:"column:next_seq"`
 		NowUs   int64 `gorm:"column:now_us"`
 	}
-	// 主机断电遗留的快照会使整个数据库停止 purge，因此须用 Guarded
-	err = interfaces.Guarded(r.db).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 事务内的查询共用首条查询建立的快照
 		if err := tx.Raw("SELECT `next_seq`, " + nowUs + " AS now_us FROM " + SequencePO{}.TableName() + " WHERE `id` = 1").Scan(&state).Error; err != nil {
 			return err

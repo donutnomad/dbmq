@@ -5,6 +5,7 @@ package regression
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -217,7 +218,10 @@ func openFaulty(t *testing.T, db *gorm.DB, trigger string, all bool) (*gorm.DB, 
 // 所有操作都须按 ctx 的期限返回，包括正在提交的事务，此后同一连接池须能继续使用。
 func TestContext_HonoredWhenConnectionSilent(t *testing.T) {
 	t.Parallel()
-	const commit = "\x03COMMIT" // 0x03 为 COM_QUERY，避免匹配到 READ UNCOMMITTED
+	const (
+		commit         = "autocommit = 1"
+		explicitCommit = "\x03COMMIT" // 0x03 为 COM_QUERY，避免匹配到 READ UNCOMMITTED
+	)
 	for name, c := range map[string]struct {
 		trigger string
 		op      func(ctx context.Context, db *gorm.DB) error
@@ -233,7 +237,7 @@ func TestContext_HonoredWhenConnectionSilent(t *testing.T) {
 			_, err := consumergrouprepo.New(interfaces.Plain(db)).IncrementAndUpdateAssignments(ctx, "g", nil)
 			return err
 		}},
-		"编号": {commit, func(ctx context.Context, db *gorm.DB) error {
+		"编号": {explicitCommit, func(ctx context.Context, db *gorm.DB) error {
 			_, err := messagerepo.New(interfaces.Plain(db)).AssignSeqs(ctx, 100)
 			return err
 		}},
@@ -314,6 +318,31 @@ func TestSnapshot_HostLostReleased(t *testing.T) {
 	}
 }
 
+// 生产者发送中途主机断电后，对消息表执行 DDL 不得长时间等待：等待期间该表的所有读写都会排在它后面，收发全部停摆。
+func TestProducer_HostLostThenDDL(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	lost, fired := openFaulty(t, db, "INSERT INTO `mq_messages`", true)
+	p := newProducer(t, lost)
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	go func() { _, _ = p.Send(ctx, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")}) }()
+	select {
+	case <-fired:
+	case <-time.After(10 * time.Second):
+		t.Fatal("未执行到该语句")
+	}
+	require.Eventually(t, func() bool { return openTransactions(t, db) == 1 }, 5*time.Second, 50*time.Millisecond)
+
+	ddl, stop := context.WithTimeout(bg, 30*time.Second)
+	defer stop()
+	require.NoError(t, db.WithContext(ddl).Exec("ALTER TABLE mq_messages COMMENT = 'x', ALGORITHM = COPY").Error)
+	send(t, newProducer(t, db), "t", 1)
+	assignAll(t, db)
+	assert.EqualValues(t, 1, messagesIn(t, db, "t", 0), "未提交的消息应已回滚")
+}
+
 // openTransactions 返回当前库中未结束的事务数
 func openTransactions(t *testing.T, db *gorm.DB) (n int64) {
 	t.Helper()
@@ -335,7 +364,7 @@ func TestGuarded_ReleasesOrphanLocks(t *testing.T) {
 		return
 	}
 	require.NoError(t, db.Exec("SET SESSION wait_timeout = 1234").Error)
-	guarded := interfaces.Guarded(db)
+	guarded := interfaces.Plain(db)
 
 	const lock = "UPDATE mq_message_sequence SET next_seq = next_seq + 1 WHERE id = 1"
 	require.NoError(t, guarded.WithContext(bg).Transaction(func(tx *gorm.DB) error {
@@ -346,6 +375,26 @@ func TestGuarded_ReleasesOrphanLocks(t *testing.T) {
 		return fmt.Errorf("rollback")
 	}))
 	assert.Equal(t, 1234, timeout(), "回滚后应恢复")
+
+	// 隔离级别与只读仅作用于该事务，不得影响这条连接的后续语句
+	createTopic(t, other, "t", 1, nil)
+	uncommitted := other.Begin()
+	require.NoError(t, uncommitted.Error)
+	defer uncommitted.Rollback()
+	require.NoError(t, uncommitted.Exec("DELETE FROM mq_topics").Error)
+	for _, commit := range []bool{true, false} {
+		_ = guarded.WithContext(bg).Transaction(func(tx *gorm.DB) error {
+			assert.Zero(t, countRows(t, tx, "mq_topics"))
+			assert.ErrorContains(t, tx.Exec(lock).Error, "READ ONLY")
+			if !commit {
+				return errors.New("rollback")
+			}
+			return nil
+		}, &sql.TxOptions{Isolation: sql.LevelReadUncommitted, ReadOnly: true})
+		assert.EqualValues(t, 1, countRows(t, db, "mq_topics"), "隔离级别延续到了下一条语句")
+		assert.NoError(t, db.Exec(lock).Error)
+		assert.Equal(t, 1234, timeout())
+	}
 
 	require.Error(t, guarded.WithContext(bg).Transaction(func(tx *gorm.DB) error {
 		require.NoError(t, tx.Exec(lock).Error)

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -380,6 +381,11 @@ func (a *ConsumerActor) handleHeartbeat(ctx context.Context) error {
 		a.logger().Warn("心跳写入后读取失败", "consumer-id", a.id)
 		return nil
 	}
+
+	// 以相同的 ClientID 重启时沿用原来的分配，但订阅可能已减少：在协调器重新分配之前，不得收到不再订阅的 Topic 的消息
+	hb.AssignedPartitions = lo.Filter(hb.AssignedPartitions, func(p types.PartitionInfo, _ int) bool {
+		return slices.ContainsFunc(a.topics, func(t string) bool { return strings.EqualFold(t, p.Topic) })
+	})
 
 	// 检查 generation 变化
 	currentGen := a.generationID

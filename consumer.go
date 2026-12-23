@@ -158,7 +158,8 @@ func (c *Consumer) CommitSync(ctx context.Context) error {
 	return c.actor.CommitSync(ctx)
 }
 
-// CommitMessage 提交单个消息ACK
+// CommitMessage 确认并提交单条消息及同分区在它之前的消息
+// 分区已在重新均衡中移走时忽略并返回 nil：该消息会由新的持有者再次处理
 // ctx 用于控制超时
 func (c *Consumer) CommitMessage(ctx context.Context, msg ConsumerMessage) error {
 	c.logger().Debug(fmt.Sprintf("🔍 [CommitMessage] Topic: %s, Partition: %d, ID: %d, Seq: %d",

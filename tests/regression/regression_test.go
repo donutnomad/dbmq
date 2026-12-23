@@ -196,6 +196,37 @@ func TestAutoCommit_AcknowledgedNotRedelivered(t *testing.T) {
 	assert.Equal(t, map[int64]int{ids[0]: 1}, deliveries)
 }
 
+// 以相同的 ClientID 重启并减少订阅后，在协调器重新分配之前也不得收到不再订阅的 Topic 的消息：
+// 处理函数忽略并确认它们的话，订阅该 Topic 的其他成员就再也收不到。
+func TestConsumer_RestartWithFewerTopics(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "a", 1, nil)
+	createTopic(t, db, "b", 1, nil)
+	coord := newCoordinator(db)
+	coord.Start()
+	cfg := dbmq.ConsumerConfig{DB: db, GroupID: "g", ClientID: "pod-0"}
+	old := startConsumer(t, cfg, "a", "b")
+	waitReady(t, old)
+	require.Len(t, assignment(t, db, "g", old.ID()), 2)
+	old.Close()
+	coord.Stop() // 停在重新分配之前
+
+	c := startConsumer(t, cfg, "A") // Topic 不区分大小写
+	waitReady(t, c)
+	p := newProducer(t, db)
+	want := send(t, p, "a", 1)
+	send(t, p, "b", 1)
+	assignAll(t, db)
+	for range 3 {
+		var got []int64
+		for _, m := range poll(t, c) {
+			got = append(got, m.ID)
+		}
+		assert.Equal(t, want, got)
+	}
+}
+
 // 自动提交模式下，平滑重平衡应先提交被撤销分区已确认的偏移量。
 func TestAutoCommit_CommitsRevokedPartitions(t *testing.T) {
 	t.Parallel()

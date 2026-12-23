@@ -121,7 +121,7 @@ type ConsumerConfig struct {
 	ConsumeStrategy           ConsumeStrategy       // 消费策略，决定消费者首次注册时从哪里开始消费
 
 	// 自动提交相关配置
-	EnableAutoCommit   bool          // 是否启用自动提交偏移量
+	EnableAutoCommit   bool          // 是否在后台自动提交已 Acknowledge 的消息。与 Kafka 不同，未 Acknowledge 的消息不会提交，会反复投递
 	AutoCommitInterval time.Duration // 自动提交间隔，仅在EnableAutoCommit为true时有效
 }
 

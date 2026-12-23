@@ -100,8 +100,7 @@ func loadBatchStats(tx *gorm.DB, where string, args ...any) (*batchStatsMap, err
 	return m, nil
 }
 
-// readSnapshot 在只读快照中执行多条查询，保证各查询结果互相一致。
-// 主机断电遗留的快照会使整个数据库停止 purge，因此须用 Guarded
+// readSnapshot 在只读快照中执行多条查询，保证各查询结果互相一致
 func readSnapshot(ctx context.Context, db interfaces.DB, fn func(tx *gorm.DB) error) error {
-	return interfaces.Guarded(db).WithContext(ctx).Transaction(fn, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	return db.WithContext(ctx).Transaction(fn, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 }

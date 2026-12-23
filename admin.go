@@ -210,7 +210,7 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 	}
 	// 与正在写入的事务加锁顺序不同，可能死锁
 	return interfaces.RetryDeadlock(func() error {
-		return interfaces.Guarded(ac.db).WithContext(ctx).Transaction(deleteAll)
+		return ac.db.WithContext(ctx).Transaction(deleteAll)
 	})
 }
 

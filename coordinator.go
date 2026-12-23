@@ -81,7 +81,7 @@ func NewCoordinator(config CoordinatorConfig) *Coordinator {
 	config.DB = interfaces.Plain(config.DB)
 
 	repos := newRepos(config.DB)
-	manager := leader.NewManager(leader.NewMysqlLockStore(interfaces.Guarded(config.DB), config.LockTable), leaderLockName, instanceAddr(config.NodeAddr), []leader.LeaderTask{
+	manager := leader.NewManager(leader.NewMysqlLockStore(config.DB, config.LockTable), leaderLockName, instanceAddr(config.NodeAddr), []leader.LeaderTask{
 		newCoordinatorTask(&config, repos),
 		newCleanerTask(&config, repos),
 	})

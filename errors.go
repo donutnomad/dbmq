@@ -12,9 +12,7 @@ func (e *ErrCoordinatorNotLeader) Error() string {
 	return fmt.Sprintf("coordinator not leader, current leader hint: %s", e.LeaderHint)
 }
 
-// ErrIllegalGeneration 当消费者发送带有过时代际ID的请求时返回此错误
-// 这是消费者的致命错误，必须被隔离
-// 代际机制是防止"脑裂"和确保数据一致性的关键
+// ErrIllegalGeneration 目前不会返回，仅为兼容保留：旧代际的提交会被忽略，消息由新的持有者再次处理
 type ErrIllegalGeneration struct {
 	GroupID          string // 消费组ID
 	ConsumerID       string // 消费者ID

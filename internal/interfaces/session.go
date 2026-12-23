@@ -17,7 +17,7 @@ import (
 //   - SkipDefaultTransaction：gorm 默认把单条写入包在事务中，执行后、提交前主机断电会遗留行锁直到 wait_timeout；
 //     例如 Leader 清理心跳时断电，会使某个消费者的心跳无法写入，其消费组再也无法重新均衡
 //
-// 用返回的连接开启事务时，提交与回滚也受 ctx 限制，见 txPool
+// 用返回的连接开启的事务，在主机断电后约 15 秒释放锁与快照，其提交与回滚也受 ctx 限制，见 txPool
 func Plain(db DB) DB {
 	switch d := db.(type) {
 	case nil:
@@ -51,7 +51,7 @@ func plainSession(db *gorm.DB) *gorm.DB {
 		setPool(db, pool.Tx)
 	}
 	if pool, ok := db.Statement.ConnPool.(*sql.DB); ok {
-		setPool(db, txPool{DB: pool})
+		setPool(db, txPool{pool})
 	}
 	return db
 }
@@ -62,61 +62,48 @@ func setPool(db *gorm.DB, pool gorm.ConnPool) {
 	db.Statement.ConnPool = pool
 }
 
-// orphanTxTimeout 事务内两条语句之间允许的最长空闲时间（秒）
-const orphanTxTimeout = "15"
-
-// Guarded 返回的连接开启事务时，会临时缩短会话的 wait_timeout。
+// txPool 开启的事务与 sql.Tx 有两点不同：
 //
-// 事务进行中主机断电、断网或被挂起时，MySQL 收不到断开信号，行锁会保留到 wait_timeout（默认 8 小时）。
-// 会被其他实例等待的多语句事务必须使用它。每个事务多两次网络往返；单条语句自动提交则没有这个问题。
-func Guarded(db DB) DB {
-	return guardedDB{Plain(db)}
-}
-
-type guardedDB struct{ base }
-
-func (d guardedDB) WithContext(ctx context.Context) *gorm.DB {
-	db := plainSession(d.base.WithContext(ctx))
-	if pool, ok := db.Statement.ConnPool.(txPool); ok {
-		pool.guarded = true
-		setPool(db, pool)
-	}
-	return db
-}
-
-// txPool 开启的事务，其提交与回滚也受 ctx 限制。
-//
-// sql.Tx 的 Commit 和 Rollback 不受 ctx 限制：数据库主机断电、网络中断或防火墙丢弃会话时，会一直等到 TCP 放弃（数分钟以上）。
-// 期间 Send 不返回；Leader 的续约走其他连接，仍然有效，但它不再处理任何消费组，也没有实例接管。
-// 因 ctx 到期而返回错误时，事务可能已经提交
-type txPool struct {
-	*sql.DB
-	guarded bool // 见 Guarded
-}
+//  1. 临时缩短会话的 wait_timeout。事务进行中主机断电、断网或被挂起时，MySQL 收不到断开信号，
+//     事务会保留到 wait_timeout（默认 8 小时）：其行锁使其他实例等待；其快照使整个数据库停止 purge；
+//     即使只写入了消息，此时对消息表执行 DDL 也会一直等待，并使其后对该表的所有读写排队，全部停摆。
+//  2. 提交与回滚也受 ctx 限制。sql.Tx 的 Commit 和 Rollback 不受 ctx 限制，连接静默时会一直等到 TCP 放弃（数分钟以上）：
+//     期间 Send 不返回；Leader 的续约走其他连接，仍然有效，但它不再处理任何消费组，也没有实例接管。
+//     因 ctx 到期而返回错误时，事务可能已经提交。
+type txPool struct{ *sql.DB }
 
 func (p txPool) GetDBConn() (*sql.DB, error) { return p.DB, nil }
 
+const (
+	// 事务内两条语句之间最多空闲 15 秒
+	guardSession = "SET @dbmq_wait_timeout = @@SESSION.wait_timeout, SESSION wait_timeout = 15"
+	// autocommit 由 0 变为 1 时会提交事务，提交失败则返回错误。与会话设置合并为一条语句，使往返次数与普通事务相同
+	beginGuarded  = guardSession + ", autocommit = 0"
+	commitGuarded = "SET SESSION wait_timeout = @dbmq_wait_timeout, autocommit = 1"
+)
+
 // BeginTx 实现 gorm.ConnPoolBeginner
 func (p txPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
-	var stmts []string
-	if p.guarded {
-		stmts = append(stmts, "SET @dbmq_wait_timeout = @@SESSION.wait_timeout, SESSION wait_timeout = "+orphanTxTimeout)
-	}
-	begin := "START TRANSACTION"
-	if opts != nil {
+	begin := []string{beginGuarded}
+	explicit := opts != nil && *opts != (sql.TxOptions{})
+	if explicit {
+		// 不能用 autocommit 提交：SET TRANSACTION 只应作用于一个事务，但这样提交后它会延续到该连接的下一条语句
+		begin = []string{guardSession}
 		if opts.Isolation != sql.LevelDefault {
-			stmts = append(stmts, "SET TRANSACTION ISOLATION LEVEL "+opts.Isolation.String())
+			begin = append(begin, "SET TRANSACTION ISOLATION LEVEL "+opts.Isolation.String())
 		}
+		start := "START TRANSACTION"
 		if opts.ReadOnly {
-			begin += " READ ONLY"
+			start += " READ ONLY"
 		}
+		begin = append(begin, start)
 	}
 	conn, err := p.DB.Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	tx := &connTx{Conn: conn, ctx: ctx, guarded: p.guarded}
-	for _, stmt := range append(stmts, begin) {
+	tx := &connTx{Conn: conn, ctx: ctx, explicit: explicit}
+	for _, stmt := range begin {
 		if _, err := conn.ExecContext(ctx, stmt); err != nil {
 			tx.release(true)
 			return nil, err
@@ -128,13 +115,20 @@ func (p txPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool
 type connTx struct {
 	*sql.Conn // 固定在同一条连接上，断开后不会自动重连
 	ctx       context.Context
-	guarded   bool
+	explicit  bool // 以 START TRANSACTION 开启，须以 COMMIT 提交
 	done      atomic.Bool
 }
 
-func (t *connTx) Commit() error   { return t.end("COMMIT") }
+func (t *connTx) Commit() error {
+	if t.explicit {
+		return t.end("COMMIT")
+	}
+	return t.end(commitGuarded)
+}
+
 func (t *connTx) Rollback() error { return t.end("ROLLBACK") }
 
+// end 执行 stmt 结束事务，恢复会话设置并归还连接
 func (t *connTx) end(stmt string) error {
 	if !t.done.CompareAndSwap(false, true) {
 		return sql.ErrTxDone
@@ -143,18 +137,19 @@ func (t *connTx) end(stmt string) error {
 	if err == nil {
 		_, err = t.Conn.ExecContext(t.ctx, stmt)
 	}
-	t.release(err != nil)
+	discard := err != nil
+	if !discard && stmt != commitGuarded { // 事务已经结束，恢复失败不影响结果
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.ctx), 5*time.Second)
+		defer cancel()
+		_, restoreErr := t.Conn.ExecContext(ctx, commitGuarded)
+		discard = restoreErr != nil
+	}
+	t.release(discard)
 	return err
 }
 
 // release 归还连接。事务未正常结束或无法恢复会话设置时断开连接：未提交的写入随之回滚，也不会影响之后的使用者
 func (t *connTx) release(discard bool) {
-	if t.guarded && !discard {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, err := t.Conn.ExecContext(ctx, "SET SESSION wait_timeout = @dbmq_wait_timeout")
-		discard = err != nil
-	}
 	if discard {
 		_ = t.Conn.Raw(func(any) error { return driver.ErrBadConn })
 	}
