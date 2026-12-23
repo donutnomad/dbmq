@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -398,6 +399,8 @@ func TestCalculateAssignments_ManyTopicsAndMembers(t *testing.T) {
 		topics[i] = fmt.Sprintf("order-service.events.tenant-%04d", i)
 		partitions = append(partitions, makeTestPartitions(topics[i], 8)...)
 	}
+	topics = append(topics, "big") // 其中一个 Topic 的分区特别多
+	partitions = append(partitions, makeTestPartitions("big", 2000)...)
 	consumers := make([]*heartbeat.Heartbeat, 100)
 	for i := range consumers {
 		consumers[i] = &heartbeat.Heartbeat{ConsumerID: fmt.Sprintf("c%03d", i), SubscribedTopics: topics}
@@ -410,7 +413,7 @@ func TestCalculateAssignments_ManyTopicsAndMembers(t *testing.T) {
 			t.Errorf("%s：耗时 %v", name, elapsed)
 		}
 		for id, assigned := range assignments {
-			if len(assigned) != 80 {
+			if len(assigned) != 100 {
 				t.Errorf("%s：%s 分到 %d 个分区", name, id, len(assigned))
 			}
 		}
@@ -465,6 +468,53 @@ func TestCalculateAssignments_KeepsOwners(t *testing.T) {
 	}
 }
 
+// 增加 Topic 时，新 Topic 不得全部分给新成员，否则原有 Topic 的分区仍集中在原来的成员上，扩容不能加快其消费。
+func TestCalculateAssignments_NewTopicWhileMembersChange(t *testing.T) {
+	hot, added := makeTestPartitions("hot", 12), makeTestPartitions("new", 32)
+	check := func(consumers []*heartbeat.Heartbeat) {
+		t.Helper()
+		for _, c := range consumers {
+			byTopic := lo.CountValuesBy(c.AssignedPartitions, func(p types.PartitionInfo) string { return p.Topic })
+			if ideal := len(hot) / len(consumers); byTopic["hot"] < ideal || byTopic["hot"] > ideal+1 {
+				t.Errorf("%s 分到 %v，hot 平均每个成员 %d 个", c.ConsumerID, byTopic, ideal)
+			}
+		}
+	}
+	assign := func(consumers []*heartbeat.Heartbeat, partitions []types.PartitionInfo) {
+		assignments := calculateAssignments(consumers, slices.Clone(partitions), nil)
+		for _, c := range consumers {
+			c.AssignedPartitions = assignments[c.ConsumerID]
+		}
+	}
+	t.Run("同时扩容", func(t *testing.T) {
+		consumers := makeTestConsumers("a", "b", "c")
+		for _, c := range consumers {
+			c.SubscribedTopics = []string{"hot", "new"}
+		}
+		assign(consumers, hot)
+		for _, id := range []string{"d", "e", "f"} {
+			consumers = append(consumers, &heartbeat.Heartbeat{ConsumerID: id, SubscribedTopics: []string{"hot", "new"}})
+		}
+		assign(consumers, append(slices.Clone(hot), added...))
+		check(consumers)
+	})
+	t.Run("滚动发布", func(t *testing.T) { // 新版本多订阅一个 Topic，每次先启动一个新的，再停止一个旧的
+		consumers := makeTestConsumers("a0", "a1", "a2", "a3", "a4", "a5")
+		for _, c := range consumers {
+			c.SubscribedTopics = []string{"hot"}
+		}
+		all := append(slices.Clone(hot), added...)
+		assign(consumers, all)
+		for i := range 6 {
+			consumers = append(consumers, &heartbeat.Heartbeat{ConsumerID: fmt.Sprintf("b%d", i), SubscribedTopics: []string{"hot", "new"}})
+			assign(consumers, all)
+			consumers = slices.DeleteFunc(consumers, func(c *heartbeat.Heartbeat) bool { return c.ConsumerID == fmt.Sprintf("a%d", i) })
+			assign(consumers, all)
+		}
+		check(consumers)
+	})
+}
+
 // 订阅、手动规则与原持有者任意组合时：每个有人订阅的分区恰好分给一个合格的成员，且移动任何一个分区都不能更均衡。
 func TestCalculateAssignments_Random(t *testing.T) {
 	pick := func(n int) bool { return rand.IntN(n) == 0 }
@@ -505,6 +555,16 @@ func TestCalculateAssignments_Random(t *testing.T) {
 		got := calculateAssignments(consumers, partitions, manual)
 		if again := calculateAssignments(consumers, partitions, manual); !reflect.DeepEqual(got, again) {
 			t.Fatalf("结果不确定：%v 与 %v", got, again)
+		}
+		if sameTopics && len(manual) == 0 {
+			for i := range 6 {
+				held := lo.Map(consumers, func(c *heartbeat.Heartbeat, _ int) int {
+					return lo.CountBy(got[c.ConsumerID], func(p types.PartitionInfo) bool { return p.Topic == fmt.Sprintf("topic-%d", i) })
+				})
+				if lo.Max(held)-lo.Min(held) > 1 {
+					t.Fatalf("topic-%d 的分区不够分散：%v", i, got)
+				}
+			}
 		}
 		owner := make(map[types.PartitionInfo]string)
 		pinned := make(map[string]bool)

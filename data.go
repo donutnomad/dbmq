@@ -51,7 +51,9 @@ type ProducerConfig struct {
 	TopicMetadataTTL     time.Duration // Topic 元数据缓存存活时间，默认30秒
 	// DB 数据库连接，用于消息持久化。可以传入已开启的事务，使消息与业务数据一起提交。
 	// 此时若主机在提交前断电，该事务及其锁会保留到会话的 wait_timeout（默认 8 小时），期间对消息表执行 DDL 会使所有收发排队，
-	// 须限制 DDL 的 lock_wait_timeout，也可缩短这些会话的 wait_timeout
+	// 须限制 DDL 的 lock_wait_timeout，也可缩短这些会话的 wait_timeout。
+	// 发送后不要只回滚到保存点（如 gorm 的嵌套事务返回错误）而继续执行该事务：REPEATABLE READ 下，MySQL 会锁住消息表的末尾，
+	// 使所有生产者的发送停顿，直到该事务结束。无法避免时，该事务应使用 READ COMMITTED
 	DB    repo.DB
 	Redis redis.UniversalClient // Redis连接，用于实时通知（可选）
 }

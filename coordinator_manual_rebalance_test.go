@@ -3,7 +3,6 @@ package dbmq
 import (
 	"context"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +12,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/domain/manualassignment"
 	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/domain/topic"
+	"github.com/donutnomad/dbmq/internal/pkg/utils"
 	"github.com/donutnomad/dbmq/internal/types"
 )
 
@@ -69,7 +69,7 @@ func newTestSnapshotInfo(matchResult map[string][]types.PartitionInfo) (*snapsho
 
 func testCanRebalance(ctx context.Context, snapshots *snapshotInfo, repo *mockManualAssignmentRepo, groupID string, consumers []*heartbeat.Heartbeat, partitionHash string, currentGenerationID uint) bool {
 	snapshots.mu.Lock()
-	snapshot := snapshots.groupSnapshots[strings.ToLower(groupID)]
+	snapshot := snapshots.groupSnapshots[utils.FoldCase(groupID)]
 	snapshots.mu.Unlock()
 
 	return canRebalance(ctx, snapshot, repo, groupID, consumers, partitionHash, currentGenerationID)
@@ -297,7 +297,7 @@ func TestIsRebalanceNeeded_NewMemberTriggers(t *testing.T) {
 	topics := []string{"test-topic"}
 	var gen uint = 10
 
-	snapshots.groupSnapshots[strings.ToLower(groupID)] = &groupSnapshot{
+	snapshots.groupSnapshots[utils.FoldCase(groupID)] = &groupSnapshot{
 		generationID: gen,
 		memberTopics: map[string]string{
 			"consumer-b": hashSubscribedTopics(topics),
@@ -320,7 +320,7 @@ func TestIsRebalanceNeeded_SameMemberCount_DifferentID(t *testing.T) {
 	topics := []string{"test-topic"}
 	var gen uint = 10
 
-	snapshots.groupSnapshots[strings.ToLower(groupID)] = &groupSnapshot{
+	snapshots.groupSnapshots[utils.FoldCase(groupID)] = &groupSnapshot{
 		generationID: gen,
 		memberTopics: map[string]string{
 			"consumer-a-old": hashSubscribedTopics(topics),
@@ -347,7 +347,7 @@ func TestIsRebalanceNeeded_NoChange_ReturnsFalse(t *testing.T) {
 	consumerA := "consumer-a"
 	consumerB := "consumer-b"
 
-	snapshots.groupSnapshots[strings.ToLower(groupID)] = &groupSnapshot{
+	snapshots.groupSnapshots[utils.FoldCase(groupID)] = &groupSnapshot{
 		generationID: gen,
 		memberTopics: map[string]string{
 			consumerA: hashSubscribedTopics(topics),
@@ -422,7 +422,7 @@ func TestIsRebalanceNeeded_ManualHashChange_Triggers(t *testing.T) {
 	groupID := "test-group"
 	topics := []string{topic}
 
-	snapshots.groupSnapshots[strings.ToLower(groupID)] = &groupSnapshot{
+	snapshots.groupSnapshots[utils.FoldCase(groupID)] = &groupSnapshot{
 		generationID: gen,
 		memberTopics: map[string]string{
 			"host:mac:uuid-new": hashSubscribedTopics(topics),

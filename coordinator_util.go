@@ -146,14 +146,14 @@ func calculateAssignments(
 	// 先按 Topic、按手动规则归类，避免对每个分区重复比较：Topic 与成员各有上百个时，计算会超过 RebalanceTimeout，永远分配不了。
 	// Topic 按数据库排序规则查找，不区分大小写，此处保持一致，否则大小写不同的订阅会分不到分区
 	key := func(p types.PartitionInfo) types.PartitionInfo {
-		return types.PartitionInfo{Topic: strings.ToLower(p.Topic), Partition: p.Partition}
+		return types.PartitionInfo{Topic: utils.FoldCase(p.Topic), Partition: p.Partition}
 	}
-	subscribers := make(map[string][]string) // 小写的 Topic 名 -> 消费者
+	subscribers := make(map[string][]string) // 忽略大小写的 Topic 名 -> 消费者
 	manual := make(map[types.PartitionInfo]map[string]bool)
 	owners := make(map[types.PartitionInfo]string) // 当前的持有者
 	for _, consumer := range consumers {
 		id := consumer.ConsumerID
-		for _, name := range lo.Uniq(lo.Map(consumer.SubscribedTopics, func(name string, _ int) string { return strings.ToLower(name) })) {
+		for _, name := range lo.Uniq(lo.Map(consumer.SubscribedTopics, func(name string, _ int) string { return utils.FoldCase(name) })) {
 			subscribers[name] = append(subscribers[name], id)
 		}
 		for _, m := range manualAssignments[id] {
@@ -179,7 +179,7 @@ func calculateAssignments(
 	var rest []types.PartitionInfo
 	for _, partition := range partitions {
 		matched := manual[key(partition)]
-		candidates := lo.Filter(subscribers[strings.ToLower(partition.Topic)], func(id string, _ int) bool { return matched[id] })
+		candidates := lo.Filter(subscribers[utils.FoldCase(partition.Topic)], func(id string, _ int) bool { return matched[id] })
 		if len(candidates) > 0 {
 			pinned = append(pinned, partitionShare{partitions: []types.PartitionInfo{partition}, candidates: candidates})
 		} else {
@@ -195,7 +195,7 @@ func calculateAssignments(
 		if end < 0 {
 			end = len(rest)
 		}
-		candidates := lo.Filter(subscribers[strings.ToLower(topicName)], func(id string, _ int) bool { return len(assignments[id]) == 0 })
+		candidates := lo.Filter(subscribers[utils.FoldCase(topicName)], func(id string, _ int) bool { return len(assignments[id]) == 0 })
 		if len(candidates) > 0 {
 			shares = append(shares, partitionShare{partitions: rest[:end], candidates: candidates})
 		} else {
@@ -223,7 +223,7 @@ type partitionShare struct {
 //
 // 分区尽量留在当前的持有者：每移动一个分区，原持有者正在处理的消息都会重复投递。若每次都重新分配，
 // 一个成员加入或退出会使大部分分区易主，某个成员反复重启时，整个消费组都在重复消费。
-// 其次使同组的分区尽量分散，避免某个 Topic 的分区集中在少数消费者上
+// 其次使同组的分区尽量分散：集中在少数消费者上时，扩容不能加快该 Topic 的消费
 func balance(shares []partitionShare, ownerOf func(types.PartitionInfo) string) {
 	load := make(map[string]int)
 	unowned := make([][]types.PartitionInfo, len(shares))
@@ -272,24 +272,76 @@ func balance(shares []partitionShare, ownerOf func(types.PartitionInfo) string) 
 		}
 	}
 
+	give := func(share *partitionShare, from, to int) {
+		last := len(share.held[from]) - 1
+		share.held[to] = append(share.held[to], share.held[from][last])
+		share.held[from] = share.held[from][:last]
+		load[share.candidates[from]]--
+		load[share.candidates[to]]++
+	}
+
 	// 每组每轮最多移动一个，使移出的分区分散在各组；spread 为 true 时只做能使该组更分散的移动。
-	// 每次移动都使各消费者分区数的平方和变小，因此必定结束
+	// 没有移动的组不再检查，直到其余各组也不能移动，否则一个 Topic 的分区特别多时，每移动一个都要检查全部 Topic
 	move := func(spread bool) (moved bool) {
-		for s := range shares {
-			share := &shares[s]
-			from, to := heaviest(share), lightest(share)
-			if from < 0 || load[share.candidates[from]]-load[share.candidates[to]] < 2 || spread && len(share.held[from]) <= len(share.held[to]) {
-				continue
-			}
-			last := len(share.held[from]) - 1
-			share.held[to] = append(share.held[to], share.held[from][last])
-			share.held[from] = share.held[from][:last]
-			load[share.candidates[from]]--
-			load[share.candidates[to]]++
-			moved = true
+		for active := lo.Range(len(shares)); len(active) > 0; {
+			active = slices.DeleteFunc(active, func(s int) bool {
+				share := &shares[s]
+				from, to := heaviest(share), lightest(share)
+				if from < 0 || load[share.candidates[from]]-load[share.candidates[to]] < 2 || spread && len(share.held[from]) <= len(share.held[to]) {
+					return true
+				}
+				give(share, from, to)
+				moved = true
+				return false
+			})
 		}
 		return moved
 	}
-	for move(true) || move(false) {
+
+	// 总数均衡后，某组的分区仍可能集中在少数候选者上，例如增加 Topic 的同时扩容，新 Topic 会全部分给新成员，
+	// 原有 Topic 的积压并不能更快消费完。此时与另一组成对交换：各候选者的总数不变，两组都不会更集中
+	index := make([]map[string]int, len(shares))
+	for s := range shares {
+		index[s] = make(map[string]int, len(shares[s].candidates))
+		for i, id := range shares[s].candidates {
+			index[s][id] = i
+		}
+	}
+	swapOne := func(s int) bool {
+		share := &shares[s]
+		most, least := 0, 0
+		for i := range share.candidates {
+			if len(share.held[i]) > len(share.held[most]) {
+				most = i
+			}
+			if len(share.held[i]) < len(share.held[least]) {
+				least = i
+			}
+		}
+		if len(share.held[most])-len(share.held[least]) < 2 {
+			return false
+		}
+		for t := range shares {
+			from, ok := index[t][share.candidates[least]]
+			to, both := index[t][share.candidates[most]]
+			if t != s && ok && both && len(shares[t].held[from]) > len(shares[t].held[to]) {
+				give(share, most, least)
+				give(&shares[t], from, to)
+				return true
+			}
+		}
+		return false
+	}
+	swap := func() (swapped bool) {
+		for s := range shares {
+			for swapOne(s) {
+				swapped = true
+			}
+		}
+		return swapped
+	}
+
+	// 必定结束：移动使各候选者总数的平方和变小；交换不改变总数，使各组内持有数的平方和变小
+	for move(true) || move(false) || swap() {
 	}
 }

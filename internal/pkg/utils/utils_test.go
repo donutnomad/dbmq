@@ -4,12 +4,31 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/types"
 	"gorm.io/datatypes"
 )
+
+// 键相同须与 strings.EqualFold 一致，否则大小写不同的订阅会分不到分区
+func TestFoldCase(t *testing.T) {
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if next := unicode.SimpleFold(r); FoldCase(string(r)) != FoldCase(string(next)) {
+			t.Errorf("%q 与 %q 只差大小写，键却不同", r, next)
+		}
+		if folded := FoldCase(string(r)); !strings.EqualFold(folded, string(r)) {
+			t.Errorf("%q 的键 %q 与其不同", r, folded)
+		}
+	}
+	for a, b := range map[string]string{"Orders-1": "oRDERS-1", "ΟΔΟΣ": "οδος", "订单": "订单"} {
+		if FoldCase(a) != FoldCase(b) {
+			t.Errorf("%s 与 %s 的键不同", a, b)
+		}
+	}
+}
 
 func Test000(t *testing.T) {
 	dd := datatypes.NewJSONSlice([]types.PartitionInfo{

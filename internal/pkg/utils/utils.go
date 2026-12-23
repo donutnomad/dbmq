@@ -2,11 +2,31 @@ package utils
 
 import (
 	"sort"
+	"strings"
+	"unicode"
 
 	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/types"
 )
+
+// FoldCase 返回忽略大小写的键：两个字符串的键相同，当且仅当 strings.EqualFold 认为它们相同。
+// strings.ToLower 不满足这一点，如希腊语词尾的 ς 与 Σ
+func FoldCase(s string) string {
+	return strings.Map(func(r rune) rune {
+		if 'a' <= r && r <= 'z' {
+			return r - 'a' + 'A'
+		}
+		if r <= unicode.MaxASCII {
+			return r
+		}
+		folded := r
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			folded = min(folded, next)
+		}
+		return folded
+	}, s)
+}
 
 type Ordered interface {
 	~int | ~int8 | ~int16 | ~int32 | ~int64 |

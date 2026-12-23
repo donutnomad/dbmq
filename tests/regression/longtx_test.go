@@ -34,9 +34,14 @@ func blockPurge(t *testing.T, db *gorm.DB, rows int) {
 	require.NoError(t, tx.Raw("SELECT COUNT(*) FROM mq_message_batches").Scan(&n).Error)
 	require.NoError(t, tx.Exec("INSERT INTO long_tx VALUES (1)").Error)
 
-	require.NoError(t, db.Exec("INSERT INTO mq_message_batches (topic, `partition`, first_id, last_id) "+
-		"SELECT 'filler', 0, 0, 0 FROM digits a, digits b, digits c, digits d, digits e, digits f LIMIT ?", rows).Error)
-	require.NoError(t, db.Exec("UPDATE mq_message_batches SET last_seq = 0").Error)
+	const perTx = 10_000 // 分批提交：大事务写 binlog 时，整个 MySQL 的提交都会停顿数秒，干扰并行的其他用例
+	for ; rows > 0; rows -= perTx {
+		var last int64
+		require.NoError(t, db.Raw("SELECT COALESCE(MAX(id), 0) FROM mq_message_batches").Scan(&last).Error)
+		require.NoError(t, db.Exec("INSERT INTO mq_message_batches (topic, `partition`, first_id, last_id) "+
+			"SELECT 'filler', 0, 0, 0 FROM digits a, digits b, digits c, digits d LIMIT ?", min(rows, perTx)).Error)
+		require.NoError(t, db.Exec("UPDATE mq_message_batches SET last_seq = 0 WHERE id > ?", last).Error)
+	}
 }
 
 // 备份、长报表等长事务期间，编号与新消息检查不得随写入量变慢；

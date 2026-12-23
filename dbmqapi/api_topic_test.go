@@ -3,6 +3,7 @@ package dbmqapi
 import (
 	"testing"
 
+	"github.com/donutnomad/dbmq/internal/pkg/utils"
 	"github.com/donutnomad/dbmq/internal/query"
 	"github.com/stretchr/testify/require"
 )
@@ -17,7 +18,7 @@ func TestBuildTopicResponsesWithPartitionStatsDefaults(t *testing.T) {
 		},
 	}
 	statsByTopic := map[string][]query.PartitionStats{
-		"orders": {
+		utils.FoldCase("orders"): {
 			{
 				Partition:      1,
 				FirstMessageID: 10,

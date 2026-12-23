@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
-	"strings"
 	"sync"
 
 	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
+	"github.com/donutnomad/dbmq/internal/pkg/utils"
 	"github.com/donutnomad/dbmq/internal/types"
 	"github.com/donutnomad/dbmq/logger"
 	"github.com/donutnomad/gt"
@@ -160,7 +160,7 @@ type groupSnapshot struct {
 
 type snapshotInfo struct {
 	mu             sync.Mutex
-	groupSnapshots map[string]*groupSnapshot // 缓存消费组成员和订阅/分区快照，键为小写的消费组名：同组消费者的大小写可能不同
+	groupSnapshots map[string]*groupSnapshot // 缓存消费组成员和订阅/分区快照，键为忽略大小写的消费组名：同组消费者的大小写可能不同
 }
 
 func newSnapshotInfo() *snapshotInfo {
@@ -173,13 +173,13 @@ func newSnapshotInfo() *snapshotInfo {
 func (c *snapshotInfo) get(groupID string) *groupSnapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.groupSnapshots[strings.ToLower(groupID)]
+	return c.groupSnapshots[utils.FoldCase(groupID)]
 }
 
 // getMemberIDs 获取指定消费组当前缓存的成员ID列表。
 func (c *snapshotInfo) getMemberIDs(groupID string) []string {
 	c.mu.Lock()
-	snapshot := c.groupSnapshots[strings.ToLower(groupID)]
+	snapshot := c.groupSnapshots[utils.FoldCase(groupID)]
 	c.mu.Unlock()
 
 	if snapshot == nil {
@@ -203,7 +203,7 @@ func (c *snapshotInfo) updateGroupSnapshot(groupID string, generationID uint, co
 	for _, consumer := range consumers {
 		snapshot.memberTopics[consumer.ConsumerID] = hashSubscribedTopics(consumer.SubscribedTopics)
 	}
-	groupID = strings.ToLower(groupID)
+	groupID = utils.FoldCase(groupID)
 	c.mu.Lock()
 	if len(snapshot.memberTopics) == 0 && partitionHash == "" {
 		delete(c.groupSnapshots, groupID)

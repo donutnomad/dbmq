@@ -182,9 +182,18 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 	slices.Sort(names)
 	topicNames = slices.Compact(names)
 	// 消息先在多个小事务中删除；中途失败时 Topic 仍存在，可重新执行
-	for _, topicName := range topicNames {
-		if err := messagerepo.DeleteTopicMessages(ctx, ac.db, topicName); err != nil {
-			return fmt.Errorf("failed to delete messages for topic %s: %w", topicName, err)
+	// 期间可能仍有写入，因此重复几遍，使留给最后一个事务的消息很少：它持有锁，会阻塞这些 Topic 的写入
+	for range 5 {
+		var deleted int64
+		for _, topicName := range topicNames {
+			n, err := messagerepo.DeleteTopicMessages(ctx, ac.db, topicName)
+			if err != nil {
+				return fmt.Errorf("failed to delete messages for topic %s: %w", topicName, err)
+			}
+			deleted += n
+		}
+		if deleted < 1000 {
+			break
 		}
 	}
 

@@ -451,18 +451,25 @@ func TestGuarded_ReleasesOrphanLocks(t *testing.T) {
 		require.NoError(t, db.Raw("SELECT @@SESSION.wait_timeout").Scan(&v).Error)
 		return
 	}
-	require.NoError(t, db.Exec("SET SESSION wait_timeout = 1234").Error)
+	writeTimeout := func(db *gorm.DB) (v int) {
+		require.NoError(t, db.Raw("SELECT @@SESSION.net_write_timeout").Scan(&v).Error)
+		return
+	}
+	require.NoError(t, db.Exec("SET SESSION wait_timeout = 1234, SESSION net_write_timeout = 56").Error)
 	guarded := interfaces.Plain(db)
 
 	const lock = "UPDATE mq_message_sequence SET next_seq = next_seq + 1 WHERE id = 1"
 	require.NoError(t, guarded.WithContext(bg).Transaction(func(tx *gorm.DB) error {
+		assert.Equal(t, 15, writeTimeout(tx), "返回大量数据时断电，同样须及时释放锁")
 		return tx.Exec(lock).Error
 	}))
 	assert.Equal(t, 1234, timeout(), "提交后应恢复")
+	assert.Equal(t, 56, writeTimeout(db), "提交后应恢复")
 	require.Error(t, guarded.WithContext(bg).Transaction(func(tx *gorm.DB) error {
 		return fmt.Errorf("rollback")
 	}))
 	assert.Equal(t, 1234, timeout(), "回滚后应恢复")
+	assert.Equal(t, 56, writeTimeout(db), "回滚后应恢复")
 
 	// 隔离级别与只读仅作用于该事务，不得影响这条连接的后续语句
 	createTopic(t, other, "t", 1, nil)

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/interfaces"
+	"github.com/donutnomad/dbmq/internal/pkg/utils"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/samber/lo"
@@ -109,7 +110,7 @@ func (q *consumerQueryMySQL) GetTopicSubscribers(ctx context.Context, topic stri
 	var groups []string
 	online := map[string]bool{} // 以小写为键：数据库比较消费组时不区分大小写
 	for _, m := range members {
-		online[strings.ToLower(m.GroupID)] = true
+		online[utils.FoldCase(m.GroupID)] = true
 		if lo.SomeBy(m.SubscribedTopics, func(name string) bool { return strings.EqualFold(name, topic) }) {
 			groups = append(groups, m.GroupID)
 		}
@@ -122,7 +123,7 @@ func (q *consumerQueryMySQL) GetTopicSubscribers(ctx context.Context, topic stri
 		return nil, err
 	}
 	for _, g := range saved {
-		if !online[strings.ToLower(g)] {
+		if !online[utils.FoldCase(g)] {
 			groups = append(groups, g)
 		}
 	}

@@ -1,0 +1,118 @@
+//go:build integration
+
+package regression
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/donutnomad/dbmq"
+	"github.com/donutnomad/dbmq/internal/repo/consumergrouprepo"
+	"github.com/donutnomad/dbmq/internal/types"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+type txKey struct{}
+
+type gormDB = gorm.DB // 避免嵌入的字段名与方法 DB() 冲突
+
+// dbOrTx 使用 ctx 中的事务，没有时使用连接池
+type dbOrTx struct{ *gormDB }
+
+func (d dbOrTx) WithContext(ctx context.Context) *gorm.DB {
+	if tx, ok := ctx.Value(txKey{}).(*gorm.DB); ok {
+		return tx.WithContext(ctx)
+	}
+	return d.gormDB.WithContext(ctx)
+}
+
+// 在使用方的事务中发送，元数据缓存期内 Topic 以更少的分区重建过：重试后成功，且不得阻塞其他生产者。
+// 若以回滚到保存点撤销首次写入，REPEATABLE READ 下会锁住消息表的末尾，直到使用方的事务结束。
+func TestProducer_TopicChangedInUserTransaction(t *testing.T) {
+	t.Parallel()
+	// 一批的批次由多条语句写入时，撤销不得有遗漏
+	for name, c := range map[string]struct{ partitions, batchSize int }{"逐条发送": {2, 1}, "批量发送": {600, 600}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "other", 1, nil)
+			createTopic(t, db, "t", c.partitions, nil)
+			producer, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: dbOrTx{db}})
+			require.NoError(t, err)
+			batch := slices.Repeat([]dbmq.ProducerMessage{{Topic: "t", Value: []byte("1")}}, c.batchSize)
+			_, err = producer.SendBatch(bg, batch...)
+			require.NoError(t, err)
+			require.NoError(t, dbmq.NewAdminClient(db).DeleteTopics(bg, []string{"t"}))
+			createTopic(t, db, "t", c.partitions-1, nil)
+
+			require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+				for range 3 {
+					_, err := producer.SendBatch(context.WithValue(bg, txKey{}, tx), batch...)
+					require.NoError(t, err)
+				}
+				ctx, cancel := context.WithTimeout(bg, 3*time.Second)
+				defer cancel()
+				_, err = newProducer(t, db).Send(ctx, dbmq.ProducerMessage{Topic: "other", Value: []byte("1")})
+				assert.NoError(t, err, "其他生产者被阻塞")
+				return nil
+			}))
+			var covered int64
+			require.NoError(t, db.Raw("SELECT SUM(last_id - first_id + 1) FROM mq_message_batches WHERE topic = 't'").Scan(&covered).Error)
+			assert.EqualValues(t, 3*c.batchSize, covered)
+			assert.EqualValues(t, 3*c.batchSize, countRows(t, db.Where("topic = 't'"), "mq_messages"))
+		})
+	}
+}
+
+// 只有少数几个大消费组时，重新均衡不得锁住其他消费组的心跳，否则 Leader 此时断电会使所有消费组停顿约 15 秒。
+func TestRebalance_LocksOnlyItsGroup(t *testing.T) {
+	t.Parallel()
+	const members = 100
+	for name, assigned := range map[string]int{"更新分配": members, "清空分配": 0} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			for _, group := range []string{"a", "b", "c"} {
+				require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_generations (group_id, generation_id) VALUES (?, 1)", group).Error)
+				for i := range members {
+					require.NoError(t, db.Exec("INSERT INTO mq_consumer_heartbeats (group_id, consumer_id, subscribed_topics, assigned_partitions, generation_id, last_heartbeat, offline)"+
+						` VALUES (?, ?, '["t"]', '[{"topic":"t","partition":0}]', 1, NOW(3), FALSE)`, group, fmt.Sprintf("c%03d", i)).Error)
+				}
+			}
+			require.NoError(t, db.Exec("ANALYZE TABLE mq_consumer_heartbeats").Error)
+			others := db.Begin()
+			require.NoError(t, others.Error)
+			defer others.Rollback()
+			require.NoError(t, others.Exec("UPDATE mq_consumer_heartbeats SET last_heartbeat = NOW(3) WHERE group_id = 'a' AND consumer_id = 'c000'").Error)
+			require.NoError(t, others.Exec("UPDATE mq_consumer_heartbeats SET last_heartbeat = NOW(3) WHERE group_id = 'c' AND consumer_id = 'c099'").Error)
+
+			assignments := make(map[string][]types.PartitionInfo)
+			for i := range assigned {
+				assignments[fmt.Sprintf("c%03d", i)] = []types.PartitionInfo{{Topic: "t", Partition: uint(i)}}
+			}
+			ctx, cancel := context.WithTimeout(bg, 5*time.Second)
+			defer cancel()
+			_, err := consumergrouprepo.New(db).IncrementAndUpdateAssignments(ctx, "b", assignments)
+			assert.NoError(t, err, "被其他消费组的心跳阻塞")
+		})
+	}
+}
+
+// 会话开启 sql_safe_updates 时不允许全表扫描的写入。多个离线消费组消费过唯一的 Topic 时，删除该 Topic 不得因此报错。
+func TestAdmin_DeleteTopicSafeUpdates(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	safe := openDB(t, dbName(t, db), "sql_safe_updates", "1")
+	defer closeDB(safe)
+	createTopic(t, db, "t", 1, nil)
+	for i := range 20 {
+		require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_progress (group_id, topic, `partition`, generation_id) VALUES (?, 't', 0, 1)", fmt.Sprintf("g%d", i)).Error)
+	}
+	require.NoError(t, dbmq.NewAdminClient(safe).DeleteTopics(bg, []string{"t"}))
+	assert.Zero(t, countRows(t, db, "mq_consumer_group_progress"))
+}

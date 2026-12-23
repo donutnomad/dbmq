@@ -3,9 +3,9 @@ package query
 import (
 	"context"
 	"database/sql"
-	"strings"
 
 	"github.com/donutnomad/dbmq/internal/interfaces"
+	"github.com/donutnomad/dbmq/internal/pkg/utils"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"gorm.io/gorm"
 )
@@ -28,13 +28,13 @@ func newPartitionMap[V any]() partitionMap[V] {
 
 func (m partitionMap[V]) set(topic string, partition uint, v V) {
 	m.exact[lagLookupKey{topic, partition}] = v
-	m.folded[lagLookupKey{strings.ToLower(topic), partition}] = v
+	m.folded[lagLookupKey{utils.FoldCase(topic), partition}] = v
 }
 
 func (m partitionMap[V]) lookup(topic string, partition uint) (V, bool) {
 	v, ok := m.exact[lagLookupKey{topic, partition}]
 	if !ok {
-		v, ok = m.folded[lagLookupKey{strings.ToLower(topic), partition}]
+		v, ok = m.folded[lagLookupKey{utils.FoldCase(topic), partition}]
 	}
 	return v, ok
 }

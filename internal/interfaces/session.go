@@ -90,7 +90,7 @@ func InTransaction(db *gorm.DB) bool {
 
 // txPool 开启的事务与 sql.Tx 有两点不同：
 //
-//  1. 临时缩短会话的 wait_timeout。事务进行中主机断电、断网或被挂起时，MySQL 收不到断开信号，
+//  1. 临时缩短会话的 wait_timeout，以及返回大量数据时起作用的 net_write_timeout。事务进行中主机断电、断网或被挂起时，MySQL 收不到断开信号，
 //     事务会保留到 wait_timeout（默认 8 小时）：其行锁使其他实例等待；其快照使整个数据库停止 purge；
 //     即使只写入了消息，此时对消息表执行 DDL 也会一直等待，并使其后对该表的所有读写排队，全部停摆。
 //  2. 提交与回滚也受 ctx 限制。sql.Tx 的 Commit 和 Rollback 不受 ctx 限制，连接静默时会一直等到 TCP 放弃（数分钟以上）：
@@ -102,10 +102,11 @@ func (p txPool) GetDBConn() (*sql.DB, error) { return p.DB, nil }
 
 const (
 	// 事务内两条语句之间最多空闲 15 秒
-	guardSession = "SET @dbmq_wait_timeout = @@SESSION.wait_timeout, SESSION wait_timeout = 15"
+	guardSession = "SET @dbmq_wait_timeout = @@SESSION.wait_timeout, SESSION wait_timeout = 15," +
+		" @dbmq_net_write_timeout = @@SESSION.net_write_timeout, SESSION net_write_timeout = 15"
 	// autocommit 由 0 变为 1 时会提交事务，提交失败则返回错误。与会话设置合并为一条语句，使往返次数与普通事务相同
 	beginGuarded  = guardSession + ", autocommit = 0"
-	commitGuarded = "SET SESSION wait_timeout = @dbmq_wait_timeout, autocommit = 1"
+	commitGuarded = "SET SESSION wait_timeout = @dbmq_wait_timeout, SESSION net_write_timeout = @dbmq_net_write_timeout, autocommit = 1"
 )
 
 // BeginTx 实现 gorm.ConnPoolBeginner

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/donutnomad/dbmq/internal/pkg/utils"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
@@ -71,9 +72,9 @@ func (q *consumerQueryMySQL) GetAllConsumerGroupsSummary(ctx context.Context) ([
 			return err
 		}
 		for _, g := range groups {
-			m := newGroupMetrics(g.GroupID, heartbeats[strings.ToLower(g.GroupID)], "")
+			m := newGroupMetrics(g.GroupID, heartbeats[utils.FoldCase(g.GroupID)], "")
 			m.GenerationID = g.GenerationID
-			m.Lag = lags[strings.ToLower(g.GroupID)]
+			m.Lag = lags[utils.FoldCase(g.GroupID)]
 			metrics = append(metrics, m)
 		}
 		return nil
@@ -100,7 +101,7 @@ func (q *consumerQueryMySQL) groupLags(ctx context.Context) (map[string]int64, e
 				return err
 			}
 			for i, p := range progress {
-				lags[strings.ToLower(p.GroupID)] += counts[i].LagCount
+				lags[utils.FoldCase(p.GroupID)] += counts[i].LagCount
 			}
 			return nil
 		})
@@ -123,12 +124,12 @@ func (q *consumerQueryMySQL) GetConsumerGroupsByTopic(ctx context.Context, topic
 		// 使同一消费组的分区相邻，消费组的顺序不变
 		order := make(map[string]int)
 		for i, p := range progress {
-			if group := strings.ToLower(p.GroupID); order[group] == 0 {
+			if group := utils.FoldCase(p.GroupID); order[group] == 0 {
 				order[group] = i + 1
 			}
 		}
 		slices.SortStableFunc(progress, func(a, b consumerprogressrepo.ProgressPO) int {
-			return cmp.Or(cmp.Compare(order[strings.ToLower(a.GroupID)], order[strings.ToLower(b.GroupID)]), cmp.Compare(a.Partition, b.Partition))
+			return cmp.Or(cmp.Compare(order[utils.FoldCase(a.GroupID)], order[utils.FoldCase(b.GroupID)]), cmp.Compare(a.Partition, b.Partition))
 		})
 		heartbeats, err := loadHeartbeats(tx, lo.Uniq(lo.Map(progress, func(p consumerprogressrepo.ProgressPO, _ int) string { return p.GroupID })))
 		if err != nil {
@@ -145,7 +146,7 @@ func (q *consumerQueryMySQL) GetConsumerGroupsByTopic(ctx context.Context, topic
 		for i := range progress {
 			p := &progress[i]
 			if i == 0 || !strings.EqualFold(p.GroupID, progress[i-1].GroupID) {
-				m := newGroupMetrics(p.GroupID, heartbeats[strings.ToLower(p.GroupID)], topic)
+				m := newGroupMetrics(p.GroupID, heartbeats[utils.FoldCase(p.GroupID)], topic)
 				m.AssignedTopics = []string{topic}
 				metrics = append(metrics, m)
 			}
@@ -198,11 +199,11 @@ func loadGroupMetrics(tx *gorm.DB, groups []groupGeneration) ([]ConsumerGroupMet
 	progressByGroup := make(map[string]map[lagLookupKey]int) // 值为 progress 的下标
 	assignedTopics := make(map[string][]string)
 	for i, p := range progress {
-		group := strings.ToLower(p.GroupID)
+		group := utils.FoldCase(p.GroupID)
 		if progressByGroup[group] == nil {
 			progressByGroup[group] = make(map[lagLookupKey]int)
 		}
-		progressByGroup[group][lagLookupKey{strings.ToLower(p.Topic), p.Partition}] = i
+		progressByGroup[group][lagLookupKey{utils.FoldCase(p.Topic), p.Partition}] = i
 		if !slices.ContainsFunc(assignedTopics[group], func(t string) bool { return strings.EqualFold(t, p.Topic) }) {
 			assignedTopics[group] = append(assignedTopics[group], p.Topic)
 		}
@@ -210,14 +211,14 @@ func loadGroupMetrics(tx *gorm.DB, groups []groupGeneration) ([]ConsumerGroupMet
 
 	metrics := make([]ConsumerGroupMetrics, 0, len(groups))
 	for _, g := range groups {
-		group := strings.ToLower(g.GroupID)
+		group := utils.FoldCase(g.GroupID)
 		m := newGroupMetrics(g.GroupID, heartbeats[group], "")
 		m.GenerationID = g.GenerationID
 		m.AssignedTopics = append(m.AssignedTopics, assignedTopics[group]...)
 		for _, topic := range assignedTopics[group] {
 			partitionCount, _ := partitionCounts.lookup(topic, 0)
 			for partition := range partitionCount {
-				i := progressByGroup[group][lagLookupKey{strings.ToLower(topic), partition}] // 见 withMissing，必定存在
+				i := progressByGroup[group][lagLookupKey{utils.FoldCase(topic), partition}] // 见 withMissing，必定存在
 				lag := buildPartitionLagMetrics(topic, int(partition), &progress[i], stats.get(topic, partition), counts[i])
 				m.PartitionLags = append(m.PartitionLags, lag)
 				m.Lag += lag.Lag
@@ -240,12 +241,12 @@ func withMissing(tx *gorm.DB, progress []consumerprogressrepo.ProgressPO) ([]con
 	}
 	partitionCounts := make(map[string]uint, len(topics))
 	for _, t := range topics {
-		partitionCounts[strings.ToLower(t.TopicName)] = t.PartitionCount
+		partitionCounts[utils.FoldCase(t.TopicName)] = t.PartitionCount
 	}
 	type subscription struct{ group, topic string }
 	existing := make(map[subscription]map[uint]bool)
 	key := func(p consumerprogressrepo.ProgressPO) subscription {
-		return subscription{strings.ToLower(p.GroupID), strings.ToLower(p.Topic)}
+		return subscription{utils.FoldCase(p.GroupID), utils.FoldCase(p.Topic)}
 	}
 	for _, p := range progress {
 		if existing[key(p)] == nil {
@@ -260,7 +261,7 @@ func withMissing(tx *gorm.DB, progress []consumerprogressrepo.ProgressPO) ([]con
 		if partitions == nil {
 			continue
 		}
-		for i := range partitionCounts[strings.ToLower(p.Topic)] {
+		for i := range partitionCounts[utils.FoldCase(p.Topic)] {
 			if !partitions[i] {
 				result = append(result, consumerprogressrepo.ProgressPO{GroupID: p.GroupID, Topic: p.Topic, Partition: i, LastConsumedSeq: -1})
 			}
@@ -293,7 +294,7 @@ func loadHeartbeats(tx *gorm.DB, groupIDs []string) (map[string][]heartbeatrepo.
 	for i := range heartbeats {
 		heartbeats[i].LastHeartbeat = heartbeats[i].LastHeartbeat.Add(offset)
 	}
-	return lo.GroupBy(heartbeats, func(h heartbeatrepo.HeartbeatPO) string { return strings.ToLower(h.GroupID) }), nil
+	return lo.GroupBy(heartbeats, func(h heartbeatrepo.HeartbeatPO) string { return utils.FoldCase(h.GroupID) }), nil
 }
 
 // onlineHeartbeats 筛选未下线且心跳未超时的消费者。心跳由数据库写入时间，因此也以数据库时间判断

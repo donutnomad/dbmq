@@ -81,6 +81,7 @@ func (r *mysqlRepo) incrementGenerationID(ctx context.Context, db interfaces.DB,
 const assignmentChunkSize = 200 // 单条语句更新的成员数
 
 func (r *mysqlRepo) IncrementAndUpdateAssignments(ctx context.Context, groupID string, assignments map[string][]types.PartitionInfo) (uint, error) {
+	var heartbeats = heartbeatrepo.HeartbeatPO{}.TableName() + " FORCE INDEX (PRIMARY)"
 	var newGenerationID uint
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if len(assignments) == 0 {
@@ -100,7 +101,8 @@ func (r *mysqlRepo) IncrementAndUpdateAssignments(ctx context.Context, groupID s
 
 		// Step 2: 在同一事务内更新所有消费者的分区分配。
 		// 多个成员合并为一条语句：期间只要有成员正常下线就须放弃本次分配，逐个更新耗时长，
-		// 滚动发布成员很多的消费组时会一再失败，分区长时间无人消费
+		// 滚动发布成员很多的消费组时会一再失败，分区长时间无人消费。
+		// 须指定主键：消费组少而成员多时，优化器可能选择全表扫描，会锁住其他消费组的心跳
 		activeIDs := lo.Keys(assignments)
 		for ids := range slices.Chunk(activeIDs, assignmentChunkSize) {
 			var cases strings.Builder
@@ -112,7 +114,7 @@ func (r *mysqlRepo) IncrementAndUpdateAssignments(ctx context.Context, groupID s
 				cases.WriteString(" WHEN ? THEN ?")
 				args = append(args, consumerID, datatypes.NewJSONSlice(partitions))
 			}
-			result := tx.Exec("UPDATE "+heartbeatrepo.HeartbeatPO{}.TableName()+" SET `generation_id` = ?, `assigned_partitions` = CASE `consumer_id`"+cases.String()+" END"+
+			result := tx.Exec("UPDATE "+heartbeats+" SET `generation_id` = ?, `assigned_partitions` = CASE `consumer_id`"+cases.String()+" END"+
 				" WHERE `group_id` = ? AND `consumer_id` IN ? AND `offline` = FALSE", append(args, groupID, ids)...)
 			if result.Error != nil {
 				return fmt.Errorf("failed to update assignments of group %s: %w", groupID, result.Error)
@@ -124,16 +126,13 @@ func (r *mysqlRepo) IncrementAndUpdateAssignments(ctx context.Context, groupID s
 		}
 
 		// Step 3: 清空非活跃消费者的分区分配。已经清空的不再改写：滚动发布多次后，保留期内的旧成员可能有上千个
-		inactiveQuery := tx.Model(&heartbeatrepo.HeartbeatPO{}).
-			Where("`group_id` = ? AND JSON_LENGTH(`assigned_partitions`) > 0", groupID)
+		clearSQL := "UPDATE " + heartbeats + " SET `generation_id` = ?, `assigned_partitions` = '[]' WHERE `group_id` = ? AND JSON_LENGTH(`assigned_partitions`) > 0"
+		args := []any{newGenerationID, groupID}
 		if len(activeIDs) > 0 {
-			inactiveQuery = inactiveQuery.Where("`consumer_id` NOT IN ?", activeIDs)
+			clearSQL += " AND `consumer_id` NOT IN ?"
+			args = append(args, activeIDs)
 		}
-		inactiveUpdates := map[string]any{
-			"generation_id":       newGenerationID,
-			"assigned_partitions": datatypes.NewJSONSlice([]heartbeatrepo.PartitionInfo{}),
-		}
-		if err := inactiveQuery.Updates(inactiveUpdates).Error; err != nil {
+		if err := tx.Exec(clearSQL, args...).Error; err != nil {
 			return fmt.Errorf("failed to clear assignments for inactive consumers: %w", err)
 		}
 
@@ -161,18 +160,19 @@ func (r *mysqlRepo) FindAllGroups(ctx context.Context) ([]string, error) {
 
 func (r *mysqlRepo) Delete(ctx context.Context, groupID string) error {
 	deleteAll := func(tx *gorm.DB) error {
+		// 与重新均衡一样，先锁代际再锁心跳，否则容易死锁
+		if err := tx.Where("`group_id` = ?", groupID).Delete(&GenerationPO{}).Error; err != nil {
+			return err
+		}
 		if err := heartbeatrepo.New(tx).DeleteByGroup(ctx, groupID); err != nil {
 			return err
 		}
 		if err := consumerprogressrepo.New(tx).DeleteByGroup(ctx, groupID); err != nil {
 			return err
 		}
-		if err := manualassignmentrepo.New(tx).DeleteByGroup(ctx, groupID); err != nil {
-			return err
-		}
-		return tx.Where("`group_id` = ?", groupID).Delete(&GenerationPO{}).Error
+		return manualassignmentrepo.New(tx).DeleteByGroup(ctx, groupID)
 	}
-	// 与重新均衡加锁顺序不同，可能死锁
+	// 与提交进度、清理心跳等仍可能死锁
 	return interfaces.RetryDeadlock(func() error { return r.db.WithContext(ctx).Transaction(deleteAll) })
 }
 

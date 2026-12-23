@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/interfaces"
+	"github.com/donutnomad/dbmq/internal/pkg/utils"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
 )
 
@@ -28,7 +28,7 @@ type TopicQuery interface {
 	GetTopicMetrics(ctx context.Context, topicName string) (*TopicMetrics, error)
 	// GetAllTopicsMetrics 获取所有 Topic 监控指标
 	GetAllTopicsMetrics(ctx context.Context) ([]TopicMetrics, error)
-	// GetAllTopicPartitionStats 获取所有 Topic 的分区统计，键为小写的 Topic 名
+	// GetAllTopicPartitionStats 获取所有 Topic 的分区统计，键为 utils.FoldCase 处理后的 Topic 名
 	GetAllTopicPartitionStats(ctx context.Context) (map[string][]PartitionStats, error)
 }
 
@@ -36,7 +36,7 @@ type TopicQuery interface {
 type topicQueryMySQL struct {
 	db interfaces.DB
 
-	// 各 Topic 统计的缓存，键为小写的 Topic 名，见 topicTotals
+	// 各 Topic 统计的缓存，键为 utils.FoldCase 处理后的 Topic 名，见 topicTotals
 	totals cached[map[string]TopicStats]
 }
 
@@ -176,9 +176,9 @@ func (q *topicQueryMySQL) GetAllTopicsMetrics(ctx context.Context) ([]TopicMetri
 		metrics := TopicMetrics{
 			TopicName:      t.TopicName,
 			PartitionCount: int(t.PartitionCount),
-			MessageCount:   totals[strings.ToLower(t.TopicName)].TotalMessages,
-			SizeBytes:      totals[strings.ToLower(t.TopicName)].TotalSize,
-			LatestOffset:   totals[strings.ToLower(t.TopicName)].LatestOffset,
+			MessageCount:   totals[utils.FoldCase(t.TopicName)].TotalMessages,
+			SizeBytes:      totals[utils.FoldCase(t.TopicName)].TotalSize,
+			LatestOffset:   totals[utils.FoldCase(t.TopicName)].LatestOffset,
 			CreatedAt:      t.CreatedAt,
 			Config:         make(map[string]string),
 		}
@@ -204,7 +204,7 @@ func (q *topicQueryMySQL) GetAllTopicsMetrics(ctx context.Context) ([]TopicMetri
 	return metricsSlice, nil
 }
 
-// topicTotals 返回各 Topic 的消息总数与大小（不含分区明细），键为小写的 Topic 名。
+// topicTotals 返回各 Topic 的消息总数与大小（不含分区明细），键为 utils.FoldCase 处理后的 Topic 名。
 // 需要扫描整个批次表，而仪表板每隔几秒刷新一次，因此缓存结果
 func (q *topicQueryMySQL) topicTotals(ctx context.Context) (map[string]TopicStats, error) {
 	return q.totals.get(ctx, 50, time.Minute, func() (map[string]TopicStats, error) {
@@ -214,7 +214,7 @@ func (q *topicQueryMySQL) topicTotals(ctx context.Context) (map[string]TopicStat
 		}
 		totals := make(map[string]TopicStats)
 		for _, row := range batches.exact {
-			name := strings.ToLower(row.Topic)
+			name := utils.FoldCase(row.Topic)
 			t := totals[name]
 			t.TotalMessages += row.MessageCount
 			t.TotalSize += row.SizeBytes
@@ -236,7 +236,7 @@ func (q *topicQueryMySQL) GetAllTopicPartitionStats(ctx context.Context) (map[st
 	}
 	statsByTopic := make(map[string][]PartitionStats)
 	for key, row := range batches.exact {
-		name := strings.ToLower(row.Topic)
+		name := utils.FoldCase(row.Topic)
 		statsByTopic[name] = append(statsByTopic[name], row.partitionStats(times[key]))
 	}
 	for _, partitions := range statsByTopic {

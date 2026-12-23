@@ -11,6 +11,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
 	"github.com/donutnomad/dbmq/internal/domain/topic"
 	"github.com/donutnomad/dbmq/internal/interfaces"
+	"github.com/donutnomad/dbmq/internal/pkg/utils"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/types"
 	"github.com/samber/lo"
@@ -58,11 +59,11 @@ func (r *mysqlRepo) GetCommittedOffsets(ctx context.Context, groupID string, par
 	exact, folded := make(map[string]bool), make(map[string]string)
 	for _, p := range partitions {
 		exact[p.Topic] = true
-		folded[strings.ToLower(p.Topic)] = p.Topic
+		folded[utils.FoldCase(p.Topic)] = p.Topic
 	}
 	for i := range progressRecords {
 		name := progressRecords[i].Topic
-		if requested, ok := folded[strings.ToLower(name)]; ok && !exact[name] {
+		if requested, ok := folded[utils.FoldCase(name)]; ok && !exact[name] {
 			progressRecords[i].Topic = requested
 		}
 	}
@@ -125,12 +126,14 @@ func groupsOf(db *gorm.DB, topicName string, excluded []string) ([]string, error
 
 // DeleteTopic 删除各消费组在该 Topic 的进度，excluded 除外
 func DeleteTopic(db *gorm.DB, topicName string, excluded []string) error {
+	table := ProgressPO{}.TableName()
 	groups, err := groupsOf(db, topicName, excluded)
 	if err != nil {
 		return err
 	}
 	for ids := range slices.Chunk(groups, groupChunkSize) {
-		if err := db.Exec("DELETE p FROM "+ProgressPO{}.TableName()+" p FORCE INDEX (PRIMARY) WHERE p.`group_id` IN ? AND p.`topic` = ?", ids, topicName).Error; err != nil {
+		// 用优化器提示指定索引（需要 8.0.20，更早的版本会忽略）：单表 DELETE 不支持 FORCE INDEX，多表 DELETE 中它不能避免全表扫描
+		if err := db.Exec("DELETE /*+ INDEX("+table+" PRIMARY) */ FROM "+table+" WHERE `group_id` IN ? AND `topic` = ?", ids, topicName).Error; err != nil {
 			return err
 		}
 	}
@@ -214,7 +217,7 @@ func (r *mysqlRepo) GetLowWatermarks(ctx context.Context, topics []*topic.Topic)
 	}
 	progress := make(map[key]int64, len(rows))
 	for _, p := range rows {
-		k := key{strings.ToLower(p.GroupID), strings.ToLower(p.Topic), p.Partition}
+		k := key{utils.FoldCase(p.GroupID), utils.FoldCase(p.Topic), p.Partition}
 		if seq, ok := progress[k]; !ok || p.LastConsumedSeq < seq { // 区分大小写的库中可能重复，取较低的
 			progress[k] = p.LastConsumedSeq
 		}
@@ -222,17 +225,17 @@ func (r *mysqlRepo) GetLowWatermarks(ctx context.Context, topics []*topic.Topic)
 	subscribers := make(map[string]map[string]bool) // Topic -> 消费组
 	for _, m := range members {
 		for _, name := range m.SubscribedTopics {
-			name = strings.ToLower(name)
+			name = utils.FoldCase(name)
 			if subscribers[name] == nil {
 				subscribers[name] = make(map[string]bool)
 			}
-			subscribers[name][strings.ToLower(m.GroupID)] = true
+			subscribers[name][utils.FoldCase(m.GroupID)] = true
 		}
 	}
 
 	watermarks := make(map[types.PartitionInfo]int64)
 	for _, t := range topics {
-		name := strings.ToLower(t.Name)
+		name := utils.FoldCase(t.Name)
 		for group := range subscribers[name] {
 			for i := range t.PartitionCount {
 				seq, ok := progress[key{group, name, i}]

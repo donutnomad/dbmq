@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq"
+	"github.com/donutnomad/dbmq/internal/pkg/utils"
 	"github.com/donutnomad/dbmq/internal/query"
 )
 
@@ -62,7 +63,7 @@ func buildTopicResponses(topics []query.TopicMetrics, statsByTopic map[string][]
 					LastMessageID:  -1,
 				}
 			}
-			for _, stat := range statsByTopic[strings.ToLower(topic.TopicName)] {
+			for _, stat := range statsByTopic[utils.FoldCase(topic.TopicName)] {
 				if int(stat.Partition) < topic.PartitionCount {
 					partitionStats[stat.Partition] = PartitionStats{
 						Partition:      stat.Partition,
