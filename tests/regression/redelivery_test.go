@@ -1,0 +1,256 @@
+//go:build integration
+
+package regression
+
+import (
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/donutnomad/dbmq"
+	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+// redisVariants 分别在不启用、启用 Redis 通知时运行 fn
+func redisVariants(t *testing.T, fn func(t *testing.T, db *gorm.DB, topic string, rdb redis.UniversalClient)) {
+	for _, notify := range []bool{false, true} {
+		t.Run(fmt.Sprintf("通知=%v", notify), func(t *testing.T) {
+			t.Parallel()
+			var rdb redis.UniversalClient
+			if notify {
+				addr := os.Getenv(envRedisAddr)
+				if addr == "" {
+					t.Skipf("%s 未设置", envRedisAddr)
+				}
+				rdb = redis.NewClient(&redis.Options{Addr: addr})
+				t.Cleanup(func() { _ = rdb.Close() })
+			}
+			fn(t, newDB(t), fmt.Sprintf("redelivery-%d", time.Now().UnixNano()), rdb)
+		})
+	}
+}
+
+// produceEvery 持续发送消息直到 ctx 结束，返回已发送的 ID
+func produceEvery(ctx context.Context, t *testing.T, p *dbmq.Producer, interval time.Duration, msg func(i int) dbmq.ProducerMessage) func() []int64 {
+	var ids []int64
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ctx.Err() == nil; i++ {
+			r, err := p.Send(bg, msg(i))
+			if err != nil {
+				t.Errorf("Send: %v", err)
+				return
+			}
+			ids = append(ids, r.Offset)
+			time.Sleep(interval)
+		}
+	}()
+	return func() []int64 { <-done; return ids }
+}
+
+// 新消息持续到达、使用方定时提交时，未提交的消息不得随每条新消息反复重投。
+func TestPoll_UncommittedNotAmplified(t *testing.T) {
+	t.Parallel()
+	redisVariants(t, func(t *testing.T, db *gorm.DB, topic string, rdb redis.UniversalClient) {
+		createTopic(t, db, topic, 4, nil)
+		startCoordinator(t, db)
+		c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil, GroupID: "g"}, topic)
+		waitReady(t, c)
+		p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil})
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(bg, 8*time.Second)
+		defer cancel()
+		sent := produceEvery(ctx, t, p, 10*time.Millisecond, func(int) dbmq.ProducerMessage {
+			return dbmq.ProducerMessage{Topic: topic, Value: []byte(`1`)}
+		})
+		delivered, unique := 0, map[int64]bool{}
+		last := time.Now()
+		for ctx.Err() == nil {
+			ms, _ := c.Poll(ctx, time.Second)
+			delivered += len(ms)
+			for _, m := range ms {
+				unique[m.ID] = true
+			}
+			c.Acknowledge(ms...)
+			if time.Since(last) > time.Second {
+				_ = c.CommitSync(bg)
+				last = time.Now()
+			}
+		}
+		sent()
+		avg := float64(delivered) / float64(len(unique))
+		t.Logf("投递 %d 次，不同消息 %d 条，平均 %.1f 次", delivered, len(unique), avg)
+		assert.Less(t, avg, 2.5)
+	})
+}
+
+// 处理失败的消息不提交并继续 Poll 时必须再次投递；此后提交更新的消息不得使其被越过。
+func TestPoll_FailedMessagesNeverSkipped(t *testing.T) {
+	t.Parallel()
+	redisVariants(t, func(t *testing.T, db *gorm.DB, topic string, rdb redis.UniversalClient) {
+		createTopic(t, db, topic, 4, nil)
+		startCoordinator(t, db)
+		var mu sync.Mutex
+		processed := map[int64]bool{}
+		attempts, failures := 0, 0
+		ctx, cancel := context.WithCancel(bg)
+		defer cancel()
+		for i := range 2 {
+			c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil, GroupID: "g", ClientID: fmt.Sprint("c", i), PollFetchLimit: 20}, topic)
+			waitReady(t, c)
+			go func() {
+				_ = c.PollLoop(ctx, 200*time.Millisecond, func(ms []dbmq.ConsumerMessage) {
+					failed := map[uint]bool{} // 分区内遇到失败即停止处理该分区
+					for _, m := range ms {
+						if failed[m.Partition] {
+							continue
+						}
+						mu.Lock()
+						attempts++
+						if rand.IntN(10) == 0 {
+							failures++
+							failed[m.Partition] = true
+							mu.Unlock()
+							continue
+						}
+						processed[m.ID] = true
+						mu.Unlock()
+						c.Acknowledge(m)
+					}
+					if rand.IntN(3) > 0 { // 有时确认后不提交
+						_ = c.CommitSync(bg)
+					}
+				})
+			}()
+		}
+		p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil})
+		require.NoError(t, err)
+		produceCtx, stop := context.WithTimeout(bg, 10*time.Second)
+		defer stop()
+		sent := produceEvery(produceCtx, t, p, 5*time.Millisecond, func(int) dbmq.ProducerMessage {
+			return dbmq.ProducerMessage{Topic: topic, Value: []byte(`1`)}
+		})()
+		assert.Eventually(t, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(processed) == len(sent)
+		}, 30*time.Second, 100*time.Millisecond, "有消息从未处理成功")
+		mu.Lock()
+		defer mu.Unlock()
+		t.Logf("发送 %d 条，处理 %d 次，其中失败 %d 次，成功处理 %d 条", len(sent), attempts, failures, len(processed))
+	})
+}
+
+// 一个分区一直处理失败时：它的消息仍须约每 timeout 重投一次，不得被其他分区的持续新消息饿死；其他分区的新消息不得因此变慢。
+func TestPoll_FailingPartitionNeitherStarvesNorBlocks(t *testing.T) {
+	t.Parallel()
+	redisVariants(t, func(t *testing.T, db *gorm.DB, topic string, rdb redis.UniversalClient) {
+		createTopic(t, db, topic, 2, nil)
+		startCoordinator(t, db)
+		c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil, GroupID: "g"}, topic)
+		waitReady(t, c)
+		p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil})
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(bg, 10*time.Second)
+		defer cancel()
+		var sentAt sync.Map
+		sent := produceEvery(ctx, t, p, 20*time.Millisecond, func(i int) dbmq.ProducerMessage { // 轮询分区
+			sentAt.Store(int64(i), time.Now())
+			return dbmq.ProducerMessage{Topic: topic, Value: fmt.Appendf(nil, "%d", i)}
+		})
+		const timeout = time.Second
+		var redelivered []time.Time
+		var latency time.Duration
+		good := 0
+		for ctx.Err() == nil {
+			ms, err := c.Poll(ctx, timeout)
+			if err != nil {
+				break
+			}
+			for i, m := range ms {
+				if m.Partition == 0 {
+					if i == 0 || ms[i-1].Partition != 0 {
+						redelivered = append(redelivered, time.Now())
+					}
+					continue
+				}
+				var i int64
+				_, _ = fmt.Sscan(string(m.Value), &i)
+				at, _ := sentAt.Load(i)
+				latency += time.Since(at.(time.Time))
+				good++
+				c.Acknowledge(m)
+			}
+			require.NoError(t, c.CommitSync(bg))
+		}
+		sent()
+		require.NotEmpty(t, redelivered)
+		var maxGap time.Duration
+		for i := 1; i < len(redelivered); i++ {
+			maxGap = max(maxGap, redelivered[i].Sub(redelivered[i-1]))
+		}
+		t.Logf("失败分区投递 %d 次，最大间隔 %v；正常分区 %d 条，平均延迟 %v", len(redelivered), maxGap, good, latency/time.Duration(good))
+		assert.LessOrEqual(t, len(redelivered), 12, "重投过于频繁")
+		assert.GreaterOrEqual(t, len(redelivered), 7, "失败的消息未按时重投")
+		assert.Less(t, maxGap, 2*timeout)
+		if rdb != nil { // 未启用通知时只在 Poll 开始时检查新消息，平均要等待半个 timeout
+			assert.Less(t, latency/time.Duration(good), 300*time.Millisecond)
+		}
+	})
+}
+
+// 投递后由其他 goroutine 处理并提交时，提交后到达（或已到达）的新消息应立即投递，不必等满 timeout。
+func TestPoll_CommitWakesWaitingPoll(t *testing.T) {
+	t.Parallel()
+	redisVariants(t, func(t *testing.T, db *gorm.DB, topic string, rdb redis.UniversalClient) {
+		createTopic(t, db, topic, 1, nil)
+		startCoordinator(t, db)
+		for _, auto := range []bool{false, true} {
+			c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil, GroupID: fmt.Sprint("g", auto), EnableAutoCommit: auto}, topic)
+			waitReady(t, c)
+			p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil})
+			require.NoError(t, err)
+			for { // 先排空前一轮的消息
+				ms, err := c.Poll(bg, 500*time.Millisecond)
+				require.NoError(t, err)
+				if len(ms) == 0 {
+					break
+				}
+				c.Acknowledge(ms...)
+				require.NoError(t, c.CommitSync(bg))
+			}
+			for range 5 {
+				send(t, p, topic, 1)
+				ms, err := c.Poll(bg, 10*time.Second)
+				require.NoError(t, err)
+				require.Len(t, ms, 1)
+				go func() {
+					time.Sleep(200 * time.Millisecond)
+					_, _ = p.Send(bg, dbmq.ProducerMessage{Topic: topic, Value: []byte(`2`)})
+					time.Sleep(200 * time.Millisecond)
+					c.Acknowledge(ms...)
+					_ = c.CommitSync(bg)
+				}()
+				start := time.Now()
+				ms2, err := c.Poll(bg, 10*time.Second)
+				require.NoError(t, err)
+				require.Len(t, ms2, 1, "提交后只应投递新消息")
+				assert.NotEqual(t, ms[0].ID, ms2[0].ID)
+				assert.Less(t, time.Since(start), 2*time.Second)
+				c.Acknowledge(ms2...)
+				require.NoError(t, c.CommitSync(bg))
+			}
+			c.Close()
+		}
+	})
+}

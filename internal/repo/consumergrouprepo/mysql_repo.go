@@ -48,11 +48,13 @@ func (r *mysqlRepo) incrementGenerationID(ctx context.Context, db interfaces.DB,
 	var generationID uint
 
 	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 代际不小于当前时间（秒）。若从 1 开始计数，删除消费组或异步复制故障切换后代际会变小，
+		// 而进度行可能仍是（或被恢复连接的旧消费者写成）原来较大的代际，此后的提交都会被当作旧代际忽略。
 		sql := `INSERT INTO mq_consumer_group_generations
 				(group_id, generation_id, protocol_type, updated_at)
-				VALUES (?, 1, 'consumer', ?)
+				VALUES (?, UNIX_TIMESTAMP(), 'consumer', ?)
 				ON DUPLICATE KEY UPDATE
-				generation_id = generation_id + 1,
+				generation_id = GREATEST(generation_id + 1, UNIX_TIMESTAMP()),
 				updated_at = VALUES(updated_at)`
 
 		if err := tx.Exec(sql, groupID, time.Now()).Error; err != nil {

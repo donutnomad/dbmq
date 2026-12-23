@@ -47,42 +47,6 @@ type consumerQueryMySQL struct {
 	db interfaces.DB
 }
 
-// staleProgressSQL 列出消费严重滞后的进度行。
-// 判定：progress.last_consumed_seq >= 0 且 partition 最新消息时间与已消费消息时间差 >= staleDays 天。
-// consumed 为包含 last_consumed_seq 的批次，取其 created_at。
-// 必须 FORCE INDEX：MySQL 8.0 会为 LIMIT 1 误选 idx_last_seq，对每行进度扫描大量批次。
-// 若已消费消息已被 GC，JOIN miss → 不会返回（设计上正确：watermark 已前进 = progress 不再是瓶颈）。
-const staleProgressSQL = `
-SELECT /*+ MAX_EXECUTION_TIME(30000) */
-  cgp.group_id,
-  cgp.topic,
-  cgp.` + "`partition`" + `,
-  cgp.last_consumed_seq,
-  consumed.created_at AS consumed_msg_at,
-  latest.max_seq       AS latest_msg_id,
-  latest.max_at        AS latest_msg_at,
-  TIMESTAMPDIFF(DAY, consumed.created_at, latest.max_at) AS stale_days,
-  (latest.max_seq - cgp.last_consumed_seq) AS lag_count,
-  cgp.updated_at AS progress_updated_at
-FROM mq_consumer_group_progress cgp
-JOIN mq_message_batches consumed
-  ON consumed.id = (
-    SELECT b.id FROM mq_message_batches b FORCE INDEX (` + "`" + `idx_consume` + "`" + `)
-    WHERE b.topic = cgp.topic AND b.` + "`partition`" + ` = cgp.` + "`partition`" + ` AND b.last_seq >= cgp.last_consumed_seq
-    ORDER BY b.last_seq LIMIT 1
-  )
-  AND consumed.last_seq - (consumed.last_id - consumed.first_id) <= cgp.last_consumed_seq
-JOIN (
-  SELECT topic, ` + "`partition`" + `, MAX(last_seq) AS max_seq, MAX(created_at) AS max_at
-  FROM mq_message_batches
-  GROUP BY topic, ` + "`partition`" + `
-) latest
-  ON latest.topic = cgp.topic AND latest.` + "`partition`" + ` = cgp.` + "`partition`" + `
-WHERE cgp.last_consumed_seq >= 0
-  AND TIMESTAMPDIFF(DAY, consumed.created_at, latest.max_at) >= ?
-ORDER BY stale_days DESC, lag_count DESC
-`
-
 // detachedProgressSQL 列出孤立残留进度行（progress.group_id 在 mq_consumer_group_generations 中已不存在）。
 const detachedProgressSQL = `
 SELECT
@@ -316,44 +280,6 @@ func (q *consumerQueryMySQL) GetAllConsumers(ctx context.Context) ([]ConsumerMet
 		})
 	}
 
-	return result, nil
-}
-
-// GetStaleProgress 列出消费严重滞后的进度行。
-func (q *consumerQueryMySQL) GetStaleProgress(ctx context.Context, staleDays uint) ([]StaleProgressDTO, error) {
-	type staleRow struct {
-		GroupID           string    `gorm:"column:group_id"`
-		Topic             string    `gorm:"column:topic"`
-		Partition         uint      `gorm:"column:partition"`
-		LastConsumedSeq   int64     `gorm:"column:last_consumed_seq"`
-		ConsumedMsgAt     time.Time `gorm:"column:consumed_msg_at"`
-		LatestMsgID       int64     `gorm:"column:latest_msg_id"`
-		LatestMsgAt       time.Time `gorm:"column:latest_msg_at"`
-		StaleDays         int       `gorm:"column:stale_days"`
-		LagCount          int64     `gorm:"column:lag_count"`
-		ProgressUpdatedAt time.Time `gorm:"column:progress_updated_at"`
-	}
-
-	var rows []staleRow
-	if err := q.db.WithContext(ctx).Raw(staleProgressSQL, staleDays).Scan(&rows).Error; err != nil {
-		return nil, err
-	}
-
-	result := make([]StaleProgressDTO, len(rows))
-	for i, r := range rows {
-		result[i] = StaleProgressDTO{
-			GroupID:           r.GroupID,
-			Topic:             r.Topic,
-			Partition:         r.Partition,
-			LastConsumedSeq:   r.LastConsumedSeq,
-			ConsumedMsgAt:     r.ConsumedMsgAt,
-			LatestMsgID:       r.LatestMsgID,
-			LatestMsgAt:       r.LatestMsgAt,
-			StaleDays:         r.StaleDays,
-			LagCount:          r.LagCount,
-			ProgressUpdatedAt: r.ProgressUpdatedAt,
-		}
-	}
 	return result, nil
 }
 

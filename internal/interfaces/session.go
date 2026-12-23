@@ -13,6 +13,7 @@ import (
 // Plain 返回不受使用方 gorm 配置影响的连接，用于所有进入本库的 DB：
 //   - PrepareStmt：本库的批量语句形状多变，按 SQL 文本缓存会使客户端内存和服务端预处理语句持续增长，故绕过该缓存
 //   - CreateBatchSize：gorm 会把一条 INSERT 拆成多条，使批内自增 ID 不再等间隔（见 messagerepo.CreateBatch）
+//   - DisableNestedTransaction：在使用方的事务中写入时，需要用保存点撤销失败的写入再重试
 func Plain(db DB) DB {
 	switch d := db.(type) {
 	case nil:
@@ -37,6 +38,7 @@ func (d plainDB) WithContext(ctx context.Context) *gorm.DB {
 func plainSession(db *gorm.DB) *gorm.DB {
 	db = db.WithContext(db.Statement.Context) // 复制 Config 与 Statement，不影响使用方的实例
 	db.Config.CreateBatchSize = 0
+	db.Config.DisableNestedTransaction = false
 	switch pool := db.Statement.ConnPool.(type) {
 	case *gorm.PreparedStmtDB:
 		setPool(db, pool.ConnPool)

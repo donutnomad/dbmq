@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/donutnomad/dbmq/internal/interfaces"
@@ -41,11 +42,16 @@ func NewTopicQuery(db interfaces.DB) TopicQuery {
 
 // GetPartitionStats 获取指定分区的统计信息
 func (q *topicQueryMySQL) GetPartitionStats(ctx context.Context, topicName string, partition uint) (*PartitionStats, error) {
+	key := lagLookupKey{topicName, partition}
 	batches, err := loadBatchStats(q.db.WithContext(ctx), "topic = ? AND `partition` = ?", topicName, partition)
 	if err != nil {
 		return nil, err
 	}
-	stats := batches.get(topicName, partition).partitionStats()
+	times, err := loadPartitionTimes(q.db.WithContext(ctx), []lagLookupKey{key})
+	if err != nil {
+		return nil, err
+	}
+	stats := batches.get(topicName, partition).partitionStats(times[key])
 	return &stats, nil
 }
 
@@ -55,10 +61,18 @@ func (q *topicQueryMySQL) GetTopicStats(ctx context.Context, topicName string, p
 	if err != nil {
 		return nil, fmt.Errorf("failed to get topic stats: %w", err)
 	}
+	keys := make([]lagLookupKey, partitionCount)
+	for i := range keys {
+		keys[i] = lagLookupKey{topicName, uint(i)}
+	}
+	times, err := loadPartitionTimes(q.db.WithContext(ctx), keys)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get topic stats: %w", err)
+	}
 
 	stats := &TopicStats{Partitions: make([]PartitionStats, partitionCount)}
 	for i := range partitionCount {
-		partition := batches.get(topicName, i).partitionStats()
+		partition := batches.get(topicName, i).partitionStats(times[keys[i]])
 		stats.Partitions[i] = partition
 		stats.TotalMessages += partition.MessageCount
 		stats.TotalSize += partition.SizeBytes
@@ -182,9 +196,13 @@ func (q *topicQueryMySQL) GetAllTopicPartitionStats(ctx context.Context) (map[st
 	if err != nil {
 		return nil, fmt.Errorf("failed to get partition stats: %w", err)
 	}
+	times, err := loadPartitionTimes(q.db.WithContext(ctx), slices.Collect(maps.Keys(batches.exact)))
+	if err != nil {
+		return nil, fmt.Errorf("failed to get partition stats: %w", err)
+	}
 	statsByTopic := make(map[string][]PartitionStats)
-	for _, row := range batches.exact {
-		statsByTopic[row.Topic] = append(statsByTopic[row.Topic], row.partitionStats())
+	for key, row := range batches.exact {
+		statsByTopic[row.Topic] = append(statsByTopic[row.Topic], row.partitionStats(times[key]))
 	}
 	for _, partitions := range statsByTopic {
 		slices.SortFunc(partitions, func(a, b PartitionStats) int { return cmp.Compare(a.Partition, b.Partition) })

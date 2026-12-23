@@ -48,19 +48,17 @@ type batchStats struct {
 	MessageCount  int64  `gorm:"column:message_count"`
 	NumberedCount int64  `gorm:"column:numbered_count"` // 已编号的消息数
 	SizeBytes     int64  `gorm:"column:size_bytes"`
-	CreatedAt     string `gorm:"column:created_at"`
-	UpdatedAt     string `gorm:"column:updated_at"`
 }
 
-func (s batchStats) partitionStats() PartitionStats {
+func (s batchStats) partitionStats(times partitionTimes) PartitionStats {
 	return PartitionStats{
 		Partition:      s.Partition,
 		FirstMessageID: s.FirstSeq,
 		LastMessageID:  s.LastSeq,
 		MessageCount:   s.MessageCount,
 		SizeBytes:      s.SizeBytes,
-		CreatedAt:      s.CreatedAt,
-		UpdatedAt:      s.UpdatedAt,
+		CreatedAt:      times.CreatedAt,
+		UpdatedAt:      times.UpdatedAt,
 	}
 }
 
@@ -82,12 +80,10 @@ const batchStatsSelectSQL = "topic, `partition`," +
 	" COALESCE(MAX(last_seq), -1) AS last_seq," +
 	" SUM(last_id - first_id + 1) AS message_count," +
 	" SUM(IF(last_seq IS NULL, 0, last_id - first_id + 1)) AS numbered_count," +
-	" SUM(size_bytes) AS size_bytes," +
-	" MIN(created_at) AS created_at," +
-	" MAX(created_at) AS updated_at"
+	" SUM(size_bytes) AS size_bytes"
 
 // loadBatchStats 按分区聚合批次表。不读取消息表：消息体很大，聚合它会拖慢整个数据库。
-// where 为空表示所有分区
+// 所用的列都在 idx_consume 中，无需回表。where 为空表示所有分区
 func loadBatchStats(tx *gorm.DB, where string, args ...any) (*batchStatsMap, error) {
 	tx = tx.Model(&messagerepo.BatchPO{}).Select(batchStatsSelectSQL).Group("topic, `partition`")
 	if where != "" {

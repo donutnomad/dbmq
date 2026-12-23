@@ -12,14 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// floodPubSub 持续产生通知
-type floodPubSub struct{ ch chan *redis.Message }
-
-func (floodPubSub) Subscribe(context.Context, ...string) error   { return nil }
-func (floodPubSub) Unsubscribe(context.Context, ...string) error { return nil }
-func (p floodPubSub) Channel() <-chan *redis.Message             { return p.ch }
-func (floodPubSub) Close() error                                 { return nil }
-
 // 关闭时恰有通知到达，不得向已关闭的 channel 写入（会使整个进程崩溃）。
 func TestRedisNotifier_CloseWhileForwarding(t *testing.T) {
 	ch := make(chan *redis.Message)
@@ -38,9 +30,8 @@ func TestRedisNotifier_CloseWhileForwarding(t *testing.T) {
 	}
 	for range 5000 {
 		n := NewRedisNotifier(nil)
-		n.pubsub = floodPubSub{ch}
 		n.forwarding = make(chan struct{})
-		go n.forwardMessages(n.pubsub, n.forwarding)
+		go n.forwardMessages(ch, n.forwarding)
 		<-n.notifyCh // 转发已开始
 		require.NoError(t, n.Close())
 		require.NoError(t, n.Close())

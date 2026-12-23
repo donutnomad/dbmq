@@ -59,19 +59,6 @@ func TestBuildPartitionLagMetricsWithoutProgress(t *testing.T) {
 	require.Equal(t, int64(0), metrics.UpdatedAt)
 }
 
-func TestStaleProgressSQLContainsCoreClauses(t *testing.T) {
-	// 必须 JOIN mq_messages 取已消费消息时间
-	require.Contains(t, staleProgressSQL, "JOIN mq_message_batches consumed")
-	require.Contains(t, staleProgressSQL, "b.last_seq >= cgp.last_consumed_seq")
-	// 必须按天计算落后时间
-	require.Contains(t, staleProgressSQL, "TIMESTAMPDIFF(DAY")
-	require.Contains(t, staleProgressSQL, ">= ?")
-	// 必须排除哨兵值 -1
-	require.Contains(t, staleProgressSQL, "cgp.last_consumed_seq >= 0")
-	// 排序保证最严重的在前
-	require.Contains(t, staleProgressSQL, "ORDER BY stale_days DESC, lag_count DESC")
-}
-
 func TestDetachedProgressSQLContainsCoreClauses(t *testing.T) {
 	// 必须 LEFT JOIN generations 表
 	require.Contains(t, detachedProgressSQL, "LEFT JOIN mq_consumer_group_generations")

@@ -64,6 +64,7 @@ type ConsumerGroupAPI interface {
 DBMQ_TEST_MYSQL_DSN='user:pass@tcp(host:3306)/' DBMQ_TEST_REDIS_ADDR='host:6379' \
   go test -tags=integration -parallel 6 -v ./tests/regression/
 ```
+另设 `DBMQ_TEST_REDIS_CLUSTER_ADDRS='host:7000,host:7001'` 可运行 Redis Cluster 用例，未设置则跳过。
 
 ### 从旧版（按消息 ID 消费）升级
 
@@ -147,6 +148,7 @@ internal/query/
 ├── group_metrics.go    # 消费组监控指标
 ├── lag.go              # 积压与已消费数量
 ├── batch_stats.go      # 按分区统计批次
+├── stale_progress.go   # 严重滞后的消费进度、分区首末消息时间
 └── message_query.go    # 消息搜索查询
 ```
 
@@ -168,7 +170,10 @@ internal/query/
 - **必须通过 `message.Repo.CreateBatch` 写入消息**：直接 INSERT `mq_messages` 而没有批次行的消息不会被消费，也不会被清理
 - 每个 Coordinator 实例都运行编号器，由 `mq_message_sequence` 计数行的行锁保证正确，与 Leader 无关；编号必须由单条自动提交的语句完成，**不能改为多语句事务**：持锁期间主机断电会使所有实例无法编号，直到 `wait_timeout`（默认 8 小时）。**没有 Coordinator 运行时，新消息不可消费**
 - Leader 每 `SequenceInterval` 检查一次，其他实例每 500ms 检查一次；Leader 失联到重新选出期间，消息最多晚约 500ms 可消费
-- 批次的 `size_bytes` 记录消息体总字节数。**统计只查批次表，不要对 `mq_messages` 聚合 `payload`**：需读出全部消息体，会拖慢整个数据库
+- 批次的 `size_bytes` 记录消息体总字节数。**统计只查批次表，不要对 `mq_messages` 聚合 `payload`**：需读出全部消息体，会拖慢整个数据库。统计所用的列都在 `idx_consume` 中，**不要在其中聚合 `created_at`**：需要回表，耗时约为 3 倍；分区首末消息时间用 `loadPartitionTimes` 从索引首尾读取
+- 每行进度查一条消息的场景（如 `GetStaleProgress`）用常量条件逐个查询、`UNION ALL` 合并，不要写成关联子查询：优化器不会利用索引顺序，每行都会扫描整个分区
+- `seq` 不小于编号时的数据库时间（Unix 微秒），使异步复制故障切换后计数器回退时，新消息的 `seq` 仍大于运行中消费者的位置
+- 备份、长报表等长事务会阻止 purge，使 `last_seq IS NULL` 的索引查询随写入量变慢，编号器检测到后改用 `assignPurgeLagging`。**不要改为只查最近一段 ID**：先提交的消息可能晚于后发的消息编号，造成同一生产者乱序
 - `seq` 全局递增、允许空洞；拉取、提交、清理、lag 统计都使用 `seq`
 - `ConsumerMessage.ID`/`SendResult.Offset` 是消息 ID，`ConsumerMessage.Seq` 才是消费位置
 
@@ -180,7 +185,7 @@ internal/query/
 - 在 SQL 中使用 JSON 函数需先转换字符集并排除空消息体：`JSON_EXTRACT(CONVERT(payload USING utf8mb4), '$.x')`
 
 **数据库连接**（`internal/interfaces/session.go`）
-- 所有入口（Producer、Consumer、Coordinator、AdminClient、API）都用 `interfaces.Plain` 处理使用方的 DB，屏蔽其 `PrepareStmt`、`CreateBatchSize` 配置：前者会使语句缓存随发送量增长，后者会破坏批内 ID 的推算
+- 所有入口（Producer、Consumer、Coordinator、AdminClient、API）都用 `interfaces.Plain` 处理使用方的 DB，屏蔽其 `PrepareStmt`（语句缓存随发送量增长）、`CreateBatchSize`（破坏批内 ID 的推算）、`DisableNestedTransaction`（重试前无法撤销失败的写入）配置
 - 会被其他实例等待的多语句事务用 `interfaces.Guarded` 开启，主机失联时锁在 15 秒后释放；能写成单条语句的优先写成单条
 
 **消息表与批次表索引**
@@ -188,7 +193,7 @@ internal/query/
 - 增删索引需同步修改：`messagerepo/po.go` 或 `batch_po.go`、`create_tables.sql`，消息表还需修改 `migration/seq.go`（`TestSchema_IndexesConsistent` 会校验）
 
 **Generation ID机制**
-- 消费组重新均衡时会递增`generation_id`
+- 消费组重新均衡时会递增`generation_id`，且不小于当时的 Unix 秒数。不能从 1 开始计数：删除消费组或异步复制故障切换后代际会变小，之后的提交会被当作旧代际忽略
 - 防止旧代消费者提交无效偏移量
 - 实现分布式环境下的状态隔离
 
@@ -249,13 +254,17 @@ func corsMiddleware() gin.HandlerFunc {
 - 预检结果缓存 24 小时（减少预检请求频率）
 
 ### 智能通知合并
-Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避免高吞吐场景下的惊群效应。
+Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避免高吞吐场景下的惊群效应。每个分区同时只有一个 goroutine 在发送通知，避免 Redis 挂起时堆积。
+
+通知使用普通的 `PUBLISH`/`SUBSCRIBE`，单机、Sentinel、Cluster 行为一致。**不要改用 `SPUBLISH`/`SSUBSCRIBE`**：一个消费者的多个分区位于不同 slot，而一条连接只能订阅同一节点上的分片频道。
 
 消费者没有积压时，在空闲等待前重置合并状态（`ResetMerge`），之后必须再检查一次是否有新消息（`message.Repo.HasNew`），否则重置前后到达的消息会漏掉唤醒。有积压时不访问 Redis；重置失败后暂停 5 秒，避免 Redis 失联拖慢消费。
 
 ### Poll 的等待
 - 等待前先查有没有尚未投递过的新消息，有就立即拉取，与是否启用通知无关；`timeout` 只在没有新消息时生效（自定义 Waiter 除外）
-- 已投递未提交的消息不算新消息，否则 Poll 会空转；它们占满 `PollFetchLimit` 时，需提交或等满 `timeout` 才会再次拉取
+- 拉取总是从已提交的位置开始，因此会再次投递未提交的消息。**不能只投递其后的新消息**：处理失败的消息会被后续提交越过
+- 分区有已投递未提交的消息时，其新消息不使 Poll 提前返回，要等提交（自动提交模式下为 Acknowledge）后或等满 `timeout`；否则每到一条新消息，全部未提交的消息都会重投一次
+- 因此处理完一批就提交，延迟最低；定时提交时，新消息的延迟约为提交间隔
 - 新消息可能尚未编号，因此会短暂重试；没有 Coordinator 运行时重试额度用完即止
 
 ### 重新均衡安全协议
@@ -322,6 +331,7 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 - 必须连接主库，不能使用会把查询分发到从库的读写分离：从库延迟会使消费者越过尚未同步的消息
 - 异步复制下主库故障切换可能丢失最近的事务，包括消费序号计数器的推进；不能接受时使用半同步复制，并设置 `innodb_flush_log_at_trx_commit=1`、`sync_binlog=1`
 - 版本 >= 5.7
+- 使用方必须设置连接池的 `SetMaxIdleConns`，建议与 `SetMaxOpenConns` 相同。Go 默认只保留 2 个空闲连接，并发高时会不断新建连接，耗尽本机端口后报 `can't assign requested address`，发送与消费随之停顿
 - 需要调优`innodb_buffer_pool_size`等参数
 - 建议启用慢查询日志监控
 
@@ -366,7 +376,7 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 4. **协调器检测** (t ≈ RebalanceInterval)
    - 扫描活跃消费者
    - 检测到新成员
-   - IncrementGenerationID (0→1)
+   - IncrementGenerationID (0→当前 Unix 秒数，下文以 1 代指)
    - UpdateAssignments 更新分配和 generation_id
 
 5. **第二次心跳** (t = HeartbeatInterval)

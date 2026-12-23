@@ -41,9 +41,13 @@ func (NoopWaiter) Wait(ctx context.Context, timeout time.Duration) <-chan struct
 }
 
 // RedisNotifier 基于 Redis PubSub 的 Notifier 实现
+//
+// 使用普通的 PUBLISH/SUBSCRIBE，Redis Cluster 会把消息广播到所有节点，因此无论订阅在哪个节点都能收到。
+// 不使用 SPUBLISH/SSUBSCRIBE：一个消费者的多个分区位于不同 slot，而一条连接只能订阅同一节点上的分片频道；
+// 且需先探测 Redis 版本，探测失败时发布端与订阅端可能选用不同的命令，通知从此失效。
 type RedisNotifier struct {
 	redis   redis.UniversalClient
-	pubsub  PubSubHandle
+	pubsub  *redis.PubSub
 	healthy atomic.Bool
 
 	mu       sync.Mutex
@@ -86,13 +90,13 @@ func (n *RedisNotifier) Subscribe(partitions []types.PartitionInfo) error {
 
 	// 如果 pubsub 未初始化，先初始化
 	if n.pubsub == nil {
-		n.pubsub = subscribeHandle(context.Background(), n.redis)
+		n.pubsub = n.redis.Subscribe(context.Background())
 		n.healthy.Store(true)
 		n.lastActivity.Store(time.Now().Unix())
 
 		// 启动消息转发 goroutine
 		n.forwarding = make(chan struct{})
-		go n.forwardMessages(n.pubsub, n.forwarding)
+		go n.forwardMessages(n.pubsub.Channel(), n.forwarding)
 	}
 
 	channels := partitionToChannels(partitions)
@@ -104,6 +108,7 @@ func (n *RedisNotifier) Subscribe(partitions []types.PartitionInfo) error {
 		return fmt.Errorf("failed to subscribe: %w", err)
 	}
 
+	n.healthy.Store(true)
 	n.lastActivity.Store(time.Now().Unix())
 	return nil
 }
@@ -211,9 +216,8 @@ func (n *RedisNotifier) Wait(ctx context.Context, timeout time.Duration) <-chan 
 }
 
 // forwardMessages 将 Redis 消息转发到 notifyCh 和 waitCh
-func (n *RedisNotifier) forwardMessages(pubsub PubSubHandle, exited chan<- struct{}) {
+func (n *RedisNotifier) forwardMessages(ch <-chan *redis.Message, exited chan<- struct{}) {
 	defer close(exited)
-	ch := pubsub.Channel()
 
 	for {
 		select {
@@ -485,4 +489,11 @@ func (n *FakeNotifier) Reset() {
 	n.subscribes = nil
 	n.unsubscribes = nil
 	n.healthy.Store(true)
+}
+
+// NewShardedRedis 原样返回 client。
+//
+// Deprecated: 通知已改用普通的 PUBLISH/SUBSCRIBE，在单机、Sentinel 与 Cluster 下均可工作，无需包装。
+func NewShardedRedis(client redis.UniversalClient) redis.UniversalClient {
+	return client
 }

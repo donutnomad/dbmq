@@ -1,0 +1,137 @@
+//go:build integration
+
+package regression
+
+import (
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/donutnomad/dbmq"
+	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+// startNotified 启动启用通知的消费者与生产者
+func startNotified(t *testing.T, db *gorm.DB, rdb redis.UniversalClient, topic string) (*dbmq.Consumer, *dbmq.Producer) {
+	t.Helper()
+	t.Cleanup(func() { _ = rdb.Close() })
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: true, GroupID: "g", ClientID: "c"}, topic)
+	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: true})
+	require.NoError(t, err)
+	return c, p
+}
+
+// assertWoken 断言空闲等待中的 Poll 会被新消息立即唤醒，而非等满 timeout
+func assertWoken(t *testing.T, c *dbmq.Consumer, p *dbmq.Producer, topic string, rounds int) {
+	t.Helper()
+	const timeout = 6 * time.Second
+	for i := range rounds {
+		type result struct {
+			ms []dbmq.ConsumerMessage
+			at time.Time
+		}
+		done := make(chan result, 1)
+		go func() {
+			ms, _ := c.Poll(bg, timeout)
+			done <- result{ms, time.Now()}
+		}()
+		time.Sleep(300 * time.Millisecond)
+		sentAt := time.Now()
+		send(t, p, topic, 1) // 轮询分区，依次覆盖不同的 slot
+		r := <-done
+		require.Len(t, r.ms, 1, "第 %d 条消息", i+1)
+		require.NoError(t, c.CommitMessage(bg, r.ms[0]))
+		require.Less(t, r.at.Sub(sentAt), timeout/3, "第 %d 条消息未被实时唤醒", i+1)
+	}
+}
+
+// Redis Cluster 下，一个消费者的多个分区位于不同 slot，每个分区的新消息都须能唤醒它。
+func TestNotification_Cluster(t *testing.T) {
+	t.Parallel()
+	addrs := os.Getenv(envRedisClusterAddrs)
+	if addrs == "" {
+		t.Skipf("%s 未设置", envRedisClusterAddrs)
+	}
+	db := newDB(t)
+	topic := fmt.Sprintf("regression-cluster-%d", time.Now().UnixNano())
+	createTopic(t, db, topic, 6, nil)
+	c, p := startNotified(t, db, redis.NewClusterClient(&redis.ClusterOptions{Addrs: strings.Split(addrs, ",")}), topic)
+	waitReady(t, c)
+	time.Sleep(time.Second) // 等待订阅生效
+	assertWoken(t, c, p, topic, 6)
+}
+
+// 消费者启动时 Redis 不可用，Redis 恢复后通知须自动恢复，无需重启消费者。
+func TestNotification_RedisDownAtStartup(t *testing.T) {
+	t.Parallel()
+	addr := os.Getenv(envRedisAddr)
+	if addr == "" {
+		t.Skipf("%s 未设置", envRedisAddr)
+	}
+	reserved, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	proxyAddr := reserved.Addr().String()
+	require.NoError(t, reserved.Close()) // 此后连接被拒绝，直到下面启动代理
+
+	db := newDB(t)
+	topic := fmt.Sprintf("regression-down-%d", time.Now().UnixNano())
+	createTopic(t, db, topic, 2, nil)
+	c, p := startNotified(t, db, redis.NewClient(&redis.Options{Addr: proxyAddr}), topic)
+	waitReady(t, c)
+	send(t, p, topic, 1)
+	ms, err := c.Poll(bg, 3*time.Second)
+	require.NoError(t, err)
+	require.Len(t, ms, 1, "Redis 不可用时仍须能消费")
+	require.NoError(t, c.CommitMessage(bg, ms[0]))
+
+	proxy, err := net.Listen("tcp", proxyAddr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = proxy.Close() })
+	go func() {
+		for {
+			client, err := proxy.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer client.Close()
+				server, err := net.Dial("tcp", addr)
+				if err != nil {
+					return
+				}
+				defer server.Close()
+				go func() { _, _ = io.Copy(server, client); _ = server.Close() }()
+				_, _ = io.Copy(client, server)
+			}()
+		}
+	}()
+	time.Sleep(6 * time.Second) // 等待重连，并等过重置合并状态的冷却时间
+	assertWoken(t, c, p, topic, 4)
+}
+
+// Redis 不响应但不断开时，发送消息不得堆积 goroutine。
+func TestNotification_RedisHangs(t *testing.T) {
+	hang, err := net.Listen("tcp", "127.0.0.1:0") // 握手由内核完成，但永不响应
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = hang.Close() })
+	db := newDB(t)
+	createTopic(t, db, "t", 2, nil)
+	rdb := redis.NewClient(&redis.Options{Addr: hang.Addr().String()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: true})
+	require.NoError(t, err)
+
+	send(t, p, "t", 2)
+	before := runtime.NumGoroutine()
+	send(t, p, "t", 300)
+	assert.Less(t, runtime.NumGoroutine()-before, 30)
+}

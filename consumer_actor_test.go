@@ -1701,7 +1701,7 @@ func TestConsumerActor_WaitForNotification_AllWaitersWakeOnRebalance(t *testing.
 	waitResults := make(chan error, 2)
 	for range 2 {
 		go func() {
-			waitResults <- actor.waitForNotification(context.Background(), time.Hour, rebalanceCh)
+			waitResults <- actor.waitForNotification(context.Background(), time.Hour, rebalanceCh, nil, nil)
 		}()
 	}
 

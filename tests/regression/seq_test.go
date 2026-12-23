@@ -504,7 +504,7 @@ func assertCurrentSchema(t *testing.T, db *gorm.DB) {
 	}, indexes(t, db, "mq_messages"))
 	assert.ElementsMatch(t, []indexRow{
 		{"PRIMARY", "id"},
-		{"idx_consume", "topic,partition,last_seq"},
+		{"idx_consume", "topic,partition,last_seq,last_id,first_id,size_bytes"},
 		{"idx_last_seq", "last_seq"},
 	}, indexes(t, db, "mq_message_batches"))
 	assert.Equal(t, "payload longblob", bodyType(t, db))
@@ -826,6 +826,14 @@ func TestMigration_Body(t *testing.T) {
 	assert.Equal(t, want, bodies(t, db))
 }
 
+// assertContinues 断言迁移后已有消息的 seq 为 migrated，其后恰有一条新消息且 seq 更大
+func assertContinues(t *testing.T, migrated, seqs []int64) {
+	t.Helper()
+	require.Len(t, seqs, len(migrated)+1)
+	assert.Equal(t, migrated, seqs[:len(migrated)])
+	assert.Greater(t, seqs[len(migrated)], migrated[len(migrated)-1])
+}
+
 func TestMigration_Guards(t *testing.T) {
 	t.Parallel()
 
@@ -891,7 +899,7 @@ func TestMigration_Guards(t *testing.T) {
 		require.NoError(t, admin.MigrateToSeq(bg, false), "重新执行应补齐计数器")
 		send(t, newProducer(t, db), "t", 1)
 		assignAll(t, db)
-		assert.Equal(t, []int64{1, 2, 3, 4, 5, 6}, seqsOf(t, db, "t", 0))
+		assertContinues(t, []int64{1, 2, 3, 4, 5}, seqsOf(t, db, "t", 0))
 	})
 
 	// 库的默认字符集常与旧表不同：8.0 默认为 utf8mb4_0900_ai_ci，旧脚本使用 utf8mb4_unicode_ci
@@ -926,7 +934,7 @@ func TestMigration_Guards(t *testing.T) {
 		require.NoError(t, admin.MigrateToSeq(bg, false))
 		send(t, newProducer(t, db), "t", 1)
 		assignAll(t, db)
-		assert.Equal(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, seqsOf(t, db, "t", 0))
+		assertContinues(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, seqsOf(t, db, "t", 0))
 	})
 
 	t.Run("消息已清理时不回退", func(t *testing.T) {
@@ -934,7 +942,9 @@ func TestMigration_Guards(t *testing.T) {
 		require.NoError(t, dbmq.NewAdminClient(db).MigrateToSeq(bg, false))
 		send(t, newProducer(t, db), "t", 1)
 		assignAll(t, db)
-		assert.Equal(t, []int64{5001}, seqsOf(t, db, "t", 0), "新消息的 seq 必须大于已有消费进度")
+		seqs := seqsOf(t, db, "t", 0)
+		require.Len(t, seqs, 1)
+		assert.Greater(t, seqs[0], int64(5000), "新消息的 seq 必须大于已有消费进度")
 	})
 
 	t.Run("新旧进度表并存", func(t *testing.T) {

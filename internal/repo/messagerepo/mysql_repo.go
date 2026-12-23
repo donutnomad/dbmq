@@ -3,11 +3,14 @@ package messagerepo
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -27,11 +30,18 @@ type mysqlRepo struct {
 	db interfaces.DB
 	// 服务端 auto_increment_increment 的缓存，见 CreateBatch
 	idIncrement atomic.Int64
+
+	assignMu      sync.Mutex // 保护以下字段，见 AssignSeqs
+	purgeLagging  bool
+	nextPurgeLook time.Time
+
+	cleanupMu     sync.Mutex
+	cleanupResume map[types.PartitionInfo]int64 // 清理扫描的续扫位置，见 DeleteExpired
 }
 
 // New 创建 MySQL 实现的消息仓储
 func New(db interfaces.DB) message.Repo {
-	r := &mysqlRepo{db: db}
+	r := &mysqlRepo{db: db, cleanupResume: make(map[types.PartitionInfo]int64)}
 	r.idIncrement.Store(1)
 	return r
 }
@@ -206,17 +216,25 @@ func (r *mysqlRepo) nextRefs(ctx context.Context, req message.FetchRequest) ([]m
 	return refs, nil
 }
 
+// HasNew 只在最近的批次中查找未编号的批次。
+// 按 last_seq IS NULL 走索引的话，长事务期间会逐条扫过无法 purge 的旧条目（见 AssignSeqs）。
+// 提交得很晚、已不在此范围内的批次会漏判，只影响本次是否立即返回，编号后即可正常拉取。
 func (r *mysqlRepo) HasNew(ctx context.Context, requests []message.FetchRequest) (bool, error) {
 	if len(requests) == 0 {
 		return false, nil
 	}
-	const exists = "EXISTS(SELECT 1 FROM mq_message_batches FORCE INDEX (`idx_consume`) WHERE `topic` = ? AND `partition` = ? AND "
-	var conditions []string
-	var args []any
+	const recentBatches = 1000
+	var conditions, partitions []string
+	var args, partitionArgs []any
 	for _, req := range requests {
-		conditions = append(conditions, exists+"`last_seq` > ?)", exists+"`last_seq` IS NULL)")
-		args = append(args, req.Topic, req.Partition, req.AfterSeq, req.Topic, req.Partition)
+		conditions = append(conditions, "EXISTS(SELECT 1 FROM mq_message_batches FORCE INDEX (`idx_consume`) WHERE `topic` = ? AND `partition` = ? AND `last_seq` > ?)")
+		args = append(args, req.Topic, req.Partition, req.AfterSeq)
+		partitions = append(partitions, "(?, ?)")
+		partitionArgs = append(partitionArgs, req.Topic, req.Partition)
 	}
+	conditions = append(conditions, "EXISTS(SELECT 1 FROM mq_message_batches FORCE INDEX (PRIMARY)"+
+		" WHERE `id` > (SELECT MAX(`id`) FROM mq_message_batches) - ? AND `last_seq` IS NULL AND (`topic`, `partition`) IN ("+strings.Join(partitions, ", ")+"))")
+	args = append(append(args, recentBatches), partitionArgs...)
 	var found bool
 	err := r.db.WithContext(ctx).Raw("SELECT "+strings.Join(conditions, " OR "), args...).Scan(&found).Error
 	return found, err
@@ -283,16 +301,53 @@ func (r *mysqlRepo) GetLatestSeqs(ctx context.Context, partitions []types.Partit
 	return latestSeqs, nil
 }
 
-// 清理时连续遇到这么多页都没有过期批次，即认为后面也没有，避免每轮都扫描整个分区
+// 清理时连续遇到这么多页都没有过期批次即停止，避免每轮都扫描整个分区
 const maxUnexpiredPages = 10
 
 // DeleteExpired 按 seq 顺序删除早于 retentionDate 的整批消息，maxSeq 及之后的消息不会被删除。
 // 未编号的批次尚未对消费者可见，不参与清理。
+//
+// created_at 来自生产者时钟，大量时间超前的批次可能挡在已过期的批次之前。
+// 因此从头扫描没有结果时，再从上次停下的位置续扫一段，经过若干轮即可覆盖整个分区。
 func (r *mysqlRepo) DeleteExpired(ctx context.Context, topic string, partition uint, maxSeq int64, retentionDate time.Time, limit int) (int64, error) {
-	var expired []BatchPO
+	p := types.PartitionInfo{Topic: topic, Partition: partition}
+	expired, next, err := r.findExpired(ctx, p, math.MinInt64, maxSeq, retentionDate, limit)
+	if err != nil {
+		return 0, err
+	}
+	if len(expired) == 0 && next != nil {
+		r.cleanupMu.Lock()
+		from := max(*next, r.cleanupResume[p])
+		r.cleanupMu.Unlock()
+		if expired, next, err = r.findExpired(ctx, p, from, maxSeq, retentionDate, limit); err != nil {
+			return 0, err
+		}
+		if len(expired) > 0 {
+			next = &from // 其后可能还有过期批次，下次仍从这里开始
+		}
+		r.cleanupMu.Lock()
+		if next != nil {
+			r.cleanupResume[p] = *next
+		} else {
+			delete(r.cleanupResume, p)
+		}
+		r.cleanupMu.Unlock()
+	}
+	if err := deleteBatches(ctx, r.db, expired); err != nil {
+		return 0, err
+	}
 	var messages int64
-	after := int64(math.MinInt64)
-	for unexpiredPages := 0; messages < int64(limit) && unexpiredPages < maxUnexpiredPages; {
+	for _, b := range expired {
+		messages += b.LastID - b.FirstID + 1
+	}
+	return messages, nil
+}
+
+// findExpired 从 after 之后查找过期批次，直到凑满 limit 条消息、扫描到末尾或连续多页没有过期批次。
+// 最后一种情况下 next 为停下的位置，否则为 nil。
+func (r *mysqlRepo) findExpired(ctx context.Context, p types.PartitionInfo, after, maxSeq int64, retentionDate time.Time, limit int) (expired []BatchPO, next *int64, err error) {
+	var messages int64
+	for unexpiredPages := 0; unexpiredPages < maxUnexpiredPages; {
 		var page []struct {
 			BatchPO
 			Expired bool
@@ -300,32 +355,28 @@ func (r *mysqlRepo) DeleteExpired(ctx context.Context, topic string, partition u
 		err := r.db.WithContext(ctx).
 			Raw("SELECT `id`, `first_id`, `last_id`, `last_seq`, `created_at` < ? AS expired FROM "+BatchPO{}.TableName()+" FORCE INDEX (`idx_consume`)"+
 				" WHERE `topic` = ? AND `partition` = ? AND `last_seq` > ? AND `last_seq` < ? ORDER BY `last_seq` ASC LIMIT ?",
-				retentionDate, topic, partition, after, maxSeq, limit).
+				retentionDate, p.Topic, p.Partition, after, maxSeq, limit).
 			Scan(&page).Error
 		if err != nil {
-			return 0, err
+			return nil, nil, err
 		}
 		unexpiredPages++
 		for _, b := range page {
 			after = *b.LastSeq
 			if !b.Expired {
-				continue // created_at 来自生产者时钟，个别乱序不应阻塞其他批次
+				continue // 个别时间乱序不应阻塞其他批次
 			}
 			unexpiredPages = 0
-			if messages >= int64(limit) {
-				break
-			}
 			expired = append(expired, b.BatchPO)
-			messages += b.LastID - b.FirstID + 1
+			if messages += b.LastID - b.FirstID + 1; messages >= int64(limit) {
+				return expired, nil, nil
+			}
 		}
 		if len(page) < limit {
-			break
+			return expired, nil, nil
 		}
 	}
-	if err := deleteBatches(ctx, r.db, expired); err != nil {
-		return 0, err
-	}
-	return messages, nil
+	return expired, &after, nil
 }
 
 // DeleteTopicMessages 分批删除 Topic 的全部消息。
@@ -391,64 +442,151 @@ func deleteBatches(ctx context.Context, db interfaces.DB, batches []BatchPO) err
 // 先用一条语句（同一快照）无锁读取计数器和待编号批次，再用一条语句写入编号并推进计数器，条件是计数器仍为读到的值：
 //   - 计数行的行锁使编号串行，前一轮 seq 提交可见后才会分配下一轮，故不依赖 Leader 选举；
 //   - 计数器未变说明读取之后没有其他实例编号过，待编号批次仍然有效；
+//   - 起始 seq 不小于数据库当前时间（微秒）：异步复制下主库故障切换会使计数器回退到尚未复制的位置，
+//     而运行中的消费者仍以切换前的 seq 为消费位置；若重复使用这些 seq，切换后写入的消息会被永久越过。
 //   - 语句自动提交，锁不跨越网络往返。若改为多语句事务，持锁期间主机断电会使所有实例无法编号，直到 wait_timeout。
+//
+// 编号后，idx_last_seq 中 NULL 的旧条目只是标记删除，由 purge 清除。备份、长报表等长事务会使 purge 停滞，旧条目随写入量累积；
+// 若同时有未提交的写入，一致性读还要逐条回表判断可见性，空查也需数百毫秒。
+// 此时改用 assignPurgeLagging，平时仍用只需一次往返的查询。
 func (r *mysqlRepo) AssignSeqs(ctx context.Context, limit int) (int, error) {
+	r.assignMu.Lock()
+	defer r.assignMu.Unlock()
+	if r.purgeLagging {
+		return r.assignPurgeLagging(ctx, limit)
+	}
+	start := time.Now()
+	n, elapsed, err := r.assignPending(ctx, "FORCE INDEX (`idx_last_seq`) WHERE `last_seq` IS NULL", limit)
+	if err == nil && elapsed > purgeLagSuspected && start.After(r.nextPurgeLook) {
+		r.purgeLagging = true
+	}
+	return n, err
+}
+
+const (
+	purgeLagSuspected = 5 * time.Millisecond // 查询待编号批次超过该耗时，可能是 purge 滞后，也可能只是网络慢
+	purgeLagConfirmed = time.Millisecond     // 扣除网络往返后仍超过该耗时，才是 purge 滞后
+	purgeLookInterval = 10 * time.Second     // 确认不是 purge 滞后之后，多久再检查一次
+)
+
+// assignPending 为符合条件的批次编号，elapsed 为查询待编号批次的耗时
+func (r *mysqlRepo) assignPending(ctx context.Context, where string, limit int) (n int, elapsed time.Duration, err error) {
 	db := r.db.WithContext(ctx)
 	for range 3 {
-		batches, nextSeq, err := pendingBatches(db, limit)
+		start := time.Now()
+		batches, counter, now, err := pendingBatches(db, where, limit)
+		elapsed = time.Since(start)
 		if err != nil || len(batches) == 0 {
-			return 0, err
+			return 0, elapsed, err
 		}
-		result := db.Exec(assignSeqsSQL(batches, nextSeq))
+		result := db.Exec(assignSeqsSQL(batches, counter, max(counter, now)))
 		if result.Error != nil {
-			return 0, result.Error
+			return 0, elapsed, result.Error
 		}
 		if result.RowsAffected > 0 {
-			return len(batches), nil
+			return len(batches), elapsed, nil
 		}
 		// 其他实例抢先完成了一轮编号，重新读取
 	}
-	return 0, nil
+	return 0, elapsed, nil
 }
 
-// assignSeqsSQL 生成编号语句，计数器已不是 nextSeq 时不修改任何行。
+// assignPurgeLagging 在 purge 滞后时为待编号批次编号。
+//
+// 先以 READ UNCOMMITTED 查出候选 ID：该隔离级别直接跳过标记删除的条目，不回表判断可见性。
+// 候选可能含未提交的批次，再按主键做一致性读，只为其中已提交的编号。
+//
+// 只处理 ID 不大于 maxID 的批次，以保证先提交的先编号：maxID 在查询候选之前读取，
+// 若批次 B 不大于 maxID，则在 B 写入之前已提交的批次必然也在候选之中。
+func (r *mysqlRepo) assignPurgeLagging(ctx context.Context, limit int) (int, error) {
+	var maxID, after int64
+	assigned := 0
+	for {
+		var ids []int64
+		var scan, roundTrip time.Duration
+		err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			start := time.Now()
+			var latest int64
+			if err := tx.Raw("SELECT COALESCE(MAX(`id`), 0) FROM " + BatchPO{}.TableName()).Scan(&latest).Error; err != nil {
+				return err
+			}
+			if after == 0 {
+				maxID = latest
+			}
+			roundTrip = time.Since(start)
+			start = time.Now()
+			err := tx.Raw("SELECT `id` FROM "+BatchPO{}.TableName()+" FORCE INDEX (`idx_last_seq`) WHERE `last_seq` IS NULL AND `id` > ? AND `id` <= ? ORDER BY `id` ASC LIMIT ?", after, maxID, limit).
+				Scan(&ids).Error
+			scan = time.Since(start)
+			return err
+		}, &sql.TxOptions{Isolation: sql.LevelReadUncommitted, ReadOnly: true})
+		if err != nil {
+			return assigned, err
+		}
+		if after == 0 && scan-roundTrip < purgeLagConfirmed {
+			r.purgeLagging, r.nextPurgeLook = false, time.Now().Add(purgeLookInterval)
+		}
+		if len(ids) > 0 {
+			n, _, err := r.assignPending(ctx, "FORCE INDEX (PRIMARY) WHERE `last_seq` IS NULL AND `id` IN ("+joinInts(ids)+")", limit)
+			if err != nil {
+				return assigned, err
+			}
+			assigned += n
+		}
+		if len(ids) < limit {
+			return assigned, nil
+		}
+		after = ids[len(ids)-1] // 本页可能全是未提交的批次，继续查找其后已提交的
+	}
+}
+
+// assignSeqsSQL 生成从 nextSeq 开始编号的语句，计数器已不是 counter 时不修改任何行。
 // 各批次的 ID 区间互不重叠，整体平移同一偏移量即可得到互不重叠的 seq 区间；序号允许有空洞。
-func assignSeqsSQL(batches []BatchPO, nextSeq int64) string {
-	var ids strings.Builder
+func assignSeqsSQL(batches []BatchPO, counter, nextSeq int64) string {
+	ids := make([]int64, len(batches))
 	first, last := batches[0].FirstID, batches[0].LastID
 	for i, b := range batches {
-		if i > 0 {
-			ids.WriteByte(',')
-		}
-		fmt.Fprintf(&ids, "%d", b.ID)
+		ids[i] = b.ID
 		first, last = min(first, b.FirstID), max(last, b.LastID)
 	}
 	// STRAIGHT_JOIN 保证先锁计数行再锁批次；FORCE INDEX 防止优化器选择全表扫描而被其他未提交的写入阻塞
 	return fmt.Sprintf("UPDATE "+SequencePO{}.TableName()+" s STRAIGHT_JOIN "+BatchPO{}.TableName()+" b FORCE INDEX (PRIMARY)"+
 		" SET b.`last_seq` = b.`last_id` + %d, s.`next_seq` = %d"+
 		" WHERE s.`id` = 1 AND s.`next_seq` = %d AND b.`id` IN (%s) AND b.`last_seq` IS NULL",
-		nextSeq-first, nextSeq+last-first+1, nextSeq, ids.String())
+		nextSeq-first, nextSeq+last-first+1, counter, joinInts(ids))
 }
 
-// pendingBatches 返回待编号的批次及下一个可分配的 seq，两者来自同一快照
-func pendingBatches(db *gorm.DB, limit int) ([]BatchPO, int64, error) {
+func joinInts(ids []int64) string {
+	var b strings.Builder
+	for i, id := range ids {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatInt(id, 10))
+	}
+	return b.String()
+}
+
+// pendingBatches 返回符合条件的待编号批次、来自同一快照的计数器，以及数据库当前时间（Unix 微秒）
+func pendingBatches(db *gorm.DB, where string, limit int) (batches []BatchPO, counter, now int64, err error) {
 	var rows []struct {
 		BatchPO
 		NextSeq *int64
+		NowUs   int64
 	}
-	err := db.Raw("SELECT `id`, `first_id`, `last_id`, (SELECT `next_seq` FROM "+SequencePO{}.TableName()+" WHERE `id` = 1) AS next_seq"+
-		" FROM "+BatchPO{}.TableName()+" FORCE INDEX (`idx_last_seq`) WHERE `last_seq` IS NULL ORDER BY `id` ASC LIMIT ?", limit).Scan(&rows).Error
+	err = db.Raw("SELECT `id`, `first_id`, `last_id`, (SELECT `next_seq` FROM "+SequencePO{}.TableName()+" WHERE `id` = 1) AS next_seq, CAST(UNIX_TIMESTAMP(NOW(6)) * 1000000 AS SIGNED) AS now_us"+
+		" FROM "+BatchPO{}.TableName()+" "+where+" ORDER BY `id` ASC LIMIT ?", limit).Scan(&rows).Error
 	if err != nil || len(rows) == 0 {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	if rows[0].NextSeq == nil {
-		return nil, 0, errors.New("message sequence counter is not initialized, run AdminClient.InitDB first")
+		return nil, 0, 0, errors.New("message sequence counter is not initialized, run AdminClient.InitDB first")
 	}
-	batches := make([]BatchPO, len(rows))
+	batches = make([]BatchPO, len(rows))
 	for i, row := range rows {
 		batches[i] = row.BatchPO
 	}
-	return batches, *rows[0].NextSeq, nil
+	return batches, *rows[0].NextSeq, rows[0].NowUs, nil
 }
 
 // 编译时接口实现检查

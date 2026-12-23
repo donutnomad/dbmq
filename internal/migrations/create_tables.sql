@@ -37,7 +37,7 @@ CREATE TABLE `mq_message_batches` (
     `last_seq` BIGINT NULL COMMENT '末条消息的消费序号，提交后由编号器分配，NULL表示尚未编号',
     `created_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '消息创建时间，用于按保留时间清理',
     PRIMARY KEY (`id`),
-    INDEX `idx_consume` (`topic`, `partition`, `last_seq`) COMMENT '消费拉取、清理、延迟统计',
+    INDEX `idx_consume` (`topic`, `partition`, `last_seq`, `last_id`, `first_id`, `size_bytes`) COMMENT '消费拉取、清理、延迟与分区统计；后三列用于避免回表',
     INDEX `idx_last_seq` (`last_seq`) COMMENT '编号器查找未编号的批次'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='消息批次表';
 
@@ -52,7 +52,7 @@ INSERT INTO `mq_message_sequence` (`id`, `next_seq`) VALUES (1, 1);
 -- 消费组代际与元数据表
 CREATE TABLE `mq_consumer_group_generations` (
     `group_id` VARCHAR(255) NOT NULL COMMENT '消费组ID',
-    `generation_id` INT UNSIGNED NOT NULL COMMENT '代际ID, 每次再均衡时加一',
+    `generation_id` INT UNSIGNED NOT NULL COMMENT '代际ID, 每次再均衡时递增, 不小于当时的Unix秒数',
     `protocol_type` VARCHAR(50) NOT NULL DEFAULT 'consumer' COMMENT '协议类型',
     `leader_id` VARCHAR(255) NOT NULL DEFAULT '' COMMENT '消费组领导者ID',
     `updated_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3) COMMENT '最后更新时间',

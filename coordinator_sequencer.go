@@ -65,6 +65,7 @@ func (s *sequencer) stop() {
 
 func (s *sequencer) run(ctx context.Context) {
 	for ctx.Err() == nil {
+		start := time.Now()
 		n, err := s.assign(ctx)
 		switch {
 		case ctx.Err() != nil:
@@ -73,7 +74,7 @@ func (s *sequencer) run(ctx context.Context) {
 			s.logger().Error("分配消息序号失败，新消息暂不可消费", "error", err)
 			gt.SleepCtx(ctx, sequenceErrorBackoff)
 		case n < sequenceBatchSize: // 没有积压
-			gt.SleepCtx(ctx, s.idleInterval())
+			gt.SleepCtx(ctx, max(s.idleInterval(), time.Since(start))) // 查询变慢时降低频率，避免占满数据库
 		}
 	}
 }

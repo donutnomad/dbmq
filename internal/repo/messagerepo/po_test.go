@@ -15,7 +15,7 @@ func TestIndexes(t *testing.T) {
 		"idx_topic_created":           {"topic", "created_at"},
 	}, indexesOf(t, &MessagePO{}))
 	require.Equal(t, map[string][]string{
-		"idx_consume":  {"topic", "partition", "last_seq"},
+		"idx_consume":  {"topic", "partition", "last_seq", "last_id", "first_id", "size_bytes"},
 		"idx_last_seq": {"last_seq"},
 	}, indexesOf(t, &BatchPO{}))
 }

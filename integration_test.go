@@ -131,7 +131,7 @@ func TestIntegration_FullFlow(t *testing.T) {
 		Partition: 0,
 	}).First(&committedOffset).Error
 	require.NoError(t, err, "Failed to find the committed offset in the database")
-	assert.Equal(t, sendResult.Offset, committedOffset.LastConsumedSeq, "Committed offset in DB does not match sent message offset")
+	assert.Equal(t, receivedMsg.Seq, committedOffset.LastConsumedSeq, "Committed offset in DB does not match sent message offset")
 	log.Printf("Successfully verified committed offset in DB: %d", committedOffset.LastConsumedSeq)
 }
 

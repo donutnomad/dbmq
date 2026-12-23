@@ -36,10 +36,8 @@ const (
 	// producerNotifyScript 实现"智能通知合并"逻辑的Lua脚本
 	// 只有当分区的通知状态键不存在时才返回需要发送通知，避免惊群效应
 	//
-	// 注意: 为兼容 Redis Cluster, 脚本内不再执行 PUBLISH（脚本内 PUBLISH 只会在
-	// 脚本所在节点广播，集群下订阅端可能连在其他节点而收不到通知）。脚本只负责
-	// 原子的"去重"判断，PUBLISH 由 Go 侧在脚本返回 1 后调用，交由客户端正确路由。
-	// 同时脚本只访问单个 key（KEYS[1]），彻底规避 CROSSSLOT 限制。
+	// 脚本只负责原子的"去重"判断，且只访问单个 key（KEYS[1]），规避 Redis Cluster 的 CROSSSLOT 限制。
+	// PUBLISH 由 Go 侧在脚本返回 1 后调用；Cluster 会将其广播到所有节点。
 	//
 	// KEYS[1]: 状态键 (例如: "mq_notify_state:{topic:partition}")
 	// ARGV[1]: 状态键的过期时间（秒）
@@ -84,6 +82,7 @@ type Producer struct {
 	roundRobinCounters sync.Map              // 轮询分区计数器，map[string]*atomic.Uint32，用于线程安全的分区轮询
 	topicRepo          topic.Repo            // Topic 仓储
 	messageRepo        message.Repo          // 消息仓储
+	notifying          sync.Map              // types.PartitionInfo -> *atomic.Int64，各分区请求发送通知的次数，0 表示没有在发送
 }
 
 type cachedTopicMetadata struct {
@@ -92,8 +91,6 @@ type cachedTopicMetadata struct {
 }
 
 func NewProducer(config ProducerConfig) (*Producer, error) {
-	// 自动包装 Redis 客户端, 支持 Redis 7.0+ 集群下的 sharded pub/sub (对调用方透明)
-	config.Redis = wrapSharded(config.Redis)
 	config.DB = interfaces.Plain(config.DB)
 	return &Producer{
 		config:             config,
@@ -106,8 +103,6 @@ func NewProducer(config ProducerConfig) (*Producer, error) {
 }
 
 func MustNewProducer(config ProducerConfig) *Producer {
-	// 自动包装 Redis 客户端, 支持 Redis 7.0+ 集群下的 sharded pub/sub (对调用方透明)
-	config.Redis = wrapSharded(config.Redis)
 	config.DB = interfaces.Plain(config.DB)
 	return &Producer{
 		config:             config,
@@ -250,13 +245,27 @@ func (p *Producer) SendBatch(ctx context.Context, messages ...ProducerMessage) (
 	}), nil
 }
 
-// sendBatchNotifications 批量发送通知，去重相同的topic-partition组合
+// sendBatchNotifications 批量发送通知，去重相同的topic-partition组合。
+// 每个分区同时只有一个 goroutine 在发送，避免 Redis 响应缓慢或挂起时随消息数量堆积
 func (p *Producer) sendBatchNotifications(ctx context.Context, partitions []types.PartitionInfo) {
 	if p.redis == nil || !p.config.NotificationEnabled {
 		return
 	}
 	for _, partition := range lo.Uniq(partitions) {
-		go p.sendNotification(ctx, partition.Topic, partition.Partition)
+		v, _ := p.notifying.LoadOrStore(partition, new(atomic.Int64))
+		requested := v.(*atomic.Int64)
+		if requested.Add(1) > 1 {
+			continue // 正在发送，完成后会再发送一次
+		}
+		go func() {
+			for {
+				n := requested.Load()
+				p.sendNotification(ctx, partition.Topic, partition.Partition)
+				if requested.CompareAndSwap(n, 0) {
+					return
+				}
+			}
+		}()
 	}
 }
 

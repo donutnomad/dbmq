@@ -7,6 +7,7 @@
 //
 //	export DBMQ_TEST_MYSQL_DSN='user:pass@tcp(host:3306)/'   # 未设置则全部跳过
 //	export DBMQ_TEST_REDIS_ADDR='host:6379'                  # 可选，未设置则跳过 Redis 用例
+//	export DBMQ_TEST_REDIS_CLUSTER_ADDRS='host:7000,host:7001' # 可选，未设置则跳过 Redis Cluster 用例
 //	go test -tags=integration -parallel 6 -v ./tests/regression/
 package regression
 
@@ -33,6 +34,8 @@ import (
 const (
 	envMySQLDSN  = "DBMQ_TEST_MYSQL_DSN"
 	envRedisAddr = "DBMQ_TEST_REDIS_ADDR"
+
+	envRedisClusterAddrs = "DBMQ_TEST_REDIS_CLUSTER_ADDRS"
 
 	readyTimeout = 30 * time.Second
 	pollWait     = 100 * time.Millisecond

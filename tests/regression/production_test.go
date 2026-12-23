@@ -17,8 +17,11 @@ import (
 	"github.com/donutnomad/dbmq"
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/query"
+	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
+	"github.com/donutnomad/dbmq/internal/types"
 	mysqldriver "github.com/go-sql-driver/mysql"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -347,28 +350,34 @@ func TestCommit_MultiPartition(t *testing.T) {
 	assert.ErrorContains(t, err, "Seq is required", "没有 Seq 的提交不得静默忽略")
 }
 
-// 滞后进度查询必须按 (topic, partition, last_seq) 定位批次；误选其他索引时，耗时随批次总数乘以进度行数增长。
-func TestStaleProgress_Plan(t *testing.T) {
+// 滞后进度查询的开销只取决于进度行数。曾因优化器不利用索引顺序，每行进度都扫描并排序整个分区。
+func TestStaleProgress_ReadsOnlyIndexEnds(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	createTopic(t, db, "t", 4, nil)
-	rec := &sqlRecorder{Interface: logger.Discard}
-	_, err := query.NewConsumerQuery(db.Session(&gorm.Session{Logger: rec})).GetStaleProgress(bg, 1)
+	createTopic(t, db, "t", 1, nil)
+	send(t, newProducer(t, db), "t", 300)
+	assignAll(t, db)
+	require.NoError(t, db.Exec("UPDATE mq_message_batches SET created_at = DATE_SUB(NOW(), INTERVAL 10 DAY) ORDER BY id LIMIT 200").Error)
+	seqs := seqsOf(t, db, "t", 0)
+	for g := range 40 {
+		require.NoError(t, consumerprogressrepo.New(db).CommitOffset(bg, fmt.Sprint(g), 1, types.PartitionInfo{Topic: "t"}, seqs[100+g*5]))
+	}
+	require.NoError(t, db.Exec("ANALYZE TABLE mq_message_batches, mq_messages, mq_consumer_group_progress").Error)
+
+	sqlDB, err := db.DB()
 	require.NoError(t, err)
-	var plan []struct{ SelectType, Key string }
-	require.NoError(t, db.Raw("EXPLAIN "+rec.sql).Scan(&plan).Error)
-	assert.Contains(t, plan, struct{ SelectType, Key string }{"DEPENDENT SUBQUERY", "idx_consume"})
-}
-
-type sqlRecorder struct {
-	logger.Interface
-	sql string
-}
-
-func (r *sqlRecorder) LogMode(logger.LogLevel) logger.Interface { return r }
-
-func (r *sqlRecorder) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
-	r.sql, _ = fc()
+	sqlDB.SetMaxOpenConns(1) // 会话状态变量只统计当前连接
+	reads := func() (n int64) {
+		require.NoError(t, db.Raw("SELECT SUM(VARIABLE_VALUE) FROM performance_schema.session_status WHERE VARIABLE_NAME IN ('Handler_read_first', 'Handler_read_key', 'Handler_read_last', 'Handler_read_next', 'Handler_read_prev')").Scan(&n).Error)
+		return n
+	}
+	before := reads()
+	stale, err := query.NewConsumerQuery(db).GetStaleProgress(bg, 5)
+	require.NoError(t, err)
+	used := reads() - before
+	assert.Len(t, stale, 20)
+	assert.IsDecreasing(t, lo.Map(stale, func(s query.StaleProgressDTO, _ int) int64 { return s.LagCount }))
+	assert.Less(t, used, int64(1000), "读取的索引条目数")
 }
 
 // 时间相同的消息翻页时不得重复或遗漏。
