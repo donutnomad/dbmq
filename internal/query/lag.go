@@ -162,6 +162,8 @@ func buildPartitionLagMetrics(topicName string, partition int, progress *consume
 	}
 	if total := counts.ConsumedCount + counts.LagCount; total > 0 {
 		metrics.ConsumedPercentage = float64(counts.ConsumedCount) / float64(total) * 100
+	} else if !progress.UpdatedAt.IsZero() { // 已全部消费并清理
+		metrics.ConsumedPercentage = 100
 	}
 	return metrics
 }

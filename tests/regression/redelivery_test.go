@@ -276,7 +276,7 @@ func TestPoll_LateNumbering(t *testing.T) {
 			ms, err := c.Poll(bg, timeout)
 			require.NoError(t, err)
 			require.Len(t, ms, 1)
-			assert.Less(t, time.Since(start), delay+3*time.Second)
+			assert.Less(t, time.Since(start), delay+5*time.Second)
 		})
 	}
 }

@@ -130,7 +130,15 @@ func (ac *AdminClient) DescribeTopics(ctx context.Context, topicNames []string) 
 	}
 
 	result := make(map[string]*TopicDescription)
-	for _, topic := range topics {
+	for _, name := range topicNames {
+		// 名称的比较与数据库一致，不区分大小写；区分大小写的库中可能同时有仅大小写不同的 Topic，优先取完全相同的
+		topic, exists := lo.Find(topics, func(t topicrepo.TopicPO) bool { return t.TopicName == name })
+		if !exists {
+			topic, exists = lo.Find(topics, func(t topicrepo.TopicPO) bool { return strings.EqualFold(t.TopicName, name) })
+		}
+		if !exists {
+			return nil, &ErrUnknownTopicOrPartition{Topic: name}
+		}
 		desc := &TopicDescription{
 			Name:          topic.TopicName,
 			NumPartitions: int(topic.PartitionCount),
@@ -141,16 +149,7 @@ func (ac *AdminClient) DescribeTopics(ctx context.Context, topicNames []string) 
 		if err := json.Unmarshal(topic.Configs, &config); err == nil {
 			desc.Config = &config
 		}
-		result[topic.TopicName] = desc
-	}
-
-	// 检查是否有Topic不存在
-	for _, name := range topicNames {
-		if _, exists := result[name]; !exists {
-			return nil, &ErrUnknownTopicOrPartition{
-				Topic: name,
-			}
-		}
+		result[name] = desc
 	}
 
 	return result, nil
@@ -168,15 +167,20 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 		return nil
 	}
 
+	names := make([]string, 0, len(topicNames)) // 实际的名称
 	for _, topicName := range topicNames {
-		found, err := topicrepo.New(ac.db).FindByNames(ctx, []string{topicName})
+		found, err := topicrepo.New(ac.db).Get(ctx, topicName)
 		if err != nil {
 			return fmt.Errorf("failed to find topic %s: %w", topicName, err)
 		}
-		if len(found) == 0 {
+		if found == nil || !strings.EqualFold(found.Name, topicName) { // 数据库视为相同的其他名称，不能误删
 			return &ErrUnknownTopicOrPartition{Topic: topicName}
 		}
+		names = append(names, found.Name)
 	}
+	// 去重，并按固定顺序加锁，避免同时删除同一批 Topic 时死锁
+	slices.Sort(names)
+	topicNames = slices.Compact(names)
 	// 消息先在多个小事务中删除；中途失败时 Topic 仍存在，可重新执行
 	for _, topicName := range topicNames {
 		if err := messagerepo.DeleteTopicMessages(ctx, ac.db, topicName); err != nil {
@@ -184,8 +188,6 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 		}
 	}
 
-	// 按固定顺序加锁，避免同时删除同一批 Topic 时死锁
-	topicNames = slices.Sorted(slices.Values(topicNames))
 	deleteAll := func(tx *gorm.DB) error {
 		// 先锁住 Topic，等待正在写入它的事务结束，并阻止新的写入，否则删除之后仍会有消息提交
 		for _, topicName := range topicNames {
@@ -260,16 +262,23 @@ func (ac *AdminClient) validateTopicRequest(ctx context.Context, req NewTopicReq
 	}
 
 	// 检查Topic是否已存在
-	var existing []string
-	err := ac.db.WithContext(ctx).Model(&topicrepo.TopicPO{}).Where("topic_name = ?", req.Name).Pluck("topic_name", &existing).Error
+	var similar []struct {
+		TopicName string
+		Same      bool // 数据库是否视为同一个
+	}
+	err := ac.db.WithContext(ctx).Raw("SELECT topic_name, topic_name = ? AS same FROM "+topicrepo.TopicPO{}.TableName()+
+		" WHERE topic_name = ? OR LOWER(topic_name) = LOWER(?)", req.Name, req.Name, req.Name).Scan(&similar).Error
 	if err != nil {
 		return fmt.Errorf("failed to check topic existence: %w", err)
 	}
-	if len(existing) > 0 {
-		if !strings.EqualFold(existing[0], req.Name) { // 见 topicrepo.FindByNames
-			return &ErrInvalidTopic{fmt.Sprintf("topic name %q conflicts with existing topic %q: the database treats them as equal", req.Name, existing[0])}
+	for _, t := range similar {
+		if t.Same && strings.EqualFold(t.TopicName, req.Name) {
+			return &ErrTopicAlreadyExists{TopicName: req.Name}
 		}
-		return &ErrTopicAlreadyExists{TopicName: req.Name}
+	}
+	if len(similar) > 0 {
+		// 分配分区时只忽略大小写，数据库则取决于排序规则。两者对名称是否相同的判断不一致时，消息会无人消费，或投递给另一个 Topic 的消费者
+		return &ErrInvalidTopic{fmt.Sprintf("topic name %q is too similar to existing topic %q", req.Name, similar[0].TopicName)}
 	}
 	if strings.TrimSpace(req.Name) != req.Name {
 		return &ErrInvalidTopic{fmt.Sprintf("topic name %q must not start or end with spaces", req.Name)}
@@ -292,7 +301,15 @@ func (ac *AdminClient) createTopicInDB(ctx context.Context, req NewTopicRequest)
 		}
 		topic.Configs = configBytes
 	}
-	if err := ac.db.WithContext(ctx).Create(topic).Error; err != nil {
+	db := ac.db.WithContext(ctx)
+	create := func() error {
+		// 先于 Topic 写入，否则消费者可能在此之前分到新增的分区。不用事务：中途失败只会多出几行进度，没有影响
+		if err := consumerprogressrepo.FillPartitions(db, topic.TopicName, topic.PartitionCount); err != nil {
+			return err
+		}
+		return db.Create(topic).Error
+	}
+	if err := lo.Ternary(interfaces.InTransaction(db), create, func() error { return interfaces.RetryDeadlock(create) })(); err != nil {
 		// 存在性检查之后，可能已有其他实例抢先创建
 		if interfaces.IsDuplicateKey(err) {
 			return &ErrTopicAlreadyExists{TopicName: req.Name}

@@ -752,6 +752,13 @@ func TestMigration_UpDown(t *testing.T) {
 	require.NoError(t, admin.MigrateToSeq(bg, false))
 	require.NoError(t, admin.InitDB())
 	assert.Equal(t, backlog[0]-1, committed(t, db, "g", "t", 0))
+
+	// 列的顺序须与新装的一致，否则用不带列名的导出文件换库时，各列会错位。mq_messages 除外：它有生成列，mysqldump 总会写出列名
+	columns := func(db *gorm.DB) (names []string) {
+		require.NoError(t, db.Raw("SELECT CONCAT(TABLE_NAME, '.', COLUMN_NAME) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME <> 'mq_messages' ORDER BY TABLE_NAME, ORDINAL_POSITION").Scan(&names).Error)
+		return names
+	}
+	assert.Equal(t, columns(newDB(t)), columns(db))
 }
 
 // 库的默认字符集不是 utf8mb4 时，InitDB 建的表也须能保存任意 Key；补建的表须与已有的表排序规则一致。
@@ -814,6 +821,28 @@ func TestMigration_SafeUpdates(t *testing.T) {
 		var safe int
 		require.NoError(t, conn.QueryRowContext(bg, "SELECT @@SESSION.sql_safe_updates").Scan(&safe))
 		assert.Equal(t, 1, safe)
+	}
+}
+
+// 数据库限制了语句的执行时间时，扫描整张消息表的检查也须能完成。
+func TestMigration_MaxExecutionTime(t *testing.T) {
+	t.Parallel()
+	db := newLegacyDB(t, 1, 1)
+	require.NoError(t, db.Exec("INSERT INTO mq_messages (topic, `partition`, message_key, headers, body) VALUES ('t', 0, '', '{}', CONCAT('[', REPEAT('1,', 5000000), '1]'))").Error)
+	limited := openDB(t, dbName(t, db), "max_execution_time", "50")
+	defer closeDB(limited)
+	admin := dbmq.NewAdminClient(limited)
+	require.NoError(t, admin.MigrateToSeq(bg, false))
+	require.NoError(t, admin.RollbackFromSeq(bg, false))
+	sqlDB, err := limited.DB()
+	require.NoError(t, err)
+	for range sqlDB.Stats().Idle {
+		conn, err := sqlDB.Conn(bg)
+		require.NoError(t, err)
+		defer conn.Close()
+		var ms int
+		require.NoError(t, conn.QueryRowContext(bg, "SELECT @@SESSION.max_execution_time").Scan(&ms))
+		assert.Equal(t, 50, ms, "不得影响使用方的会话设置")
 	}
 }
 

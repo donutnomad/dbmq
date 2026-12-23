@@ -190,7 +190,7 @@ internal/query/
 
 **清空消息**
 - 须停止所有服务，并同时清空 `mq_messages` 和 `mq_message_batches`，不要清空 `mq_message_sequence`。只清空消息表时，自增 ID 从头开始，旧批次会指向新消息：同一分区的新消息会重复投递，也可能随旧批次提前清理（拉取与清理会核对 Topic 和分区，不会影响到其他分区）
-- 只清空个别 Topic 时，用 `AdminClient.DeleteTopics` 删除后重建，在线消费组的消费位置仍然有效
+- 只清空个别 Topic 时，用 `AdminClient.DeleteTopics` 删除后重建，在线消费组的消费位置仍然有效，重建时可以改变分区数（创建时由 `consumerprogressrepo.FillPartitions` 补全新增分区的进度）
 
 **修改 Topic**
 - 分区数创建后不能修改；只能通过 SQL 修改 `mq_topics` 的 `configs`，如将保留时间改为 1 天（单位毫秒）：`UPDATE mq_topics SET configs = JSON_SET(configs, '$.retention_ms', 86400000) WHERE topic_name = 'x'`

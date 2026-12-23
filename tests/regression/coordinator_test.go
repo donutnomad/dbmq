@@ -202,4 +202,12 @@ func TestCoordinator_AssignManyMembers(t *testing.T) {
 	_, err = groups.IncrementAndUpdateAssignments(bg, "g", next)
 	require.Error(t, err)
 	check()
+
+	// 读取成员之后消费组可能被删除，不得重新写入它的代际
+	require.NoError(t, groups.Delete(bg, "g"))
+	_, err = groups.IncrementAndUpdateAssignments(bg, "g", nil)
+	require.NoError(t, err)
+	gen, err := groups.GetGeneration(bg, "g")
+	require.NoError(t, err)
+	assert.Nil(t, gen)
 }

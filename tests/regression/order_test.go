@@ -346,13 +346,13 @@ func TestAdmin_RecreateTopicKeepsPosition(t *testing.T) {
 
 			admin := dbmq.NewAdminClient(db)
 			require.NoError(t, admin.DeleteTopics(bg, []string{"t"}))
-			createTopic(t, db, "t", 1, nil)
+			createTopic(t, db, "t", 4, nil) // 新增的分区也须从头消费
 			c.Close()
-			want := send(t, newProducer(t, db), "t", 5)
+			want := send(t, newProducer(t, db), "t", 12)
 			c = startConsumer(t, cfg, "t")
 			waitReady(t, c)
-			got = pollBatch(t, c, 5)
-			assert.Equal(t, want, lo.Map(got, func(m dbmq.ConsumerMessage, _ int) int64 { return m.ID }))
+			got = pollBatch(t, c, 12)
+			assert.ElementsMatch(t, want, lo.Map(got, func(m dbmq.ConsumerMessage, _ int) int64 { return m.ID }))
 		})
 	}
 }

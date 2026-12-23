@@ -207,7 +207,7 @@ func (q *topicQueryMySQL) GetAllTopicsMetrics(ctx context.Context) ([]TopicMetri
 // topicTotals 返回各 Topic 的消息总数与大小（不含分区明细），键为小写的 Topic 名。
 // 需要扫描整个批次表，而仪表板每隔几秒刷新一次，因此缓存结果
 func (q *topicQueryMySQL) topicTotals(ctx context.Context) (map[string]TopicStats, error) {
-	return q.totals.get(50, time.Minute, func() (map[string]TopicStats, error) {
+	return q.totals.get(ctx, 50, time.Minute, func() (map[string]TopicStats, error) {
 		batches, err := loadBatchStats(q.db.WithContext(ctx), "")
 		if err != nil {
 			return nil, err

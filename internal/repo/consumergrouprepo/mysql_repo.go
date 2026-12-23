@@ -83,6 +83,14 @@ const assignmentChunkSize = 200 // 单条语句更新的成员数
 func (r *mysqlRepo) IncrementAndUpdateAssignments(ctx context.Context, groupID string, assignments map[string][]types.PartitionInfo) (uint, error) {
 	var newGenerationID uint
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if len(assignments) == 0 {
+			// 没有成员的消费组可能刚被删除，不能重新写入它的代际。加锁后再判断：删除可能正在进行
+			var exists []string
+			if err := tx.Raw("SELECT group_id FROM "+GenerationPO{}.TableName()+" WHERE group_id = ? FOR UPDATE", groupID).Scan(&exists).Error; err != nil || len(exists) == 0 {
+				return err
+			}
+		}
+
 		// Step 1: 原子递增 generation_id 并读取新值
 		var err error
 		newGenerationID, err = r.incrementGenerationID(ctx, tx, groupID)
@@ -152,7 +160,7 @@ func (r *mysqlRepo) FindAllGroups(ctx context.Context) ([]string, error) {
 }
 
 func (r *mysqlRepo) Delete(ctx context.Context, groupID string) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	deleteAll := func(tx *gorm.DB) error {
 		if err := heartbeatrepo.New(tx).DeleteByGroup(ctx, groupID); err != nil {
 			return err
 		}
@@ -163,7 +171,9 @@ func (r *mysqlRepo) Delete(ctx context.Context, groupID string) error {
 			return err
 		}
 		return tx.Where("`group_id` = ?", groupID).Delete(&GenerationPO{}).Error
-	})
+	}
+	// 与重新均衡加锁顺序不同，可能死锁
+	return interfaces.RetryDeadlock(func() error { return r.db.WithContext(ctx).Transaction(deleteAll) })
 }
 
 // 编译时接口实现检查

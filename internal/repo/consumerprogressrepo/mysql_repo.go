@@ -13,8 +13,8 @@ import (
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/types"
-	"github.com/samber/lo"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type mysqlRepo struct {
@@ -52,10 +52,17 @@ func (r *mysqlRepo) GetCommittedOffsets(ctx context.Context, groupID string, par
 	if err != nil {
 		return nil, err
 	}
-	// 数据库比较 Topic 时不区分大小写；统一为请求的名称，否则调用方会当作没有进度
+	// 数据库比较 Topic 时不区分大小写；统一为请求的名称，否则调用方会当作没有进度。
+	// 名称与请求完全相同的除外：区分大小写的库中，可能同时有仅大小写不同的 Topic
+	exact, folded := make(map[string]bool), make(map[string]string)
+	for _, p := range partitions {
+		exact[p.Topic] = true
+		folded[strings.ToLower(p.Topic)] = p.Topic
+	}
 	for i := range progressRecords {
-		if p, ok := lo.Find(partitions, func(p types.PartitionInfo) bool { return strings.EqualFold(p.Topic, progressRecords[i].Topic) }); ok {
-			progressRecords[i].Topic = p.Topic
+		name := progressRecords[i].Topic
+		if requested, ok := folded[strings.ToLower(name)]; ok && !exact[name] {
+			progressRecords[i].Topic = requested
 		}
 	}
 	return ToDomainSlice(progressRecords), nil
@@ -95,6 +102,26 @@ func (r *mysqlRepo) upsert(ctx context.Context, columns, extraUpdates string, pa
 			" `updated_at` = IF(VALUES(`generation_id`) >= `generation_id`, VALUES(`updated_at`), `updated_at`)," +
 			" `generation_id` = GREATEST(VALUES(`generation_id`), `generation_id`)"
 		if err := r.db.WithContext(ctx).Exec(sql, args...).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// FillPartitions 为删除 Topic 时保留了进度的消费组补全各分区的进度，在重建 Topic 之前调用。
+// 重建时新增的分区若没有进度，latest 策略的消费组会跳过分到该分区之前的消息
+func FillPartitions(db *gorm.DB, topicName string, partitionCount uint) error {
+	var groups []string
+	if err := db.Model(&ProgressPO{}).Where("`topic` = ?", topicName).Distinct("group_id").Order("group_id").Pluck("group_id", &groups).Error; err != nil {
+		return err
+	}
+	now := time.Now()
+	for _, group := range groups {
+		rows := make([]ProgressPO, partitionCount)
+		for i := range rows {
+			rows[i] = ProgressPO{GroupID: group, Topic: topicName, Partition: uint(i), SubscriptionRegisteredAt: now, UpdatedAt: now}
+		}
+		if err := db.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(rows, 1000).Error; err != nil {
 			return err
 		}
 	}
@@ -148,7 +175,10 @@ func (r *mysqlRepo) GetLowWatermarks(ctx context.Context, topics []*topic.Topic)
 	}
 	progress := make(map[key]int64, len(rows))
 	for _, p := range rows {
-		progress[key{strings.ToLower(p.GroupID), strings.ToLower(p.Topic), p.Partition}] = p.LastConsumedSeq
+		k := key{strings.ToLower(p.GroupID), strings.ToLower(p.Topic), p.Partition}
+		if seq, ok := progress[k]; !ok || p.LastConsumedSeq < seq { // 区分大小写的库中可能重复，取较低的
+			progress[k] = p.LastConsumedSeq
+		}
 	}
 	subscribers := make(map[string]map[string]bool) // Topic -> 消费组
 	for _, m := range members {

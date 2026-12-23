@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq"
+	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
 	"github.com/donutnomad/dbmq/internal/domain/manualassignment"
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/query"
@@ -25,6 +26,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/repo/manualassignmentrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
+	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
 	"github.com/donutnomad/dbmq/internal/types"
 	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/samber/lo"
@@ -244,8 +246,8 @@ func TestContext_HonoredWhenConnectionSilent(t *testing.T) {
 		"回滚": {"ROLLBACK", func(ctx context.Context, db *gorm.DB) error {
 			return interfaces.Plain(db).WithContext(ctx).Transaction(func(tx *gorm.DB) error { return errors.New("rollback") })
 		}},
-		"创建 Topic": {"SELECT `topic_name` FROM `mq_topics`", func(ctx context.Context, db *gorm.DB) error {
-			return dbmq.NewAdminClient(db).CreateTopic(ctx, dbmq.NewTopicRequest{Name: "new", NumPartitions: 1})
+		"创建 Topic": {"INSERT INTO `mq_topics`", func(ctx context.Context, db *gorm.DB) error {
+			return dbmq.NewAdminClient(db).CreateTopicIfNotExist(ctx, dbmq.NewTopicRequest{Name: "new", NumPartitions: 1})
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -302,6 +304,32 @@ func TestSnapshot_RestoreHonorsContext(t *testing.T) {
 	}
 }
 
+// 区分大小写的库中，仅大小写不同的 Topic 不得共用消费进度，也不得再创建这样的 Topic。
+func TestTopics_CaseSensitiveDatabase(t *testing.T) {
+	t.Parallel()
+	db := newEmptyDB(t)
+	require.NoError(t, db.Exec("ALTER DATABASE COLLATE utf8mb4_bin").Error)
+	require.NoError(t, dbmq.NewAdminClient(db).InitDB())
+	createTopic(t, db, "Orders", 1, nil)
+	var invalid *dbmq.ErrInvalidTopic
+	assert.ErrorAs(t, dbmq.NewAdminClient(db).CreateTopicIfNotExist(bg, dbmq.NewTopicRequest{Name: "orders", NumPartitions: 1}), &invalid)
+
+	require.NoError(t, db.Exec("INSERT INTO mq_topics (topic_name, partition_count, configs, created_at) VALUES ('orders', 1, '{}', NOW())").Error)
+	upper, lower := types.PartitionInfo{Topic: "Orders"}, types.PartitionInfo{Topic: "orders"}
+	progress := consumerprogressrepo.New(db)
+	require.NoError(t, progress.BatchCommitOffsets(bg, "g", 1, map[types.PartitionInfo]int64{upper: 10, lower: 20}))
+	got, err := progress.GetCommittedOffsets(bg, "g", []types.PartitionInfo{upper, lower})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int64{"Orders": 10, "orders": 20}, lo.SliceToMap(got, func(p *consumerprogress.Progress) (string, int64) { return p.Topic, p.LastConsumedSeq }))
+
+	require.NoError(t, heartbeatrepo.New(db).Upsert(bg, "g", "c", []string{"Orders", "orders"}))
+	topics, err := topicrepo.New(db).GetAll(bg)
+	require.NoError(t, err)
+	watermarks, err := progress.GetLowWatermarks(bg, topics)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, watermarks[upper], int64(10), "未消费的消息不得清理")
+}
+
 // 多个仪表板同时刷新时，只有一个请求统计积压，其余等待其结果。统计耗时较长时，等待者不得报错，也不得一直占用数据库连接。
 func TestAPI_SummaryWaitsForSlowLag(t *testing.T) {
 	t.Parallel()
@@ -309,7 +337,7 @@ func TestAPI_SummaryWaitsForSlowLag(t *testing.T) {
 	createTopic(t, db, "t", 1, nil)
 	send(t, newProducer(t, db), "t", 3)
 	assignAll(t, db)
-	generation, err := consumergrouprepo.New(db).IncrementAndUpdateAssignments(bg, "g", nil)
+	generation, err := consumergrouprepo.New(db).IncrementGenerationID(bg, "g")
 	require.NoError(t, err)
 	require.NoError(t, consumerprogressrepo.New(db).CommitOffset(bg, "g", generation, types.PartitionInfo{Topic: "t"}, 0))
 
@@ -328,6 +356,10 @@ func TestAPI_SummaryWaitsForSlowLag(t *testing.T) {
 			})
 		}
 		time.Sleep(time.Second)
+		ctx, cancel := context.WithTimeout(bg, 100*time.Millisecond)
+		defer cancel()
+		_, err := q.GetAllConsumerGroupsSummary(ctx)
+		assert.ErrorIs(t, err, context.DeadlineExceeded, "等待须受 ctx 限制")
 		other := openDB(t, dbName(t, db))
 		defer closeDB(other)
 		assert.LessOrEqual(t, openTransactions(t, other), int64(1))
@@ -585,7 +617,8 @@ func TestCleanup_NotBlockedByAheadClock(t *testing.T) {
 	assert.Len(t, seqsOf(t, db, "t", 0), 45, "未过期的消息不得删除")
 }
 
-// 仅尾部空格、重音或表情不同的 Topic 名，数据库视为相同，分区分配却视为不同：不得发送成功而无人消费。
+// 仅尾部空格、重音或表情不同的 Topic 名，数据库视为相同，分区分配却视为不同：创建、删除时须报错。
+// 发送时仍可使用这样的写法：只要消费者的写法正确，就能收到。
 func TestAdmin_TopicNamesEqualInDatabase(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -604,16 +637,23 @@ func TestAdmin_TopicNamesEqualInDatabase(t *testing.T) {
 	require.NoError(t, create("a😀"))
 	for _, name := range []string{"orders", "cafe", "a🎉"} {
 		assert.ErrorAs(t, create(name), &invalid, name)
-		_, err := newProducer(t, db).Send(bg, dbmq.ProducerMessage{Topic: name, Value: []byte("1")})
-		assert.ErrorAs(t, err, &unknown, name)
+		send(t, newProducer(t, db), name, 1)
 		assert.ErrorAs(t, admin.DeleteTopics(bg, []string{name}), &unknown, name)
 	}
-	assert.EqualValues(t, 3, countRows(t, db, "mq_topics"))
+	var topics []string
+	require.NoError(t, db.Raw("SELECT DISTINCT BINARY topic FROM mq_messages").Scan(&topics).Error)
+	assert.ElementsMatch(t, []string{"orders ", "café", "a😀"}, topics, "须以实际的名称写入")
 	for _, name := range []string{"orders ", "café", "CAFÉ", "a😀"} {
 		assert.NoError(t, create(name), name)
 		send(t, newProducer(t, db), name, 1)
 	}
-	assert.NoError(t, admin.DeleteTopics(bg, []string{"orders ", "CAFÉ", "a😀"}))
+	desc, err := admin.DescribeTopics(bg, []string{"café", "CAFÉ"})
+	require.NoError(t, err)
+	assert.Equal(t, "café", desc["CAFÉ"].Name)
+	_, err = admin.DescribeTopics(bg, []string{"cafe"})
+	assert.ErrorAs(t, err, &unknown)
+	assert.NoError(t, admin.DeleteTopics(bg, []string{"orders ", "CAFÉ", "a😀", "café"}), "重复的名称只删除一次")
+	assert.Zero(t, countRows(t, db, "mq_topics"))
 }
 
 // 删除 Topic 期间，其他 Topic 的写入不得被阻塞；删除后不得残留。

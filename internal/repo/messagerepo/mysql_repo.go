@@ -123,7 +123,7 @@ func (r *mysqlRepo) CreateBatch(ctx context.Context, messages []*message.Message
 // 使用方随后提交的话，会留下没有批次的消息，永远不会被消费和清理。
 func atomically(ctx context.Context, db interfaces.DB, write func(tx *gorm.DB) error) (err error) {
 	tx := db.WithContext(ctx)
-	if _, inTx := tx.Statement.ConnPool.(gorm.TxCommitter); !inTx {
+	if !interfaces.InTransaction(tx) {
 		return interfaces.RetryDeadlock(func() error { return tx.Transaction(write) })
 	}
 	const savepoint = "dbmq_send"

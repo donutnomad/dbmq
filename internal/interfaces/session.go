@@ -56,6 +56,12 @@ func plainSession(db *gorm.DB) *gorm.DB {
 	return db
 }
 
+// InTransaction 判断 db 是否在使用方的事务中
+func InTransaction(db *gorm.DB) bool {
+	_, ok := db.Statement.ConnPool.(gorm.TxCommitter)
+	return ok
+}
+
 func setPool(db *gorm.DB, pool gorm.ConnPool) {
 	db.Config.PrepareStmt = false
 	db.Config.ConnPool = pool

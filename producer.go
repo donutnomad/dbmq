@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"maps"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,7 +29,6 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	semconv "go.opentelemetry.io/otel/semconv/v1.28.0"
 	"go.opentelemetry.io/otel/trace"
-	"gorm.io/gorm"
 )
 
 type contextKey string
@@ -216,7 +216,7 @@ func (p *Producer) SendBatch(ctx context.Context, messages ...ProducerMessage) (
 		}
 	}
 
-	_, inTx := p.config.DB.WithContext(ctx).Statement.ConnPool.(gorm.TxCommitter)
+	inTx := interfaces.InTransaction(p.config.DB.WithContext(ctx))
 	p.sendBatchNotifications(context.Background(), lo.Map(domainMessages, func(m *message.Message, _ int) notifyTarget {
 		return notifyTarget{PartitionInfo: m.PartitionInfo(), uncommitted: inTx}
 	}))
@@ -365,8 +365,13 @@ func (p *Producer) getTopicMetadata(ctx context.Context, topicName string) (*top
 		return nil, &ErrUnknownTopicOrPartition{Topic: topicName}
 	}
 
-	// 缓存查询结果并设置TTL
 	t := topics[0]
+	if !strings.EqualFold(t.Name, topicName) {
+		// 数据库比较名称时还会忽略尾部空格、重音等，而分配分区时只忽略大小写：订阅时也这样写的消费者收不到消息
+		p.logger().Warn("Topic 名称与实际名称不一致，请改正", "topic", topicName, "actual", t.Name)
+	}
+
+	// 缓存查询结果并设置TTL
 	p.topicMetadataCache.Store(topicName, &cachedTopicMetadata{
 		topic:     t,
 		expiresAt: time.Now().Add(p.config.GetTopicMetadataTTL()),

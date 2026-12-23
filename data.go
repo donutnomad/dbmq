@@ -45,11 +45,14 @@ type CreateTopicsResult struct {
 // ProducerConfig 生产者配置结构
 // 包含数据库连接、Redis连接和通知相关配置
 type ProducerConfig struct {
-	NotificationEnabled  bool                  // 启用Redis实时通知优化. 这是一个"即发即忘"的操作，失败不影响消息发送
-	NotificationStateTTL time.Duration         // 设置Redis中通知状态键的过期时间, 默认60秒, 精度为毫秒
-	TopicMetadataTTL     time.Duration         // Topic 元数据缓存存活时间，默认30秒
-	DB                   repo.DB               // 数据库连接，用于消息持久化
-	Redis                redis.UniversalClient // Redis连接，用于实时通知（可选）
+	NotificationEnabled  bool          // 启用Redis实时通知优化. 这是一个"即发即忘"的操作，失败不影响消息发送
+	NotificationStateTTL time.Duration // 设置Redis中通知状态键的过期时间, 默认60秒, 精度为毫秒
+	TopicMetadataTTL     time.Duration // Topic 元数据缓存存活时间，默认30秒
+	// DB 数据库连接，用于消息持久化。可以传入已开启的事务，使消息与业务数据一起提交。
+	// 此时若主机在提交前断电，该事务及其锁会保留到会话的 wait_timeout（默认 8 小时），期间对消息表执行 DDL 会使所有收发排队，
+	// 须限制 DDL 的 lock_wait_timeout，也可缩短这些会话的 wait_timeout
+	DB    repo.DB
+	Redis redis.UniversalClient // Redis连接，用于实时通知（可选）
 }
 
 func (c ProducerConfig) GetNotificationStateTTL() time.Duration {

@@ -1,28 +1,34 @@
 package query
 
 import (
+	"context"
 	"sync"
 	"time"
 )
 
 // cached 缓存一项开销大的统计，供频繁刷新的仪表板使用。同时到来的请求只计算一次
 type cached[T any] struct {
-	mu     sync.Mutex
+	init   sync.Once
+	lock   chan struct{} // 容量为 1。不用 sync.Mutex：等待其他请求的结果时须受 ctx 限制
 	value  T
 	expire time.Time
 }
 
 // get 返回缓存的结果，过期则重新计算。
 // 有效期为计算耗时的 factor 倍，使其最多占用约 1/factor 的时间，但不超过 limit
-func (c *cached[T]) get(factor int, limit time.Duration, load func() (T, error)) (T, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *cached[T]) get(ctx context.Context, factor int, limit time.Duration, load func() (T, error)) (value T, err error) {
+	c.init.Do(func() { c.lock = make(chan struct{}, 1) })
+	select {
+	case c.lock <- struct{}{}:
+		defer func() { <-c.lock }()
+	case <-ctx.Done():
+		return value, ctx.Err()
+	}
 	if time.Now().Before(c.expire) {
 		return c.value, nil
 	}
 	start := time.Now()
-	value, err := load()
-	if err != nil {
+	if value, err = load(); err != nil {
 		return value, err
 	}
 	c.value, c.expire = value, time.Now().Add(min(time.Duration(factor)*time.Since(start), limit))
