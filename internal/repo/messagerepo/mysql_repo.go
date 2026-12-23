@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -24,10 +25,13 @@ import (
 )
 
 const (
-	insertChunkSize = 100  // 单条 INSERT 的消息数
+	insertChunkSize = 100  // 单条 INSERT 的消息数，另受 insertChunkBytes 限制
 	batchChunkSize  = 500  // 单条 INSERT 的批次数
 	idChunkSize     = 1000 // 单条 SQL 中 IN 列表的 ID 数
 	fetchChunkSize  = 100  // 单条 SQL 中查询的分区数
+
+	// insertChunkBytes 单条 INSERT 的大致字节数。服务端的 max_allowed_packet 可能只有几 MB，超出时会断开连接
+	insertChunkBytes = 1 << 20
 
 	rollbackTimeout = 5 * time.Second
 )
@@ -85,7 +89,7 @@ func (r *mysqlRepo) CreateBatch(ctx context.Context, messages []*message.Message
 		for _, po := range pos {
 			po.ID = 0 // 重试时由数据库重新分配
 		}
-		for chunk := range slices.Chunk(pos, insertChunkSize) {
+		for chunk := range insertChunks(pos) {
 			if err := tx.Create(chunk).Error; err != nil {
 				return err
 			}
@@ -145,10 +149,33 @@ func atomically(ctx context.Context, db interfaces.DB, write func(tx *gorm.DB) e
 	return err
 }
 
+// insertChunks 把消息分成多组，每组由一条 INSERT 写入
+func insertChunks(pos []*MessagePO) iter.Seq[[]*MessagePO] {
+	return func(yield func([]*MessagePO) bool) {
+		start, size := 0, 0
+		for i, po := range pos {
+			n := len(po.Body) + len(po.MessageKey)
+			for k, v := range po.Headers.Data() {
+				n += len(k) + len(v)
+			}
+			if i > start && (i-start == insertChunkSize || size+n > insertChunkBytes) {
+				if !yield(pos[start:i]) {
+					return
+				}
+				start, size = i, 0
+			}
+			size += n
+		}
+		if start < len(pos) {
+			yield(pos[start:])
+		}
+	}
+}
+
 // insertBatches 按自增步长推算已写入消息的 ID 并写入批次。步长不符或 Topic 无效时返回 false
 func insertBatches(tx *gorm.DB, pos []*MessagePO, increment int64) (bool, error) {
 	var batches []BatchPO
-	for chunk := range slices.Chunk(pos, insertChunkSize) {
+	for chunk := range insertChunks(pos) {
 		firstID := chunk[0].ID
 		for i, po := range chunk {
 			po.ID = firstID + int64(i)*increment

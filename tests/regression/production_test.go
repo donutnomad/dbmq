@@ -3,6 +3,7 @@
 package regression
 
 import (
+	"cmp"
 	"bytes"
 	"context"
 	"database/sql"
@@ -35,6 +36,7 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
+	"gorm.io/gorm/schema"
 )
 
 func dbName(t *testing.T, db *gorm.DB) string {
@@ -566,6 +568,105 @@ func TestProducer_UserGormConfig(t *testing.T) {
 	assert.Equal(t, len(want), total, "消息重复")
 	assert.Less(t, len(db.ConnPool.(*gorm.PreparedStmtDB).Stmts.Keys()), 20, "语句缓存随发送量增长")
 	assert.Equal(t, 20, db.Config.CreateBatchSize, "不得修改使用方的配置")
+}
+
+// 使用方的命名策略、全局回调与插件（读写分离、填充 ID 等）不得影响本库。
+func TestUserGormPlugins(t *testing.T) {
+	t.Parallel()
+	base := newEmptyDB(t)
+	cfg, err := mysqldriver.ParseDSN(os.Getenv(envMySQLDSN))
+	require.NoError(t, err)
+	cfg.DBName, cfg.ParseTime, cfg.Loc = dbName(t, base), true, time.Local
+	db, err := gorm.Open(mysql.Open(cfg.FormatDSN()), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent), NamingStrategy: schema.NamingStrategy{NoLowerCase: true},
+	})
+	require.NoError(t, err)
+	defer closeDB(db)
+	replica, err := openDB(t, "").DB() // 相当于尚未同步的从库
+	require.NoError(t, err)
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("replica", func(tx *gorm.DB) { tx.Statement.ConnPool = replica }))
+	require.NoError(t, db.Callback().Row().Before("gorm:row").Register("replica", func(tx *gorm.DB) { tx.Statement.ConnPool = replica }))
+	require.NoError(t, db.Callback().Create().Before("gorm:create").Register("ids", func(tx *gorm.DB) {
+		for i := range tx.Statement.ReflectValue.Len() {
+			_ = tx.Statement.Schema.PrioritizedPrimaryField.Set(tx.Statement.Context, tx.Statement.ReflectValue.Index(i), time.Now().UnixNano()+int64(i*7))
+		}
+	}))
+
+	admin := dbmq.NewAdminClient(db)
+	require.NoError(t, admin.InitDB())
+	for range 2 { // 服务重启时 Topic 已存在
+		require.NoError(t, admin.CreateTopicIfNotExist(bg, dbmq.NewTopicRequest{Name: "t", NumPartitions: 1}))
+	}
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g", ClientID: "c"}, "t")
+	waitReady(t, c)
+	want := send(t, newProducer(t, db), "t", 10)
+	got := pollBatch(t, c, 10)
+	assert.Equal(t, want, lo.Map(got, func(m dbmq.ConsumerMessage, _ int) int64 { return m.ID }))
+	c.Acknowledge(got...)
+	require.NoError(t, c.CommitSync(bg))
+}
+
+type hookOrder struct{ ID int64 }
+
+func (*hookOrder) AfterCreate(tx *gorm.DB) error {
+	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: tx})
+	if err != nil {
+		return err
+	}
+	_, err = p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
+	return err
+}
+
+// 在 gorm 钩子中用钩子的 tx 发送，消息须与业务数据一起提交，业务语句不得重复执行。
+func TestProducer_SendInGormHook(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	require.NoError(t, db.AutoMigrate(&hookOrder{}))
+	require.NoError(t, db.Create(&hookOrder{}).Error)
+	assert.EqualValues(t, 1, countRows(t, db, "hook_orders"))
+	assert.EqualValues(t, 1, countRows(t, db, "mq_messages"))
+	assert.EqualValues(t, 1, countRows(t, db, "mq_message_batches"))
+
+	rollback := errors.New("rollback")
+	require.ErrorIs(t, db.Transaction(func(tx *gorm.DB) error {
+		return cmp.Or(tx.Create(&hookOrder{}).Error, rollback)
+	}), rollback)
+	assert.EqualValues(t, 1, countRows(t, db, "mq_messages"), "须随业务事务回滚")
+}
+
+// 保留时间为负数表示永久保留。心跳的保留时间过短时，不得删除在线消费者的心跳，否则会清理它们尚未消费的消息。
+func TestCleanup_NegativeRetention(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		messages, heartbeats time.Duration
+	}{
+		"消息永久保留":   {-1, 0},
+		"心跳永久保留":   {time.Millisecond, -1},
+		"心跳保留时间过短": {time.Millisecond, time.Millisecond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", 1, nil)
+			if c.messages > 0 { // 在线但未消费
+				require.NoError(t, heartbeatrepo.New(db).Upsert(bg, "g", "c", []string{"t"}))
+			}
+			send(t, newProducer(t, db), "t", 5)
+			co := dbmq.NewCoordinator(dbmq.CoordinatorConfig{
+				LockTable: "mq_coordinator_leader_lock", NodeAddr: "regression", DB: db,
+				RetentionCheckInterval: 200 * time.Millisecond, DefaultRetentionAge: c.messages, HeartbeatRetentionAge: c.heartbeats,
+			})
+			co.Start()
+			defer co.Stop()
+			time.Sleep(3 * time.Second)
+			assert.Len(t, seqsOf(t, db, "t", 0), 5)
+			if c.messages > 0 {
+				assert.EqualValues(t, 1, countRows(t, db, "mq_consumer_heartbeats"))
+			}
+		})
+	}
 }
 
 // 漏停的旧版生产者必须收到错误：写入成功却没有批次的消息永远不会被消费。

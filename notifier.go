@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/types"
+	"github.com/donutnomad/dbmq/logger"
 	"github.com/redis/go-redis/v9"
 	"github.com/samber/lo"
 )
@@ -133,6 +134,7 @@ func (n *RedisNotifier) channelsChanged(before int) {
 func (n *RedisNotifier) run() {
 	defer close(n.exited)
 	defer close(n.notifyCh)
+	logged := false
 	for {
 		n.mu.Lock()
 		channels, changed := lo.Keys(n.channels), n.changed
@@ -140,9 +142,14 @@ func (n *RedisNotifier) run() {
 
 		var retry <-chan time.Time
 		if len(channels) > 0 {
-			n.receive(channels, changed)
+			err := n.receive(channels, changed)
 			if n.healthy.Swap(false) {
-				n.wake() // 此后收不到通知，等待者须改为定期检查，见 ConsumerActor 中 ResetMerge 失败后的处理
+				n.wake() // 此后收不到通知，等待者须改为定期检查
+				logged = false
+			}
+			if err != nil && !logged { // 每次失效只记录一次
+				logger.GetLogger().Warn("Redis 通知订阅失效，恢复之前新消息可能延迟数秒才被发现", "component", "notifier", "error", err)
+				logged = true
 			}
 			retry = time.After(pubsubRetry)
 		}
@@ -157,7 +164,8 @@ func (n *RedisNotifier) run() {
 
 // receive 订阅频道并接收通知，直到连接失效、频道变化或 Close。
 // 不使用 go-redis 的 PubSub.Channel：它只在 PING 写入失败时重连，对端断电或挂起而连接未断开时会一直收不到通知。
-func (n *RedisNotifier) receive(channels []string, changed <-chan struct{}) {
+// 仅在连接失效时返回错误。
+func (n *RedisNotifier) receive(channels []string, changed <-chan struct{}) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	pubsub := n.redis.Subscribe(ctx, channels...)
@@ -178,8 +186,11 @@ func (n *RedisNotifier) receive(channels []string, changed <-chan struct{}) {
 		msg, err := pubsub.ReceiveTimeout(ctx, pubsubIdle)
 		if err != nil {
 			var netErr net.Error
-			if pinged || ctx.Err() != nil || !errors.As(err, &netErr) || !netErr.Timeout() || pubsub.Ping(ctx) != nil {
-				return
+			if ctx.Err() != nil {
+				return nil
+			}
+			if pinged || !errors.As(err, &netErr) || !netErr.Timeout() || pubsub.Ping(ctx) != nil {
+				return err
 			}
 			pinged = true
 			continue

@@ -15,7 +15,6 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/logger"
 	mysqldriver "github.com/go-sql-driver/mysql"
-	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 )
 
@@ -334,12 +333,7 @@ func ensureBodiesFitJSON(db *gorm.DB, messages, body string) error {
 func exclusive(ctx context.Context, db interfaces.DB, wait int, fn func(conn *gorm.DB) error) error {
 	const name = "CONCAT('dbmq-migrate:', MD5(DATABASE()))" // 命名锁在整个实例内有效
 	return db.WithContext(ctx).Connection(func(conn *gorm.DB) error {
-		// 重新构造实例，只用这条连接：使用方注册的读写分离等插件会把语句改发到其他连接，使命名锁无法释放
-		conn, err := gorm.Open(mysql.New(mysql.Config{Conn: conn.Statement.ConnPool}), &gorm.Config{Logger: conn.Logger})
-		if err != nil {
-			return err
-		}
-		conn = conn.WithContext(ctx)
+		conn = conn.Session(&gorm.Session{NewDB: true, Context: ctx})
 
 		// 取消只会断开连接，服务端仍会执行完已发出的 DDL，因此从另一条连接终止它
 		var id int64

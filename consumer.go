@@ -66,10 +66,7 @@ func WithConsumerNotifier(notifier Notifier) ConsumerOption {
 func NewConsumer(config ConsumerConfig, opts ...ConsumerOption) (*Consumer, error) {
 	config.DB = interfaces.Plain(config.DB)
 
-	// 如果启用了自动提交但没有设置间隔，使用默认值5秒
-	if config.EnableAutoCommit && config.AutoCommitInterval == 0 {
-		config.AutoCommitInterval = 5 * time.Second
-	}
+	config.AutoCommitInterval = config.GetAutoCommitInterval()
 
 	// 创建 Actor，使用自定义配置
 	actorOpts := make([]ConsumerActorOption, 0, len(opts)+2)

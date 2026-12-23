@@ -2,6 +2,7 @@ package dbmq
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/domain/message"
@@ -56,7 +57,7 @@ type ProducerConfig struct {
 }
 
 func (c ProducerConfig) GetNotificationStateTTL() time.Duration {
-	if c.NotificationStateTTL == 0 {
+	if c.NotificationStateTTL <= 0 {
 		return defaultNotificationStateTTL
 	}
 	return c.NotificationStateTTL
@@ -129,10 +130,17 @@ type ConsumerConfig struct {
 }
 
 func (c ConsumerConfig) GetHeartbeatInterval() time.Duration {
-	if c.HeartbeatInterval == 0 {
+	if c.HeartbeatInterval <= 0 {
 		return 3 * time.Second
 	}
 	return c.HeartbeatInterval
+}
+
+func (c ConsumerConfig) GetAutoCommitInterval() time.Duration {
+	if c.AutoCommitInterval <= 0 {
+		return 5 * time.Second
+	}
+	return c.AutoCommitInterval
 }
 
 func (c ConsumerConfig) GetHeartbeatOperationTimeout() time.Duration {
@@ -143,14 +151,14 @@ func (c ConsumerConfig) GetHeartbeatOperationTimeout() time.Duration {
 }
 
 func (c ConsumerConfig) GetPollFetchTimeout() time.Duration {
-	if c.PollFetchTimeout == 0 {
+	if c.PollFetchTimeout <= 0 {
 		return 5 * time.Second
 	}
 	return c.PollFetchTimeout
 }
 
 func (c ConsumerConfig) GetPollFetchLimit() int {
-	if c.PollFetchLimit == 0 {
+	if c.PollFetchLimit <= 0 {
 		return 100
 	}
 	return c.PollFetchLimit
@@ -212,7 +220,7 @@ func (c ConsumerMessage) StartConsumerSpan(parentCtx context.Context, spanName s
 		})
 	}
 
-	attributes = append(attributes,
+	attributes = append(slices.Clone(attributes), // 调用方可能在多个 goroutine 间共用
 		semconv.MessagingSystemKey.String("dbmq"),
 		semconv.MessagingOperationName(spanName),
 		semconv.MessagingDestinationName(c.Topic),

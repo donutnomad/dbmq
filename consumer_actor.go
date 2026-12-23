@@ -153,9 +153,7 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 	pollPermit <- struct{}{}
 
 	// 如果启用了自动提交但没有设置间隔，使用默认值5秒
-	if config.EnableAutoCommit && config.AutoCommitInterval == 0 {
-		config.AutoCommitInterval = 5 * time.Second
-	}
+	config.AutoCommitInterval = config.GetAutoCommitInterval()
 
 	actor := &ConsumerActor{
 		config:          config,
@@ -1237,6 +1235,10 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 			// 重置失败后，后续通知可能一直被生产者合并掉，暂停期结束时须醒来重新重置，不能等满 timeout
 			if cooldown := time.Until(a.resetAfter); cooldown > 0 {
 				maxWait = min(maxWait, cooldown)
+			}
+			// 订阅未生效（Redis 宕机、没有订阅权限等）时收不到通知，生效时会被唤醒
+			if a.notifier != nil && !a.notifier.IsHealthy() {
+				maxWait = min(maxWait, resetMergeCooldown)
 			}
 		}
 

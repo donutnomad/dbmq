@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,12 +18,17 @@ import (
 	"github.com/donutnomad/dbmq"
 	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/interfaces"
+	"github.com/donutnomad/dbmq/internal/repo/consumergrouprepo"
+	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
+	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
+	"github.com/donutnomad/dbmq/internal/types"
 	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 // 长事务（如备份）期间，同一事务中先后发送的消息不得乱序，无论提交发生在编号过程中的哪一刻。
@@ -126,11 +132,12 @@ func TestProducer_ContextExpiredInUserTransaction(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	var expire func()
-	require.NoError(t, db.Callback().Create().After("gorm:create").Register("test:expire", func(*gorm.DB) {
-		if expire != nil {
+	db.Logger = &sqlHook{Interface: db.Logger, fn: func(sql string) {
+		if expire != nil && strings.HasPrefix(sql, "INSERT INTO `mq_messages`") {
 			expire()
+			expire = nil
 		}
-	}))
+	}}
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
 		p := newProducer(t, tx)
 		if _, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")}); err != nil {
@@ -139,7 +146,7 @@ func TestProducer_ContextExpiredInUserTransaction(t *testing.T) {
 		ctx, cancel := context.WithCancel(bg)
 		expire = cancel // 消息写入后、批次写入前到期
 		_, err := p.Send(ctx, dbmq.ProducerMessage{Topic: "t", Value: []byte("2")})
-		expire = nil
+		require.Nil(t, expire, "未在消息写入后到期")
 		require.ErrorIs(t, err, context.Canceled)
 		_, err = p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte("3")})
 		return err
@@ -356,6 +363,80 @@ func TestAdmin_RecreateTopicKeepsPosition(t *testing.T) {
 		})
 	}
 }
+
+// 重建时名称只差大小写、重音或尾部空格，数据库视为同一行进度，消费者改为订阅新名称后须能接着它消费，而不是每次重启都重新定位。
+func TestAdmin_RecreateTopicSimilarName(t *testing.T) {
+	t.Parallel()
+	for old, name := range map[string]string{"café": "cafe", "Straße": "Strasse", "orders ": "orders", "Orders": "orders"} {
+		t.Run(old, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			startCoordinator(t, db)
+			require.NoError(t, db.Exec("INSERT INTO mq_topics (topic_name, partition_count, configs, created_at) VALUES (?, 1, '{}', NOW())", old).Error)
+			cfg := dbmq.ConsumerConfig{DB: db, GroupID: "g", ClientID: "c", ConsumeStrategy: dbmq.ConsumeFromLatest}
+			c := startConsumer(t, cfg, old)
+			waitReady(t, c)
+			require.NoError(t, dbmq.NewAdminClient(db).DeleteTopics(bg, []string{old}))
+			createTopic(t, db, name, 2, nil)
+			c.Close()
+			for range 2 {
+				want := send(t, newProducer(t, db), name, 4)
+				c = startConsumer(t, cfg, name)
+				waitReady(t, c)
+				got := pollBatch(t, c, 4)
+				assert.ElementsMatch(t, want, lo.Map(got, func(m dbmq.ConsumerMessage, _ int) int64 { return m.ID }))
+				c.Acknowledge(got...)
+				require.NoError(t, c.CommitSync(bg))
+				c.Close()
+			}
+			// 清理的低水位线须能找到进度
+			require.NoError(t, db.Exec("UPDATE mq_consumer_heartbeats SET offline = FALSE").Error)
+			topics, err := topicrepo.New(db).GetAll(bg)
+			require.NoError(t, err)
+			low, err := consumerprogressrepo.New(db).GetLowWatermarks(bg, topics)
+			require.NoError(t, err)
+			for p, seq := range low {
+				assert.Positive(t, seq, p)
+			}
+		})
+	}
+}
+
+// 创建 Topic 时补全进度，不得重新写入期间被删除的消费组。
+func TestAdmin_FillPartitionsDeletedGroup(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	progress := consumerprogressrepo.New(db)
+	for _, g := range []string{"a", "b"} {
+		require.NoError(t, progress.CommitOffset(bg, g, 1, types.PartitionInfo{Topic: "t"}, 5))
+	}
+	// 查询消费组列表之后、写入之前，b 被删除
+	deleted := false
+	log := &sqlHook{Interface: logger.Default.LogMode(logger.Silent), fn: func(sql string) {
+		if !deleted && strings.HasPrefix(sql, "INSERT") {
+			deleted = true
+			require.NoError(t, consumergrouprepo.New(db).Delete(bg, "b"))
+		}
+	}}
+	require.NoError(t, consumerprogressrepo.FillPartitions(db.Session(&gorm.Session{Logger: log}), "t", 3))
+	require.True(t, deleted)
+	var rows []string
+	require.NoError(t, db.Raw("SELECT CONCAT(group_id, `partition`, ':', last_consumed_seq) FROM mq_consumer_group_progress ORDER BY 1").Scan(&rows).Error)
+	assert.Equal(t, []string{"a0:5", "a1:-1", "a2:-1"}, rows)
+}
+
+// sqlHook 在每条语句执行之后调用 fn
+type sqlHook struct {
+	logger.Interface
+	fn func(sql string)
+}
+
+func (h *sqlHook) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	sql, _ := fc()
+	h.fn(sql)
+}
+
+func (h *sqlHook) LogMode(logger.LogLevel) logger.Interface { return h }
 
 // 到数据库的网络往返较长时，不得误判为 purge 滞后而一直使用往返次数多得多的编号方式。
 func TestSequencer_NetworkLatencyIsNotPurgeLag(t *testing.T) {

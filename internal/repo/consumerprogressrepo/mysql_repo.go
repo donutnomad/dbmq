@@ -13,8 +13,9 @@ import (
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/types"
+	"github.com/samber/lo"
+	"gorm.io/datatypes"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 type mysqlRepo struct {
@@ -108,21 +109,30 @@ func (r *mysqlRepo) upsert(ctx context.Context, columns, extraUpdates string, pa
 	return nil
 }
 
-// FillPartitions 为删除 Topic 时保留了进度的消费组补全各分区的进度，在重建 Topic 之前调用。
-// 重建时新增的分区若没有进度，latest 策略的消费组会跳过分到该分区之前的消息
+// FillPartitions 使删除 Topic 时保留的进度适用于即将重建的 Topic，在写入 Topic 之前调用。
+//
+//   - 名称统一为新的写法：可能与原来只差大小写、重音或尾部空格，数据库视为同一行，代码中却对应不上，消费者会一直当作没有进度
+//   - 补全各分区的进度：否则 latest 策略的消费组会跳过新增分区中、分到该分区之前的消息
 func FillPartitions(db *gorm.DB, topicName string, partitionCount uint) error {
+	table := ProgressPO{}.TableName()
+	// 表很小时优化器可能不用索引，sql_safe_updates 会拒绝执行
+	if err := db.Exec("UPDATE /*+ SET_VAR(sql_safe_updates = 0) */ "+table+" SET `topic` = ? WHERE `topic` = ?", topicName, topicName).Error; err != nil {
+		return err
+	}
 	var groups []string
 	if err := db.Model(&ProgressPO{}).Where("`topic` = ?", topicName).Distinct("group_id").Order("group_id").Pluck("group_id", &groups).Error; err != nil {
 		return err
 	}
-	now := time.Now()
 	for _, group := range groups {
-		rows := make([]ProgressPO, partitionCount)
-		for i := range rows {
-			rows[i] = ProgressPO{GroupID: group, Topic: topicName, Partition: uint(i), SubscriptionRegisteredAt: now, UpdatedAt: now}
-		}
-		if err := db.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(rows, 1000).Error; err != nil {
-			return err
+		for partitions := range slices.Chunk(lo.Range(int(partitionCount)), 1000) {
+			// 消费组可能刚被删除，不能重新写入它的进度
+			err := db.Exec("INSERT IGNORE INTO "+table+" (`group_id`, `topic`, `partition`, `subscription_start_watermark`, `generation_id`)"+
+				" SELECT ?, ?, n, 0, 0 FROM JSON_TABLE(?, '$[*]' COLUMNS (n INT UNSIGNED PATH '$')) AS partitions"+
+				" WHERE EXISTS (SELECT 1 FROM "+table+" WHERE `group_id` = ? AND `topic` = ?)",
+				group, topicName, datatypes.NewJSONSlice(partitions), group, topicName).Error
+			if err != nil {
+				return err
+			}
 		}
 	}
 	return nil

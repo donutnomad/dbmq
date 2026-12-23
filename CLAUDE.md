@@ -190,7 +190,7 @@ internal/query/
 
 **清空消息**
 - 须停止所有服务，并同时清空 `mq_messages` 和 `mq_message_batches`，不要清空 `mq_message_sequence`。只清空消息表时，自增 ID 从头开始，旧批次会指向新消息：同一分区的新消息会重复投递，也可能随旧批次提前清理（拉取与清理会核对 Topic 和分区，不会影响到其他分区）
-- 只清空个别 Topic 时，用 `AdminClient.DeleteTopics` 删除后重建，在线消费组的消费位置仍然有效，重建时可以改变分区数（创建时由 `consumerprogressrepo.FillPartitions` 补全新增分区的进度）
+- 只清空个别 Topic 时，用 `AdminClient.DeleteTopics` 删除后重建，在线消费组的消费位置仍然有效，重建时可以改变分区数，名称也可以只差大小写、重音或尾部空格（创建时由 `consumerprogressrepo.FillPartitions` 统一名称并补全新增分区的进度）
 
 **修改 Topic**
 - 分区数创建后不能修改；只能通过 SQL 修改 `mq_topics` 的 `configs`，如将保留时间改为 1 天（单位毫秒）：`UPDATE mq_topics SET configs = JSON_SET(configs, '$.retention_ms', 86400000) WHERE topic_name = 'x'`
@@ -199,7 +199,8 @@ internal/query/
 
 **数据库连接**（`internal/interfaces/session.go`）
 - 在使用方的事务中写入须用 `messagerepo.atomically`，不要用 gorm 的嵌套事务：ctx 到期后它不会回滚到保存点，也不报错，会留下没有批次的消息
-- 所有入口（Producer、Consumer、Coordinator、AdminClient、API）都用 `interfaces.Plain` 处理使用方的 DB，屏蔽其 `PrepareStmt`（语句缓存随发送量增长）、`CreateBatchSize`（破坏批内 ID 的推算）、`DisableNestedTransaction`（重试前无法撤销失败的写入）配置，并设置 `SkipDefaultTransaction`：gorm 默认把单条写入包在事务中，执行后、提交前主机断电会遗留行锁 8 小时，使整个消费组停止消费
+- 所有入口（Producer、Consumer、Coordinator、AdminClient、API）都用 `interfaces.Plain` 处理使用方的 DB：只借用其连接池（或事务）、日志、ctx 与超时，SQL 由本库自己的 gorm 实例生成。**不要改为复制使用方的实例**：`PrepareStmt`（语句缓存随发送量增长）、`CreateBatchSize` 与填充 ID 的回调（破坏批内 ID 的推算）、`NamingStrategy`、读写分离与分表插件都会影响正确性，gorm 钩子中的 `tx` 还带有正在执行的语句，会被再次执行。因此使用方注册的 gorm 插件（监控、追踪等）对本库的 SQL 不起作用
+- 该实例设置了 `SkipDefaultTransaction`：gorm 默认把单条写入包在事务中，执行后、提交前主机断电会遗留行锁 8 小时，使整个消费组停止消费
 - 以上入口开启的事务由 `txPool` 实现，**不要改用 `sql.Tx`**：
   - 主机失联时，事务在约 15 秒后结束，否则会保留到 `wait_timeout`（默认 8 小时）：锁使其他实例等待，快照使整个数据库停止 purge；只写入了消息的事务也会使消息表的 DDL 一直等待，其后的所有读写随之排队，收发全部停摆
   - 提交与回滚受 ctx 限制，否则连接静默时 Leader 会一直挂起，却仍在续约，没有实例接管
@@ -285,7 +286,7 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 
 在使用方的事务中发送时，通知早于提交，因此改发内容为 `uncommitted` 的通知，不参与合并；消费者收到后会在 5 秒内反复检查，提交更晚的消息要等到 `timeout`。
 
-消费者的订阅由后台 goroutine 维护（`notifier.go`），**主循环中不能有访问 Redis 的阻塞操作**，否则 Redis 失联时会耽误心跳。连接空闲 3 秒后主动探测，无应答则重连：go-redis 的 `PubSub.Channel` 在对端断电时不会重连，**不要改用它**。
+消费者的订阅由后台 goroutine 维护（`notifier.go`），**主循环中不能有访问 Redis 的阻塞操作**，否则 Redis 失联时会耽误心跳。连接空闲 3 秒后主动探测，无应答则重连：go-redis 的 `PubSub.Channel` 在对端断电时不会重连，**不要改用它**。订阅未生效时（Redis 宕机、没有订阅权限）记录一次警告，Poll 改为每 5 秒检查一次。
 
 通知使用普通的 `PUBLISH`/`SUBSCRIBE`，单机、Sentinel、Cluster 行为一致。**不要改用 `SPUBLISH`/`SSUBSCRIBE`**：一个消费者的多个分区位于不同 slot，而一条连接只能订阅同一节点上的分片频道。
 
@@ -360,7 +361,8 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 - `HeartbeatTimeout`: 心跳超时时间
 - `RebalanceInterval`: 重新均衡检查间隔
 - `RetentionCheckInterval`: 消息清理间隔
-- `HeartbeatRetentionAge`: 心跳记录保留期（默认7天）
+- `DefaultRetentionAge`: Topic 未配置保留时间时的消息保留时间（默认7天，负数为永久保留）
+- `HeartbeatRetentionAge`: 心跳记录保留期（默认7天，负数为永久保留，不短于 `HeartbeatTimeout`）
 - `SequenceInterval`: Leader 编号器的空闲检查间隔（默认20ms），即消息从提交到可消费的附加延迟
 
 ## 部署注意事项

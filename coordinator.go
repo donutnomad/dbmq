@@ -2,6 +2,7 @@ package dbmq
 
 import (
 	"context"
+	"math"
 	"time"
 
 	leader "github.com/donutnomad/dbleader"
@@ -31,22 +32,24 @@ type CoordinatorConfig struct {
 	RebalanceInterval      time.Duration // 重新均衡检查间隔
 	RebalanceTimeout       time.Duration // 重新均衡操作的上下文超时时间
 	RetentionCheckInterval time.Duration // 消息保留清理检查间隔
-	DefaultRetentionAge    time.Duration // 没有特定保留策略的Topic的默认保留时间
-	HeartbeatRetentionAge  time.Duration // 消费者心跳记录保留时长,超过此时长的心跳记录会被清理
+	DefaultRetentionAge    time.Duration // 没有特定保留策略的Topic的默认保留时间，默认 7 天，负数为永久保留
+	HeartbeatRetentionAge  time.Duration // 消费者心跳记录保留时长,超过此时长的心跳记录会被清理，默认 7 天，负数为永久保留，不短于 HeartbeatTimeout
 	SequenceInterval       time.Duration // Leader 编号消息的空闲检查间隔，决定消息从提交到可消费的附加延迟，默认 20ms
 }
 
 func (cfg *CoordinatorConfig) validate() {
-	if cfg.RebalanceInterval == 0 { // 重平衡间隔
+	if cfg.RebalanceInterval <= 0 { // 重平衡间隔
 		cfg.RebalanceInterval = 10 * time.Second
 	}
-	if cfg.HeartbeatTimeout == 0 { // 消费心跳时间
+	if cfg.HeartbeatTimeout <= 0 { // 消费心跳时间
 		cfg.HeartbeatTimeout = 30 * time.Second
 	}
 	if cfg.DefaultRetentionAge == 0 { // 消息保留: 默认7天保留期
 		cfg.DefaultRetentionAge = 7 * 24 * time.Hour
+	} else if cfg.DefaultRetentionAge < 0 {
+		cfg.DefaultRetentionAge = math.MaxInt64
 	}
-	if cfg.RetentionCheckInterval == 0 { // 消息保留: 默认每小时检查一次
+	if cfg.RetentionCheckInterval <= 0 { // 消息保留: 默认每小时检查一次
 		cfg.RetentionCheckInterval = 1 * time.Hour
 	}
 	if cfg.RebalanceTimeout <= 0 {
@@ -57,7 +60,11 @@ func (cfg *CoordinatorConfig) validate() {
 	}
 	if cfg.HeartbeatRetentionAge == 0 { // 心跳记录保留: 默认7天
 		cfg.HeartbeatRetentionAge = 7 * 24 * time.Hour
+	} else if cfg.HeartbeatRetentionAge < 0 {
+		cfg.HeartbeatRetentionAge = math.MaxInt64
 	}
+	// 不能删除在线消费者的心跳：清理消息时会当作没有消费者，删除它们尚未消费的消息
+	cfg.HeartbeatRetentionAge = max(cfg.HeartbeatRetentionAge, cfg.HeartbeatTimeout)
 }
 
 // Coordinator 处理重平衡、消息清理和消息编号

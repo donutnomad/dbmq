@@ -265,6 +265,30 @@ func TestNotification_RedisDownWhileIdle(t *testing.T) {
 	}
 }
 
+// Redis 账号没有订阅权限时收不到通知，但能重置合并状态：须定期检查，而不是一直等满 timeout。
+func TestNotification_SubscribeDenied(t *testing.T) {
+	t.Parallel()
+	addr := os.Getenv(envRedisAddr)
+	if addr == "" {
+		t.Skipf("%s 未设置", envRedisAddr)
+	}
+	admin := redis.NewClient(&redis.Options{Addr: addr})
+	t.Cleanup(func() { _ = admin.Close() })
+	user := fmt.Sprintf("regression-%d", time.Now().UnixNano())
+	require.NoError(t, admin.ACLSetUser(bg, user, "on", ">p", "~*", "+@all", "-subscribe", "resetchannels").Err())
+	t.Cleanup(func() { admin.ACLDelUser(bg, user) })
+	db := newDB(t)
+	createTopic(t, db, user, 1, nil)
+	c, _ := startNotified(t, db, redis.NewClient(&redis.Options{Addr: addr, Username: user, Password: "p"}), user)
+	waitReady(t, c)
+	time.AfterFunc(time.Second, func() { send(t, newProducer(t, db), user, 1) })
+	start := time.Now()
+	ms, err := c.Poll(bg, 30*time.Second)
+	require.NoError(t, err)
+	assert.Len(t, ms, 1)
+	assert.Less(t, time.Since(start), 10*time.Second)
+}
+
 // 发送后立即退出的进程可以用 Flush 等待通知发出。Redis 无应答时须按 ctx 的期限返回。
 func TestProducer_Flush(t *testing.T) {
 	t.Parallel()

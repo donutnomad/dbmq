@@ -4,18 +4,24 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 )
 
-// Plain 返回不受使用方 gorm 配置影响的连接，用于所有进入本库的 DB：
-//   - PrepareStmt：本库的批量语句形状多变，按 SQL 文本缓存会使客户端内存和服务端预处理语句持续增长，故绕过该缓存
+// Plain 返回不受使用方 gorm 配置影响的连接，用于所有进入本库的 DB。
+//
+// 只借用使用方的连接池（或事务）、日志、ctx 与超时，SQL 由本库自己的 gorm 实例生成，使用方的以下配置都不起作用：
+//   - PrepareStmt：本库的批量语句形状多变，按 SQL 文本缓存会使客户端内存和服务端预处理语句持续增长
 //   - CreateBatchSize：gorm 会把一条 INSERT 拆成多条，使批内自增 ID 不再等间隔（见 messagerepo.CreateBatch）
 //   - DisableNestedTransaction：在使用方的事务中写入时，需要用保存点撤销失败的写入再重试
-//   - SkipDefaultTransaction：gorm 默认把单条写入包在事务中，执行后、提交前主机断电会遗留行锁直到 wait_timeout；
-//     例如 Leader 清理心跳时断电，会使某个消费者的心跳无法写入，其消费组再也无法重新均衡
+//   - NamingStrategy：未标注列名的字段会对应不上
+//   - 插件与回调：读写分离插件把查询发到从库会使消费者越过尚未同步的消息，填充 ID 的回调会破坏批内 ID 的推算，
+//     分表插件不支持本库的部分语句。代价是 gorm 的监控、追踪插件看不到本库的 SQL
+//   - 残留的 Statement：在 gorm 钩子中得到的 tx 带有正在执行的语句，直接使用会再次执行它
 //
 // 用返回的连接开启的事务，在主机断电后约 15 秒释放锁与快照，其提交与回滚也受 ctx 限制，见 txPool
 func Plain(db DB) DB {
@@ -39,33 +45,47 @@ func (d plainDB) WithContext(ctx context.Context) *gorm.DB {
 	return plainSession(d.base.WithContext(ctx))
 }
 
-func plainSession(db *gorm.DB) *gorm.DB {
-	db = db.WithContext(db.Statement.Context) // 复制 Config 与 Statement，不影响使用方的实例
-	db.Config.CreateBatchSize = 0
-	db.Config.DisableNestedTransaction = false
-	db.Config.SkipDefaultTransaction = true
-	switch pool := db.Statement.ConnPool.(type) {
+func plainSession(user *gorm.DB) *gorm.DB {
+	pool := user.Statement.ConnPool
+	switch p := pool.(type) {
 	case *gorm.PreparedStmtDB:
-		setPool(db, pool.ConnPool)
+		pool = p.ConnPool
 	case *gorm.PreparedStmtTX:
-		setPool(db, pool.Tx)
+		pool = p.Tx
 	}
-	if pool, ok := db.Statement.ConnPool.(*sql.DB); ok {
-		setPool(db, txPool{pool})
+	if p, ok := pool.(*sql.DB); ok {
+		pool = txPool{p}
 	}
+	db := own().Session(&gorm.Session{NewDB: true, Context: user.Statement.Context, Logger: user.Logger, DryRun: user.DryRun})
+	db.Error = user.Error
+	db.Config.DefaultContextTimeout = user.DefaultContextTimeout
+	db.Config.DefaultTransactionTimeout = user.DefaultTransactionTimeout
+	db.Config.ConnPool = pool
+	db.Statement.ConnPool = pool
 	return db
 }
+
+// own 返回本库自己的 gorm 实例，不能直接使用：它没有连接。各处共用一个，使解析过的表结构得以复用。
+//
+// SkipDefaultTransaction：gorm 默认把单条写入包在事务中，执行后、提交前主机断电会遗留行锁直到 wait_timeout；
+// 例如 Leader 清理心跳时断电，会使某个消费者的心跳无法写入，其消费组再也无法重新均衡
+var own = sync.OnceValue(func() *gorm.DB {
+	db, err := gorm.Open(
+		mysql.New(mysql.Config{Conn: noPool{}, SkipInitializeWithVersion: true}), // 默认即为 MySQL 8.0 的特性
+		&gorm.Config{SkipDefaultTransaction: true, DisableAutomaticPing: true},
+	)
+	if err != nil {
+		panic(err) // 没有建立连接，不会失败
+	}
+	return db
+})
+
+type noPool struct{ gorm.ConnPool }
 
 // InTransaction 判断 db 是否在使用方的事务中
 func InTransaction(db *gorm.DB) bool {
 	_, ok := db.Statement.ConnPool.(gorm.TxCommitter)
 	return ok
-}
-
-func setPool(db *gorm.DB, pool gorm.ConnPool) {
-	db.Config.PrepareStmt = false
-	db.Config.ConnPool = pool
-	db.Statement.ConnPool = pool
 }
 
 // txPool 开启的事务与 sql.Tx 有两点不同：
