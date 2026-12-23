@@ -8,7 +8,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/interfaces"
@@ -29,7 +28,7 @@ type TopicQuery interface {
 	GetTopicMetrics(ctx context.Context, topicName string) (*TopicMetrics, error)
 	// GetAllTopicsMetrics 获取所有 Topic 监控指标
 	GetAllTopicsMetrics(ctx context.Context) ([]TopicMetrics, error)
-	// GetAllTopicPartitionStats 获取所有 Topic 的分区统计
+	// GetAllTopicPartitionStats 获取所有 Topic 的分区统计，键为小写的 Topic 名
 	GetAllTopicPartitionStats(ctx context.Context) (map[string][]PartitionStats, error)
 }
 
@@ -38,9 +37,7 @@ type topicQueryMySQL struct {
 	db interfaces.DB
 
 	// 各 Topic 统计的缓存，键为小写的 Topic 名，见 topicTotals
-	totalsMu     sync.Mutex
-	totals       map[string]TopicStats
-	totalsExpire time.Time
+	totals cached[map[string]TopicStats]
 }
 
 // NewTopicQuery 创建 Topic 查询实例
@@ -208,29 +205,24 @@ func (q *topicQueryMySQL) GetAllTopicsMetrics(ctx context.Context) ([]TopicMetri
 }
 
 // topicTotals 返回各 Topic 的消息总数与大小（不含分区明细），键为小写的 Topic 名。
-// 需要扫描整个批次表，而仪表板每隔几秒刷新一次，因此缓存结果，使其最多占用约 2% 的时间
+// 需要扫描整个批次表，而仪表板每隔几秒刷新一次，因此缓存结果
 func (q *topicQueryMySQL) topicTotals(ctx context.Context) (map[string]TopicStats, error) {
-	q.totalsMu.Lock()
-	defer q.totalsMu.Unlock()
-	if time.Now().Before(q.totalsExpire) {
-		return q.totals, nil
-	}
-	start := time.Now()
-	batches, err := loadBatchStats(q.db.WithContext(ctx), "")
-	if err != nil {
-		return nil, err
-	}
-	totals := make(map[string]TopicStats)
-	for _, row := range batches.exact {
-		name := strings.ToLower(row.Topic)
-		t := totals[name]
-		t.TotalMessages += row.MessageCount
-		t.TotalSize += row.SizeBytes
-		t.LatestOffset = max(t.LatestOffset, row.LastSeq)
-		totals[name] = t
-	}
-	q.totals, q.totalsExpire = totals, time.Now().Add(50*time.Since(start))
-	return totals, nil
+	return q.totals.get(50, time.Minute, func() (map[string]TopicStats, error) {
+		batches, err := loadBatchStats(q.db.WithContext(ctx), "")
+		if err != nil {
+			return nil, err
+		}
+		totals := make(map[string]TopicStats)
+		for _, row := range batches.exact {
+			name := strings.ToLower(row.Topic)
+			t := totals[name]
+			t.TotalMessages += row.MessageCount
+			t.TotalSize += row.SizeBytes
+			t.LatestOffset = max(t.LatestOffset, row.LastSeq)
+			totals[name] = t
+		}
+		return totals, nil
+	})
 }
 
 func (q *topicQueryMySQL) GetAllTopicPartitionStats(ctx context.Context) (map[string][]PartitionStats, error) {
@@ -244,7 +236,8 @@ func (q *topicQueryMySQL) GetAllTopicPartitionStats(ctx context.Context) (map[st
 	}
 	statsByTopic := make(map[string][]PartitionStats)
 	for key, row := range batches.exact {
-		statsByTopic[row.Topic] = append(statsByTopic[row.Topic], row.partitionStats(times[key]))
+		name := strings.ToLower(row.Topic)
+		statsByTopic[name] = append(statsByTopic[name], row.partitionStats(times[key]))
 	}
 	for _, partitions := range statsByTopic {
 		slices.SortFunc(partitions, func(a, b PartitionStats) int { return cmp.Compare(a.Partition, b.Partition) })

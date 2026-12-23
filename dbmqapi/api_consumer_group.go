@@ -2,7 +2,6 @@ package dbmqapi
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/query"
@@ -149,13 +148,22 @@ func (a *consumerGroupAPI) TriggerRebalance(ctx context.Context, groupId string)
 	}, nil
 }
 
-func (a *consumerGroupAPI) Delete(ctx context.Context, groupId string) (MessageResp, error) {
-	activeMembers, err := a.deps.HeartbeatRepo.FindActive(ctx, groupId, defaultHeartbeatTimeout)
+// checkInactive 消费组在线时报错。在线消费组的进度被删除后，下次重新均衡会按消费策略重新确定位置：
+// latest 会跳过全部积压，earliest 会从头重新投递
+func (a *consumerGroupAPI) checkInactive(ctx context.Context, groupId string) error {
+	members, err := a.deps.HeartbeatRepo.FindActive(ctx, groupId, defaultHeartbeatTimeout)
 	if err != nil {
-		return MessageResp{}, err
+		return err
 	}
-	if len(activeMembers) > 0 {
-		return MessageResp{}, conflict("active consumer group cannot be deleted")
+	if len(members) > 0 {
+		return conflict("consumer group %s has %d active consumers, stop them first", groupId, len(members))
+	}
+	return nil
+}
+
+func (a *consumerGroupAPI) Delete(ctx context.Context, groupId string) (MessageResp, error) {
+	if err := a.checkInactive(ctx, groupId); err != nil {
+		return MessageResp{}, err
 	}
 
 	if err := a.deps.ConsumerGroupRepo.Delete(ctx, groupId); err != nil {
@@ -221,6 +229,10 @@ func (a *consumerGroupAPI) DeleteStaleProgress(ctx context.Context, groupId stri
 		staleDays = defaultStaleDays
 	}
 
+	if err := a.checkInactive(ctx, groupId); err != nil {
+		return MessageResp{}, err
+	}
+
 	// 二次校验：使用相同 staleDays 重新查询，确认 (group, topic, partition) 当前仍 stale，避免误删。
 	items, err := a.deps.ConsumerQuery.GetStaleProgress(ctx, staleDays)
 	if err != nil {
@@ -235,7 +247,7 @@ func (a *consumerGroupAPI) DeleteStaleProgress(ctx context.Context, groupId stri
 		}
 	}
 	if !matched {
-		return MessageResp{}, fmt.Errorf("progress (group=%s, topic=%s, partition=%d) is no longer stale under staleDays=%d", groupId, req.Topic, req.Partition, staleDays)
+		return MessageResp{}, conflict("progress (group=%s, topic=%s, partition=%d) is no longer stale under staleDays=%d", groupId, req.Topic, req.Partition, staleDays)
 	}
 
 	if err := a.deps.ProgressRepo.DeleteByGroupTopicPartition(ctx, groupId, req.Topic, req.Partition); err != nil {
@@ -246,6 +258,10 @@ func (a *consumerGroupAPI) DeleteStaleProgress(ctx context.Context, groupId stri
 }
 
 func (a *consumerGroupAPI) DeleteDetachedProgress(ctx context.Context, groupId string, req DeleteDetachedProgressReq) (MessageResp, error) {
+	if err := a.checkInactive(ctx, groupId); err != nil {
+		return MessageResp{}, err
+	}
+
 	// 二次校验：重新查询 detached 列表，确认 (group, topic, partition) 当前仍是 detached，避免误删。
 	items, err := a.deps.ConsumerQuery.GetDetachedProgress(ctx)
 	if err != nil {
@@ -260,7 +276,7 @@ func (a *consumerGroupAPI) DeleteDetachedProgress(ctx context.Context, groupId s
 		}
 	}
 	if !matched {
-		return MessageResp{}, fmt.Errorf("progress (group=%s, topic=%s, partition=%d) is not detached", groupId, req.Topic, req.Partition)
+		return MessageResp{}, conflict("progress (group=%s, topic=%s, partition=%d) is not detached", groupId, req.Topic, req.Partition)
 	}
 
 	if err := a.deps.ProgressRepo.DeleteByGroupTopicPartition(ctx, groupId, req.Topic, req.Partition); err != nil {

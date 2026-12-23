@@ -55,6 +55,17 @@ type ErrTopicAlreadyExists struct {
 func (e *ErrTopicAlreadyExists) Error() string {
 	return fmt.Sprintf("topic '%s' already exists", e.TopicName)
 }
+
 func (e *ErrUnknownTopicOrPartition) Error() string {
+	if e.Partition == 0 { // 目前只用于 Topic 不存在
+		return fmt.Sprintf("unknown topic or partition: %s", e.Topic)
+	}
 	return fmt.Sprintf("unknown topic or partition: %s-%d", e.Topic, e.Partition)
 }
+
+// ErrInvalidTopic 创建 Topic 的参数不合法
+type ErrInvalidTopic struct {
+	Reason string
+}
+
+func (e *ErrInvalidTopic) Error() string { return e.Reason }

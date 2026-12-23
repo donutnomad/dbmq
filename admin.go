@@ -13,7 +13,6 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
-	mysqldriver "github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
 )
 
@@ -220,20 +219,20 @@ type TopicDescription struct {
 // validateTopicRequest 验证Topic创建请求
 func (ac *AdminClient) validateTopicRequest(req NewTopicRequest) error {
 	if req.Name == "" {
-		return fmt.Errorf("topic name cannot be empty")
+		return &ErrInvalidTopic{"topic name cannot be empty"}
 	}
 
 	if req.NumPartitions <= 0 {
-		return fmt.Errorf("number of partitions must be positive, got %d", req.NumPartitions)
+		return &ErrInvalidTopic{fmt.Sprintf("number of partitions must be positive, got %d", req.NumPartitions)}
 	}
 
 	// 验证Topic名称格式（模仿Kafka的验证规则）
 	if len(req.Name) > 255 {
-		return fmt.Errorf("topic name is too long, max length is 255 characters")
+		return &ErrInvalidTopic{"topic name is too long, max length is 255 bytes"}
 	}
 
 	if req.Config != nil && req.Config.CleanupPolicy != "" && req.Config.CleanupPolicy != "delete" {
-		return fmt.Errorf("unsupported cleanup policy %q, only \"delete\" is supported", req.Config.CleanupPolicy)
+		return &ErrInvalidTopic{fmt.Sprintf("unsupported cleanup policy %q, only \"delete\" is supported", req.Config.CleanupPolicy)}
 	}
 
 	// 检查Topic是否已存在
@@ -266,16 +265,10 @@ func (ac *AdminClient) createTopicInDB(ctx context.Context, req NewTopicRequest)
 	}
 	if err := ac.db.WithContext(ctx).Create(topic).Error; err != nil {
 		// 存在性检查之后，可能已有其他实例抢先创建
-		if isDuplicateKey(err) {
+		if interfaces.IsDuplicateKey(err) {
 			return &ErrTopicAlreadyExists{TopicName: req.Name}
 		}
 		return fmt.Errorf("failed to create topic '%s': %w", req.Name, err)
 	}
 	return nil
-}
-
-// isDuplicateKey 判断是否为主键或唯一键冲突；gorm 开启 TranslateError 时返回的是 gorm.ErrDuplicatedKey
-func isDuplicateKey(err error) bool {
-	var mysqlErr *mysqldriver.MySQLError
-	return errors.Is(err, gorm.ErrDuplicatedKey) || errors.As(err, &mysqlErr) && mysqlErr.Number == 1062
 }

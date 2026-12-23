@@ -4,8 +4,12 @@ package regression
 
 import (
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -73,6 +77,25 @@ func TestAPI_InvalidInput(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, call("POST", "/consumer-groups/missing/rebalance", "", nil))
 	assert.EqualValues(t, 0, countRows(t, db, "mq_consumer_group_generations"), "不存在的消费组不能被新建")
 	assert.EqualValues(t, 1, countRows(t, db, "mq_manual_partition_assignments"))
+
+	long := strings.Repeat("x", 300)
+	for _, c := range []struct {
+		status             int
+		method, path, body string
+	}{
+		{http.StatusConflict, "POST", "/topics", `{"name":"T","numPartitions":1}`},
+		{http.StatusBadRequest, "POST", "/topics", `{"name":"` + long + `","numPartitions":1}`},
+		{http.StatusBadRequest, "POST", "/topics", `{"name":"a","numPartitions":4294967296}`},
+		{http.StatusNotFound, "DELETE", "/topics/missing", ""},
+		{http.StatusConflict, "POST", "/manual-assignments", `{"group_id":"g","consumer_id_pattern":"*","topic":"t","partition":0}`},
+		{http.StatusBadRequest, "POST", "/manual-assignments", `{"group_id":"` + long + `","consumer_id_pattern":"*","topic":"t","partition":0}`},
+		{http.StatusBadRequest, "POST", "/manual-assignments", `{"group_id":"g","consumer_id_pattern":"*","topic":"t","partition":4294967296}`},
+		{http.StatusConflict, "DELETE", "/consumer-groups/g/stale-progress", `{"topic":"t","partition":0}`},
+		{http.StatusConflict, "DELETE", "/consumer-groups/g/detached-progress", `{"topic":"t","partition":0}`},
+		{http.StatusBadRequest, "GET", "/topics/t/messages?from_time=9999-12-31T23:59:59Z", ""},
+	} {
+		assert.Equal(t, c.status, call(c.method, c.path, c.body, nil), "%s %.60s %.80s", c.method, c.path, c.body)
+	}
 
 	require.Equal(t, http.StatusOK, call("POST", "/topics", `{"name":"r","numPartitions":1,"config":{"retention_hours":5}}`, nil))
 	desc, err := dbmq.NewAdminClient(db).DescribeTopics(bg, []string{"r"})
@@ -161,6 +184,122 @@ func TestAPI_StaleProgressLag(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, stale, 1)
 	assert.EqualValues(t, 3, stale[0].LagCount)
+}
+
+// 在线消费组的进度不能删除：下次重新均衡时，latest 策略会跳过全部积压，earliest 策略会从头重新投递。
+func TestAPI_DeleteProgressOnline(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	call := newAPI(t, db)
+	createTopic(t, db, "t", 1, nil)
+	p := newProducer(t, db)
+	send(t, p, "t", 1)
+	assignAll(t, db)
+	first := seqsOf(t, db, "t", 0)[0]
+	backdate(t, db, 30)
+	send(t, p, "t", 3)
+	assignAll(t, db)
+	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_generations (group_id, generation_id) VALUES ('g', 1)").Error)
+	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_progress (group_id, topic, `partition`, last_consumed_seq, generation_id) VALUES ('g', 't', 0, ?, 1)", first).Error)
+	require.NoError(t, heartbeatrepo.New(db).Upsert(bg, "g", "c", []string{"t"}))
+
+	const body = `{"topic":"t","partition":0}`
+	assert.Equal(t, http.StatusConflict, call("DELETE", "/consumer-groups/G/stale-progress", body, nil))
+	assert.EqualValues(t, 1, countRows(t, db, "mq_consumer_group_progress"))
+
+	require.NoError(t, db.Exec("UPDATE mq_consumer_heartbeats SET last_heartbeat = NOW(3) - INTERVAL 5 MINUTE").Error)
+	assert.Equal(t, http.StatusOK, call("DELETE", "/consumer-groups/g/stale-progress", body, nil), "离线后可以删除")
+	assert.EqualValues(t, 0, countRows(t, db, "mq_consumer_group_progress"))
+}
+
+// 同一 Topic、消费组在各表中的大小写可能不同，统计须合并。
+func TestAPI_NamesCaseInsensitive(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	call := newAPI(t, db)
+	createTopic(t, db, "Orders", 2, nil)
+	send(t, newProducer(t, db), "orders", 6)
+	assignAll(t, db)
+	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_progress (group_id, topic, `partition`, last_consumed_seq, generation_id) VALUES ('G', 'orders', 0, 0, 1), ('g', 'Orders', 1, 0, 1)").Error)
+
+	var topics []dbmqapi.TopicResp
+	call("GET", "/topics?includePartitionStats=true", "", &topics)
+	require.Len(t, topics, 1)
+	assert.EqualValues(t, 6, topics[0].PartitionStats[0].MessageCount+topics[0].PartitionStats[1].MessageCount)
+
+	var groups []dbmqapi.ConsumerGroupResp
+	call("GET", "/topics/orders/consumer-groups", "", &groups)
+	require.Len(t, groups, 1)
+	assert.EqualValues(t, 6, groups[0].TotalLag)
+}
+
+// 搜索内容中的 LIKE 通配符与反斜杠须按原样匹配。
+func TestAPI_SearchLiteral(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	call := newAPI(t, db)
+	createTopic(t, db, "t", 1, nil)
+	p := newProducer(t, db)
+	for _, body := range []string{`"100%"`, `"a_b!"`, `"C:\\dir"`, `"plain"`} {
+		_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(body)})
+		require.NoError(t, err)
+	}
+	for search, want := range map[string]int64{"%": 1, "_": 1, "b!": 1, `C:\\dir`: 1, `\`: 1, "a%b": 0, "plain": 1, "": 4} {
+		var page dbmqapi.TopicMessagesResp
+		call("GET", "/topics/t/messages?search="+url.QueryEscape(search), "", &page)
+		assert.Equal(t, want, page.Total, search)
+	}
+}
+
+// 删除耗时超过 WriteTimeout（30 秒）时，请求方仍须得到结果。
+func TestAPI_DeleteTopicSlow(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	port := freePort(t)
+	server, err := dbmqapi.NewServer(dbmqapi.ServerConfig{DB: db, Host: "127.0.0.1", Port: port})
+	require.NoError(t, err)
+	go func() { _ = server.Start() }()
+	t.Cleanup(func() { _ = server.Stop(bg) })
+	base := fmt.Sprintf("http://127.0.0.1:%d/dbmq/api/v1", port)
+	require.Eventually(t, func() bool {
+		resp, err := http.Get(base + "/topics")
+		return err == nil && resp.Body.Close() == nil
+	}, 10*time.Second, 20*time.Millisecond)
+
+	tx := db.Begin() // 以行锁模拟耗时很长的删除
+	require.NoError(t, tx.Exec("SELECT * FROM mq_topics FOR UPDATE").Error)
+	time.AfterFunc(33*time.Second, func() { tx.Rollback() })
+	req, err := http.NewRequest("DELETE", base+"/topics/t", nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.EqualValues(t, 0, countRows(t, db, "mq_topics"))
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// 挂载到带前缀的路由组时，静态资源须能访问。
+func TestAPI_DashboardOnRouterGroup(t *testing.T) {
+	t.Parallel()
+	engine := gin.New()
+	dbmqapi.RegisterAPIs(engine.Group("/console"), "/dbmq/ui", "/dbmq/api", "", newDB(t))
+	get := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		return rec
+	}
+	script := regexp.MustCompile(`src="([^"]+\.js)"`).FindStringSubmatch(get(uiPath + "/").Body.String())
+	require.NotNil(t, script)
+	assert.Contains(t, get(script[1]).Header().Get("Content-Type"), "javascript")
 }
 
 // 前端页面刷新、带尾斜杠的地址须直接返回页面，不得重定向循环；默认配置下前端请求的接口地址可用。

@@ -3,6 +3,7 @@ package query
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
@@ -29,6 +30,9 @@ func NewMessageQuery(db interfaces.DB) MessageQuery {
 	return &messageQueryMySQL{db: db}
 }
 
+// likeEscaper 转义 LIKE 的通配符。不用默认的反斜杠：sql_mode 含 NO_BACKSLASH_ESCAPES 时无效
+var likeEscaper = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+
 // Search 搜索消息
 func (q *messageQueryMySQL) Search(ctx context.Context, req MessageSearchRequest) (*MessageSearchResult, error) {
 	limit := req.Limit
@@ -50,7 +54,8 @@ func (q *messageQueryMySQL) Search(ctx context.Context, req MessageSearchRequest
 	}
 
 	if req.Search != "" {
-		query = query.Where("(message_key LIKE ? OR `payload` LIKE ?)", "%"+req.Search+"%", "%"+req.Search+"%")
+		pattern := "%" + likeEscaper.Replace(req.Search) + "%"
+		query = query.Where("(message_key LIKE ? ESCAPE '!' OR `payload` LIKE ? ESCAPE '!')", pattern, pattern)
 	}
 
 	// 按关键字搜索需要读取全部消息体。限制时长：客户端断开后，数据库仍会继续执行。

@@ -39,6 +39,15 @@ apiClient.interceptors.request.use((config) => {
   return config;
 });
 
+// 响应拦截器：非 2xx 时 axios 直接抛出 "Request failed with status code xxx"，改为显示后端返回的原因
+apiClient.interceptors.response.use(undefined, (err) => {
+  const message = err?.response?.data?.error;
+  if (typeof message === 'string' && message) {
+    err.message = message;
+  }
+  return Promise.reject(err);
+});
+
 // API客户端类
 export class DBMQAPIClient {
   // 获取仪表板数据
@@ -81,7 +90,8 @@ export class DBMQAPIClient {
 
   // 删除Topic
   static async deleteTopic(topicName: string): Promise<void> {
-    const response = await apiClient.delete<APIResponse>(`/topics/${encodeURIComponent(topicName)}`);
+    // 消息很多时需要数分钟，不设超时
+    const response = await apiClient.delete<APIResponse>(`/topics/${encodeURIComponent(topicName)}`, { timeout: 0 });
     if (!response.data.success) {
       throw new Error(response.data.error || 'Failed to delete topic');
     }

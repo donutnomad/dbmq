@@ -109,7 +109,7 @@ func parseTime(name, value string) (*time.Time, error) {
 		return nil, nil
 	}
 	t, err := time.Parse(time.RFC3339, value)
-	if err != nil {
+	if err != nil || t.Year() <= 1 || t.Year() >= 9999 { // 转换时区后可能超出数据库支持的年份
 		return nil, badRequest("%s must be an RFC3339 time: %q", name, value)
 	}
 	return &t, nil

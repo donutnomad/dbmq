@@ -150,7 +150,7 @@ function TopicDetailContent() {
 
   const handleDeleteTopic = useCallback(async () => {
     if (hasSubscribers || deletingTopic) return;
-    if (!confirm(`确定要删除 Topic ${topicName} 吗？`)) return;
+    if (!confirm(`确定要删除 Topic ${topicName} 吗？全部消息会一起删除；消息很多时需要数分钟，中断后可再次删除。`)) return;
 
     setDeletingTopic(true);
     try {

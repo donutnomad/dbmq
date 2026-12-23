@@ -3,7 +3,9 @@ package dbmqapi
 import (
 	"io/fs"
 	"net/http"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/gin-gonic/gin"
@@ -42,7 +44,7 @@ func registerAPIs(routes gin.IRouter, dashboardPath string, apiPaths []string, a
 	if dashPath == "" {
 		panic("dashPath is empty")
 	}
-	routes.GET(dashPath+"/*filepath", dashboardHandler(dashPath))
+	routes.GET(dashPath+"/*filepath", dashboardHandler())
 
 	for _, apiPath := range apiPaths {
 		bindAPIs(routes.Group(apiPath), deps, preHandlers)
@@ -53,7 +55,7 @@ func bindAPIs(routes gin.IRouter, deps *Deps, preHandlers []gin.HandlerFunc) {
 	// 替换掉默认前缀: "/dbmq/api/v1/"
 	group := &wrapperBasePath{"/dbmq/api/v1/", routes}
 
-	h := &implHandlers{preHandlers}
+	h := &implHandlers{append(slices.Clone(preHandlers), noWriteTimeoutOnDelete)}
 	NewHealthAPIWrap(NewHealthAPI(deps), h).BindAll(group)
 	NewDashboardAPIWrap(NewDashboardAPI(deps), h).BindAll(group)
 	NewTopicAPIWrap(NewTopicAPI(deps), h).BindAll(group)
@@ -64,26 +66,33 @@ func bindAPIs(routes gin.IRouter, deps *Deps, preHandlers []gin.HandlerFunc) {
 	NewManualAssignmentAPIWrap(NewManualAssignmentAPI(deps), h).BindAll(group)
 }
 
+// noWriteTimeoutOnDelete 删除消息很多的 Topic 需要数分钟，不受 http.Server 的 WriteTimeout 限制，否则请求方得不到结果
+func noWriteTimeoutOnDelete(c *gin.Context) {
+	if c.Request.Method == http.MethodDelete {
+		_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Time{})
+	}
+}
+
 // dashboardHandler 返回一个 gin.HandlerFunc，用于服务嵌入的 Dashboard 静态文件。
-func dashboardHandler(prefix string) gin.HandlerFunc {
+func dashboardHandler() gin.HandlerFunc {
 	sub, err := fs.Sub(staticFS, "static/dashboard")
 	if err != nil {
 		panic("dbmqapi: static/dashboard not embedded, run build-single-html.sh first")
 	}
-	fileServer := http.StripPrefix(prefix, http.FileServer(http.FS(sub)))
+	fileServer := http.FileServer(http.FS(sub))
 	return func(c *gin.Context) {
 		isFile := func(name string) bool {
 			info, err := fs.Stat(sub, name)
 			return err == nil && !info.IsDir()
 		}
-		path := strings.Trim(strings.TrimPrefix(c.Request.URL.Path, prefix), "/")
+		path := strings.Trim(c.Param("filepath"), "/")
 		switch {
 		case path != "index.html" && isFile(path):
-			c.Request.URL.Path = prefix + "/" + path
+			c.Request.URL.Path = "/" + path
 		case isFile(path + ".html"): // Next.js 静态导出格式，可能同时存在同名目录
-			c.Request.URL.Path = prefix + "/" + path + ".html"
+			c.Request.URL.Path = "/" + path + ".html"
 		default: // 回退到首页（SPA 路由支持）。不能写 index.html：FileServer 会把它重定向到 "./"
-			c.Request.URL.Path = prefix + "/"
+			c.Request.URL.Path = "/"
 		}
 		fileServer.ServeHTTP(c.Writer, c.Request)
 	}

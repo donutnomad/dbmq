@@ -15,6 +15,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/query"
 	"github.com/donutnomad/dbmq/internal/repo/manualassignmentrepo"
 	"github.com/gin-gonic/gin"
+	"github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
 )
 
@@ -89,11 +90,23 @@ func conflict(format string, args ...any) error {
 func onGinResponse[T any](c *gin.Context, data T, err error) {
 	if err != nil {
 		status := http.StatusInternalServerError
-		var apiErr *apiError
-		if errors.As(err, &apiErr) {
+		var (
+			apiErr       *apiError
+			invalidTopic *dbmq.ErrInvalidTopic
+			unknownTopic *dbmq.ErrUnknownTopicOrPartition
+			topicExists  *dbmq.ErrTopicAlreadyExists
+			mysqlErr     *mysql.MySQLError
+		)
+		switch {
+		case errors.As(err, &apiErr):
 			status = apiErr.status
-		} else if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, manualassignmentrepo.ErrNotFound) {
+		case errors.As(err, &unknownTopic), errors.Is(err, gorm.ErrRecordNotFound), errors.Is(err, manualassignmentrepo.ErrNotFound):
 			status = http.StatusNotFound
+		case errors.As(err, &topicExists), errors.Is(err, manualassignmentrepo.ErrDuplicate):
+			status = http.StatusConflict
+		case errors.As(err, &invalidTopic),
+			errors.As(err, &mysqlErr) && (mysqlErr.Number == 1264 || mysqlErr.Number == 1406): // 数值超出范围、内容过长
+			status = http.StatusBadRequest
 		}
 		c.JSON(status, gin.H{"success": false, "error": err.Error()})
 		return

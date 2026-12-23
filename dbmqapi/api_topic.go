@@ -62,7 +62,7 @@ func buildTopicResponses(topics []query.TopicMetrics, statsByTopic map[string][]
 					LastMessageID:  -1,
 				}
 			}
-			for _, stat := range statsByTopic[topic.TopicName] {
+			for _, stat := range statsByTopic[strings.ToLower(topic.TopicName)] {
 				if int(stat.Partition) < topic.PartitionCount {
 					partitionStats[stat.Partition] = PartitionStats{
 						Partition:      stat.Partition,

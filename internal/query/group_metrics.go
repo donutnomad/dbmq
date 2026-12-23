@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
@@ -66,17 +67,24 @@ func (q *consumerQueryMySQL) GetAllConsumerGroupsSummary(ctx context.Context) ([
 		if err != nil {
 			return err
 		}
-		var progress []consumerprogressrepo.ProgressPO
-		if err := tx.Where("group_id IN ?", groupIDs).Find(&progress).Error; err != nil {
-			return err
-		}
-		counts, err := loadLagCounts(tx, progress, nil)
+		// 有积压时需要扫描积压的批次，而每个打开的仪表板都会定时刷新，因此缓存结果
+		lags, err := q.lags.get(10, 5*time.Second, func() (map[string]int64, error) {
+			var progress []consumerprogressrepo.ProgressPO
+			if err := tx.Find(&progress).Error; err != nil {
+				return nil, err
+			}
+			counts, err := loadLagCounts(tx, progress, nil)
+			if err != nil {
+				return nil, err
+			}
+			lags := make(map[string]int64)
+			for i, p := range progress {
+				lags[strings.ToLower(p.GroupID)] += counts[i].LagCount
+			}
+			return lags, nil
+		})
 		if err != nil {
 			return err
-		}
-		lags := make(map[string]int64)
-		for i, p := range progress {
-			lags[strings.ToLower(p.GroupID)] += counts[i].LagCount
 		}
 		for _, g := range groups {
 			m := newGroupMetrics(g.GroupID, heartbeats[strings.ToLower(g.GroupID)], "")
@@ -111,7 +119,7 @@ func (q *consumerQueryMySQL) GetConsumerGroupsByTopic(ctx context.Context, topic
 		}
 		for i := range progress {
 			p := &progress[i]
-			if i == 0 || p.GroupID != progress[i-1].GroupID {
+			if i == 0 || !strings.EqualFold(p.GroupID, progress[i-1].GroupID) {
 				m := newGroupMetrics(p.GroupID, heartbeats[strings.ToLower(p.GroupID)], topic)
 				m.AssignedTopics = []string{topic}
 				metrics = append(metrics, m)

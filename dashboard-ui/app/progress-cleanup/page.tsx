@@ -110,7 +110,8 @@ export default function ProgressCleanupPage() {
       `已消费消息时间: ${formatTimestamp(item.consumedMsgAt)}\n` +
       `最新消息时间: ${formatTimestamp(item.latestMsgAt)}\n` +
       `落后天数: ${item.staleDays}\n` +
-      `落后条数: ${formatNumber(item.lagCount)}`;
+      `落后条数: ${formatNumber(item.lagCount)}\n\n` +
+      `删除后该消费组再次上线时，将按其消费策略重新确定位置：latest 会跳过全部积压，earliest 会从头重新消费。`;
     if (!confirm(confirmText)) return;
 
     setDeletingKey(key);

@@ -7,6 +7,7 @@ import (
 
 	"github.com/donutnomad/dbmq/internal/domain/consumergroup"
 	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
+	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
 	"github.com/donutnomad/dbmq/internal/query"
 	"github.com/stretchr/testify/require"
 )
@@ -70,6 +71,34 @@ type stubProgressRepoForCleanup struct {
 func (s *stubProgressRepoForCleanup) DeleteByGroupTopicPartition(_ context.Context, _ string, _ string, _ uint) error {
 	s.called = true
 	return nil
+}
+
+// stubHeartbeatRepo 返回固定的在线消费者
+type stubHeartbeatRepo struct {
+	heartbeat.Repo
+	active []*heartbeat.Heartbeat
+}
+
+func (s stubHeartbeatRepo) FindActive(context.Context, string, time.Duration) ([]*heartbeat.Heartbeat, error) {
+	return s.active, nil
+}
+
+func TestDeleteProgressRejectsActiveGroup(t *testing.T) {
+	repo := &stubProgressRepoForCleanup{}
+	api := &consumerGroupAPI{deps: &Deps{
+		ConsumerQuery: &stubConsumerQueryForCleanup{
+			stale:    []query.StaleProgressDTO{{GroupID: "g1", Topic: "t1"}},
+			detached: []query.DetachedProgressDTO{{GroupID: "g1", Topic: "t1"}},
+		},
+		ProgressRepo:  repo,
+		HeartbeatRepo: stubHeartbeatRepo{active: []*heartbeat.Heartbeat{{}}},
+	}}
+
+	_, err := api.DeleteStaleProgress(context.Background(), "g1", DeleteStaleProgressReq{Topic: "t1"})
+	require.ErrorContains(t, err, "active consumers")
+	_, err = api.DeleteDetachedProgress(context.Background(), "g1", DeleteDetachedProgressReq{Topic: "t1"})
+	require.ErrorContains(t, err, "active consumers")
+	require.False(t, repo.called)
 }
 
 func TestBuildPartitionLagResponsesUsesQueryMetrics(t *testing.T) {
@@ -151,7 +180,7 @@ func TestDefaultStaleDaysMatchesDocumented(t *testing.T) {
 func TestDeleteStaleProgressRequiresMatch(t *testing.T) {
 	cq := &stubConsumerQueryForCleanup{stale: nil}
 	repo := &stubProgressRepoForCleanup{}
-	api := &consumerGroupAPI{deps: &Deps{ConsumerQuery: cq, ProgressRepo: repo}}
+	api := &consumerGroupAPI{deps: &Deps{ConsumerQuery: cq, ProgressRepo: repo, HeartbeatRepo: stubHeartbeatRepo{}}}
 
 	_, err := api.DeleteStaleProgress(context.Background(), "g1", DeleteStaleProgressReq{
 		Topic: "t1", Partition: 0, StaleDays: 10,
@@ -166,7 +195,7 @@ func TestDeleteStaleProgressDeletesOnMatch(t *testing.T) {
 		{GroupID: "g1", Topic: "t1", Partition: 0},
 	}}
 	repo := &stubProgressRepoForCleanup{}
-	api := &consumerGroupAPI{deps: &Deps{ConsumerQuery: cq, ProgressRepo: repo}}
+	api := &consumerGroupAPI{deps: &Deps{ConsumerQuery: cq, ProgressRepo: repo, HeartbeatRepo: stubHeartbeatRepo{}}}
 
 	resp, err := api.DeleteStaleProgress(context.Background(), "g1", DeleteStaleProgressReq{
 		Topic: "t1", Partition: 0, StaleDays: 10,
@@ -179,7 +208,7 @@ func TestDeleteStaleProgressDeletesOnMatch(t *testing.T) {
 func TestDeleteDetachedProgressRequiresMatch(t *testing.T) {
 	cq := &stubConsumerQueryForCleanup{detached: nil}
 	repo := &stubProgressRepoForCleanup{}
-	api := &consumerGroupAPI{deps: &Deps{ConsumerQuery: cq, ProgressRepo: repo}}
+	api := &consumerGroupAPI{deps: &Deps{ConsumerQuery: cq, ProgressRepo: repo, HeartbeatRepo: stubHeartbeatRepo{}}}
 
 	_, err := api.DeleteDetachedProgress(context.Background(), "g1", DeleteDetachedProgressReq{
 		Topic: "t1", Partition: 0,
@@ -194,7 +223,7 @@ func TestDeleteDetachedProgressDeletesOnMatch(t *testing.T) {
 		{GroupID: "g1", Topic: "t1", Partition: 0},
 	}}
 	repo := &stubProgressRepoForCleanup{}
-	api := &consumerGroupAPI{deps: &Deps{ConsumerQuery: cq, ProgressRepo: repo}}
+	api := &consumerGroupAPI{deps: &Deps{ConsumerQuery: cq, ProgressRepo: repo, HeartbeatRepo: stubHeartbeatRepo{}}}
 
 	resp, err := api.DeleteDetachedProgress(context.Background(), "g1", DeleteDetachedProgressReq{
 		Topic: "t1", Partition: 0,

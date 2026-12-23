@@ -14,6 +14,9 @@ import (
 // ErrNotFound 记录未找到错误
 var ErrNotFound = errors.New("record not found")
 
+// ErrDuplicate 相同的规则已存在
+var ErrDuplicate = errors.New("an identical manual assignment already exists")
+
 type mysqlRepo struct {
 	db interfaces.DB
 }
@@ -31,6 +34,9 @@ func (r *mysqlRepo) Create(ctx context.Context, assignment *manualassignment.Ass
 		Partition:         assignment.Partition,
 	}
 	if err := r.db.WithContext(ctx).Create(dbAssignment).Error; err != nil {
+		if interfaces.IsDuplicateKey(err) {
+			return ErrDuplicate
+		}
 		return err
 	}
 	// 时间由数据库生成，需要重新读取

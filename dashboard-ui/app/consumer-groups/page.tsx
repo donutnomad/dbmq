@@ -255,7 +255,7 @@ function ConsumerGroupDetailContent() {
 
   const handleDeleteGroup = async () => {
     if (!canDeleteGroup || deletingGroup) return;
-    if (!confirm(`确定要删除消费组 ${decodeURIComponent(groupId)} 吗？相关心跳、消费进度和手动分配规则会一起删除。`)) return;
+    if (!confirm(`确定要删除消费组 ${groupId} 吗？相关心跳、消费进度和手动分配规则会一起删除。`)) return;
 
     setDeletingGroup(true);
     try {
@@ -366,7 +366,7 @@ function ConsumerGroupDetailContent() {
                 </Link>
                 <div>
                   <h1 className="text-xl font-medium text-gray-900">消费组详情</h1>
-                  <p className="text-sm text-gray-500 mt-0.5">{decodeURIComponent(groupId)}</p>
+                  <p className="text-sm text-gray-500 mt-0.5">{groupId}</p>
                 </div>
               </div>
               <div className="flex items-center space-x-3">

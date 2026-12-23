@@ -212,6 +212,9 @@ internal/query/
 提供HTTP接口用于监控和管理，支持Dashboard UI的数据获取。
 
 由请求方造成的错误用 `badRequest`、`notFound`、`conflict`（`dbmqapi/0.go`）返回 4xx，其他错误返回 500。
+消费组在线时不能删除其进度：下次重新均衡会按消费策略重新确定位置，跳过全部积压或从头重新投递。
+仪表板定时刷新，开销随数据量增长的统计用 `internal/query/cache.go` 短暂缓存。
+删除消息很多的 Topic 可能需要数分钟，期间断开会中止删除，重新执行即可继续；前面有反向代理时需放宽其超时。
 名称含 `/` 的 Topic 和消费组无法通过 HTTP 接口管理，请用 `AdminClient`。
 
 ### Dashboard UI (`dashboard-ui/`)
