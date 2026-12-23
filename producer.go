@@ -2,15 +2,18 @@ package dbmq
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/domain/topic"
+	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
 	"github.com/donutnomad/dbmq/internal/types"
@@ -22,7 +25,6 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	semconv "go.opentelemetry.io/otel/semconv/v1.28.0"
 	"go.opentelemetry.io/otel/trace"
-	"gorm.io/datatypes"
 )
 
 type contextKey string
@@ -92,6 +94,7 @@ type cachedTopicMetadata struct {
 func NewProducer(config ProducerConfig) (*Producer, error) {
 	// 自动包装 Redis 客户端, 支持 Redis 7.0+ 集群下的 sharded pub/sub (对调用方透明)
 	config.Redis = wrapSharded(config.Redis)
+	config.DB = interfaces.Plain(config.DB)
 	return &Producer{
 		config:             config,
 		redis:              config.Redis,
@@ -105,6 +108,7 @@ func NewProducer(config ProducerConfig) (*Producer, error) {
 func MustNewProducer(config ProducerConfig) *Producer {
 	// 自动包装 Redis 客户端, 支持 Redis 7.0+ 集群下的 sharded pub/sub (对调用方透明)
 	config.Redis = wrapSharded(config.Redis)
+	config.DB = interfaces.Plain(config.DB)
 	return &Producer{
 		config:             config,
 		redis:              config.Redis,
@@ -158,6 +162,13 @@ func (p *Producer) SendBatch(ctx context.Context, messages ...ProducerMessage) (
 			span.SetStatus(codes.Error, err.Error())
 			return nil, err
 		}
+		// 消息体原样存储，数据库不再校验 JSON；非 JSON 的消息体会导致无法回滚到旧版（JSON 列），仍予以拒绝
+		if len(msg.Value) > 0 && !json.Valid(msg.Value) {
+			err := fmt.Errorf("message at index %d: value must be empty or valid JSON", i)
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			return nil, err
+		}
 	}
 
 	topicMetadataMap := make(map[string]*topic.Topic)
@@ -189,18 +200,17 @@ func (p *Producer) SendBatch(ctx context.Context, messages ...ProducerMessage) (
 			partition = p.nextRoundRobinPartition(msg.Topic, partitionCount)
 		}
 
-		// 将追踪上下文注入到消息 Headers 中
-		if msg.Headers == nil {
-			msg.Headers = make(map[string]string)
-		}
-		propagator.Inject(ctx, propagation.MapCarrier(msg.Headers))
+		// 将追踪上下文注入到消息 Headers 的副本中：调用方可能在多个 goroutine 间共享该 map
+		headers := make(map[string]string, len(msg.Headers)+len(propagator.Fields()))
+		maps.Copy(headers, msg.Headers)
+		propagator.Inject(ctx, propagation.MapCarrier(headers))
 
 		domainMsg := &message.Message{
 			Topic:      msg.Topic,
 			Partition:  partition,
 			MessageKey: msg.Key,
-			Headers:    msg.Headers,
-			Body:       datatypes.JSON(msg.Value),
+			Headers:    headers,
+			Body:       msg.Value,
 			CreatedAt:  currentTime,
 		}
 		domainMessages = append(domainMessages, domainMsg)

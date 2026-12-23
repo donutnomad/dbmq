@@ -42,6 +42,7 @@ type Server struct {
 
 func newDeps(db interfaces.DB) *Deps {
 	now := time.Now()
+	db = interfaces.Plain(db)
 	return &Deps{
 		DB:                   db,
 		TopicQuery:           query.NewTopicQuery(db),

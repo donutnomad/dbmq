@@ -5,10 +5,45 @@ import JsonView from '@uiw/react-json-view';
 import { cn } from '@/lib/utils';
 
 interface JsonViewerProps {
-  data: string | object;
+  data: string;
   collapsed?: number | boolean;
   theme?: 'light' | 'dark';
   className?: string;
+}
+
+// 字符串、标点、其余字面量（数字、true、false、null）
+const TOKEN = /"[^"\\]*(?:\\.[^"\\]*)*"|[{}[\]:,]|[^\s"{}[\]:,]+/g;
+
+const isOpen = (token?: string) => token === '{' || token === '[';
+const isClose = (token?: string) => token === '}' || token === ']';
+
+// 只调整空白，字面量保持原文
+function formatTokens(tokens: string[]): string {
+  let depth = 0;
+  const newline = () => '\n' + '  '.repeat(depth);
+  return tokens.map((token, i) => {
+    if (isOpen(token)) {
+      depth++;
+      return isClose(tokens[i + 1]) ? token : token + newline();
+    }
+    if (isClose(token)) {
+      depth--;
+      return isOpen(tokens[i - 1]) ? token : newline() + token;
+    }
+    if (token === ',') return token + newline();
+    return token === ':' ? ': ' : token;
+  }).join('');
+}
+
+// tree 为 null 时以 text 展示。JSON.parse 会改写大整数、高精度小数、1.10 等数字，
+// 只有所有数字都与原文一致时才能使用树形视图；树形视图也不支持顶层的标量。
+function parseMessage(data: string): { tree: object | null; text: string } {
+  const value = JSON.parse(data);
+  const tokens = data.match(TOKEN) ?? [];
+  const exact = tokens.every(token => !/^[-\d]/.test(token) || String(Number(token)) === token);
+  return exact && value !== null && typeof value === 'object'
+    ? { tree: value, text: '' }
+    : { tree: null, text: formatTokens(tokens) };
 }
 
 export function JsonViewer({
@@ -17,43 +52,43 @@ export function JsonViewer({
   theme = 'light',
   className
 }: JsonViewerProps) {
-  const [jsonData, setJsonData] = React.useState<any>(null);
-  const [error, setError] = React.useState<string | null>(null);
-
-  React.useEffect(() => {
+  const parsed = React.useMemo(() => {
     try {
-      if (typeof data === 'string') {
-        setJsonData(JSON.parse(data));
-        setError(null);
-      } else {
-        setJsonData(data);
-        setError(null);
-      }
-    } catch (err) {
-      setError('无效的 JSON 格式');
-      setJsonData(null);
+      return data === '' ? null : parseMessage(data);
+    } catch {
+      return 'invalid';
     }
   }, [data]);
 
-  if (error) {
+  if (parsed === null) {
+    return (
+      <div className={cn("p-4 bg-gray-100 rounded-md", className)}>
+        <p className="text-gray-500 text-sm">（空消息体）</p>
+      </div>
+    );
+  }
+
+  if (parsed === 'invalid') {
     return (
       <div className={cn(
         "p-4 bg-red-50 border border-red-200 rounded-md",
         className
       )}>
-        <p className="text-red-700 text-sm">{error}</p>
-        <pre className="mt-2 text-xs text-gray-600 overflow-auto">
-          {typeof data === 'string' ? data : JSON.stringify(data)}
-        </pre>
+        <p className="text-red-700 text-sm">无效的 JSON 格式</p>
+        <pre className="mt-2 text-xs text-gray-600 overflow-auto">{data}</pre>
       </div>
     );
   }
 
-  if (!jsonData) {
+  if (!parsed.tree) {
     return (
-      <div className={cn("p-4 bg-gray-100 rounded-md", className)}>
-        <p className="text-gray-500 text-sm">加载中...</p>
-      </div>
+      <pre className={cn(
+        "w-full min-w-0 max-w-full overflow-x-auto rounded-md p-4 font-mono text-sm",
+        theme === 'dark' ? 'bg-gray-900 text-gray-100' : 'bg-white text-gray-800',
+        className
+      )}>
+        {parsed.text}
+      </pre>
     );
   }
 
@@ -64,7 +99,7 @@ export function JsonViewer({
       className
     )}>
       <JsonView
-        value={jsonData}
+        value={parsed.tree}
         collapsed={collapsed}
         style={{
           width: 'max-content',
@@ -78,7 +113,10 @@ export function JsonViewer({
         displayObjectSize={true}
         enableClipboard={true}
         shortenTextAfterLength={0}
-      />
+      >
+        {/* displayDataTypes 为 false 时，该组件默认不显示 null */}
+        <JsonView.Null render={(props, { type }) => type === 'value' && <span {...props}>null</span>} />
+      </JsonView>
     </div>
   );
 }

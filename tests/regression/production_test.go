@@ -1,0 +1,391 @@
+//go:build integration
+
+package regression
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math"
+	"net"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/donutnomad/dbmq"
+	"github.com/donutnomad/dbmq/internal/interfaces"
+	"github.com/donutnomad/dbmq/internal/query"
+	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
+	mysqldriver "github.com/go-sql-driver/mysql"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+func dbName(t *testing.T, db *gorm.DB) string {
+	t.Helper()
+	var name string
+	require.NoError(t, db.Raw("SELECT DATABASE()").Scan(&name).Error)
+	return name
+}
+
+// freezingProxy 转发 MySQL 流量。客户端发出包含 trigger 的内容后停止转发且不关闭连接，
+// 等价于客户端主机断电：服务器收不到断开信号。返回代理地址和冻结信号
+func freezingProxy(t *testing.T, server, trigger string) (string, <-chan struct{}) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var (
+		frozen atomic.Bool
+		signal = make(chan struct{})
+		mu     sync.Mutex
+		conns  []net.Conn
+	)
+	track := func(c net.Conn) {
+		mu.Lock()
+		defer mu.Unlock()
+		conns = append(conns, c)
+	}
+	t.Cleanup(func() {
+		ln.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			c.Close()
+		}
+	})
+	pipe := func(dst, src net.Conn, fromClient bool) {
+		buf := make([]byte, 64<<10)
+		for {
+			n, err := src.Read(buf)
+			if frozen.Load() {
+				return // 连接保持打开
+			}
+			if err != nil {
+				dst.Close()
+				return
+			}
+			if _, err := dst.Write(buf[:n]); err != nil {
+				return
+			}
+			if fromClient && bytes.Contains(buf[:n], []byte(trigger)) && frozen.CompareAndSwap(false, true) {
+				close(signal)
+			}
+		}
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			track(c)
+			if frozen.Load() {
+				continue
+			}
+			s, err := net.Dial("tcp", server)
+			if err != nil {
+				c.Close()
+				continue
+			}
+			track(s)
+			go pipe(s, c, true)
+			go pipe(c, s, false)
+		}
+	}()
+	return ln.Addr().String(), signal
+}
+
+// 编号途中主机断电，其他实例必须能立即继续编号，否则整个队列停止消费直到 wait_timeout（默认 8 小时）。
+func TestSequencer_HostLostWhileAssigning(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	cfg, err := mysqldriver.ParseDSN(os.Getenv(envMySQLDSN))
+	require.NoError(t, err)
+	server := cfg.Addr
+	addr, frozen := freezingProxy(t, server, "UPDATE mq_message_")
+	cfg.Addr, cfg.DBName, cfg.ParseTime = addr, dbName(t, db), true
+	lost, err := gorm.Open(mysql.Open(cfg.FormatDSN()), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+
+	send(t, newProducer(t, db), "t", 3)
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	go func() { _, _ = messagerepo.New(lost).AssignSeqs(ctx, 100) }()
+	select {
+	case <-frozen:
+	case <-time.After(10 * time.Second):
+		t.Fatal("未执行到编号语句")
+	}
+	send(t, newProducer(t, db), "t", 3)
+	ctx, cancelAssign := context.WithTimeout(bg, 10*time.Second)
+	defer cancelAssign()
+	for len(seqsOf(t, db, "t", 0)) < 6 {
+		_, err := messagerepo.New(db).AssignSeqs(ctx, 100)
+		require.NoError(t, err, "健康的实例无法编号")
+	}
+}
+
+// 会被其他实例等待的事务空闲过久时，MySQL 必须断开它并释放行锁；正常结束的事务不得改变连接的会话设置。
+func TestGuarded_ReleasesOrphanLocks(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	other := openDB(t, dbName(t, db))
+	defer closeDB(other)
+	timeout := func() (v int) {
+		require.NoError(t, db.Raw("SELECT @@SESSION.wait_timeout").Scan(&v).Error)
+		return
+	}
+	require.NoError(t, db.Exec("SET SESSION wait_timeout = 1234").Error)
+	guarded := interfaces.Guarded(db)
+
+	const lock = "UPDATE mq_message_sequence SET next_seq = next_seq + 1 WHERE id = 1"
+	require.NoError(t, guarded.WithContext(bg).Transaction(func(tx *gorm.DB) error {
+		return tx.Exec(lock).Error
+	}))
+	assert.Equal(t, 1234, timeout(), "提交后应恢复")
+	require.Error(t, guarded.WithContext(bg).Transaction(func(tx *gorm.DB) error {
+		return fmt.Errorf("rollback")
+	}))
+	assert.Equal(t, 1234, timeout(), "回滚后应恢复")
+
+	require.Error(t, guarded.WithContext(bg).Transaction(func(tx *gorm.DB) error {
+		require.NoError(t, tx.Exec(lock).Error)
+		ctx, cancel := context.WithTimeout(bg, 40*time.Second)
+		defer cancel()
+		// 本事务此时不再发送任何语句，与主机断电等价
+		require.NoError(t, other.WithContext(ctx).Exec(lock).Error, "行锁未被释放")
+		return nil
+	}), "被断开的事务不得报告成功")
+	assert.Greater(t, timeout(), 1000, "被断开的连接不得留在连接池中")
+}
+
+// 使用方的 gorm 配置不得影响正确性，也不得让语句缓存随发送量增长。
+func TestProducer_UserGormConfig(t *testing.T) {
+	t.Parallel()
+	base := newDB(t)
+	createTopic(t, base, "t", 2, nil)
+	cfg, err := mysqldriver.ParseDSN(os.Getenv(envMySQLDSN))
+	require.NoError(t, err)
+	cfg.DBName, cfg.ParseTime, cfg.Loc = dbName(t, base), true, time.Local
+	db, err := gorm.Open(mysql.Open(cfg.FormatDSN()), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent), PrepareStmt: true, CreateBatchSize: 20, TranslateError: true,
+	})
+	require.NoError(t, err)
+	defer closeDB(db)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(8)
+
+	p := newProducer(t, db)
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		want = map[int64]string{}
+	)
+	for w := range 6 {
+		wg.Go(func() {
+			for b := range 10 {
+				ms := make([]dbmq.ProducerMessage, 60)
+				for i := range ms {
+					ms[i] = dbmq.ProducerMessage{Topic: "t", Value: fmt.Appendf(nil, `"%d-%d-%d"`, w, b, i)}
+				}
+				rs, err := p.SendBatch(bg, ms...)
+				if !assert.NoError(t, err) {
+					return
+				}
+				mu.Lock()
+				for i, r := range rs {
+					want[r.Offset] = string(ms[i].Value)
+				}
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+
+	// 使用方传入自己的事务
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		r, err := newProducer(t, tx).Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(`"tx"`)})
+		if err == nil {
+			want[r.Offset] = `"tx"`
+		}
+		return err
+	}))
+	_ = db.Transaction(func(tx *gorm.DB) error {
+		_, err := newProducer(t, tx).Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(`"rolled back"`)})
+		require.NoError(t, err)
+		return fmt.Errorf("rollback")
+	})
+	assignAll(t, db)
+
+	got, total := map[int64]string{}, 0
+	for partition := range uint(2) {
+		ms, err := messagerepo.New(db).Fetch(bg, "t", partition, 0, 10000)
+		require.NoError(t, err)
+		for _, m := range ms {
+			got[m.ID] = string(m.Body)
+			total++
+		}
+	}
+	require.Len(t, want, 3601)
+	assert.Equal(t, want, got)
+	assert.Equal(t, len(want), total, "消息重复")
+	assert.Less(t, len(db.ConnPool.(*gorm.PreparedStmtDB).Stmts.Keys()), 20, "语句缓存随发送量增长")
+	assert.Equal(t, 20, db.Config.CreateBatchSize, "不得修改使用方的配置")
+}
+
+// 漏停的旧版生产者必须收到错误：写入成功却没有批次的消息永远不会被消费。
+func TestLegacyProducer_Rejected(t *testing.T) {
+	t.Parallel()
+	const insert = "INSERT INTO mq_messages (topic, `partition`, message_key, headers, body) VALUES ('t', 0, '', '{}', '{}')"
+	created := newDB(t)
+	createTopic(t, created, "t", 1, nil)
+	for name, db := range map[string]*gorm.DB{"新建": created, "迁移": newLegacyDB(t, 2, 0)} {
+		if name == "迁移" {
+			require.NoError(t, db.Exec(insert).Error)
+			require.NoError(t, dbmq.NewAdminClient(db).MigrateToSeq(bg, false))
+		}
+		// 非严格模式下，缺少值的 NOT NULL 列只产生警告，不能依赖它
+		require.NoError(t, db.Connection(func(tx *gorm.DB) error {
+			require.NoError(t, tx.Exec("SET SESSION sql_mode = ''").Error)
+			assert.ErrorContains(t, tx.Exec(insert).Error, "generated column", name)
+			return nil
+		}))
+		// 旧版 InitDB 的 AutoMigrate 会尝试把 body 改回 JSON，不得因此破坏新版
+		require.Error(t, db.Exec("ALTER TABLE mq_messages MODIFY COLUMN body JSON NOT NULL").Error)
+		require.NoError(t, dbmq.NewAdminClient(db).InitDB())
+		require.NoError(t, dbmq.NewAdminClient(db).InitDB(), "可重复执行")
+		send(t, newProducer(t, db), "t", 1)
+	}
+}
+
+// 生产者时钟超前的消息排在前面时，不得妨碍后面过期消息的清理。
+func TestCleanup_NotBlockedByAheadClock(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	p, repo := newProducer(t, db), messagerepo.New(db)
+	send(t, p, "t", 300)
+	assignAll(t, db)
+	backdate(t, db, 8)
+	require.NoError(t, db.Exec("UPDATE mq_message_batches SET created_at = NOW() ORDER BY id LIMIT 45").Error)
+
+	var total int64
+	for {
+		n, err := repo.DeleteExpired(bg, "t", 0, math.MaxInt64, time.Now().Add(-24*time.Hour), 20)
+		require.NoError(t, err)
+		total += n
+		if n < 20 { // 与清理任务的结束条件相同
+			break
+		}
+	}
+	assert.EqualValues(t, 255, total)
+	assert.Len(t, seqsOf(t, db, "t", 0), 45, "未过期的消息不得删除")
+}
+
+// 删除 Topic 期间，其他 Topic 的写入不得被阻塞；删除后不得残留。
+func TestAdmin_DeleteTopicsLarge(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "a", 2, nil)
+	createTopic(t, db, "b", 1, nil)
+	p := newProducer(t, db)
+	for range 25 {
+		ms := make([]dbmq.ProducerMessage, 200)
+		for i := range ms {
+			ms[i] = dbmq.ProducerMessage{Topic: "a", Value: []byte(`{}`)}
+		}
+		_, err := p.SendBatch(bg, ms...)
+		require.NoError(t, err)
+	}
+	assignAll(t, db)
+	kept := send(t, p, "b", 3)
+	admin := dbmq.NewAdminClient(db)
+	require.Error(t, admin.DeleteTopics(bg, []string{"a", "missing"}))
+	require.Len(t, seqsOf(t, db, "a", 0), 2500, "有不存在的 Topic 时不得删除任何内容")
+
+	require.NoError(t, admin.DeleteTopics(bg, []string{"a"}))
+	for _, table := range []string{"mq_messages", "mq_message_batches"} {
+		var topics []string
+		require.NoError(t, db.Table(table).Pluck("topic", &topics).Error)
+		assert.Len(t, topics, len(kept), table)
+		assert.NotContains(t, topics, "a", table)
+	}
+}
+
+// 多个分区一次提交：新旧代际、乱序与重复提交都只进不退。
+func TestCommit_MultiPartition(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 3, nil)
+	send(t, newProducer(t, db), "t", 30)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g", ClientID: "c"}, "t")
+	defer c.Close()
+	waitReady(t, c)
+	ms := pollBatch(t, c, 30)
+	last := map[uint]int64{}
+	for _, m := range ms {
+		last[m.Partition] = max(last[m.Partition], m.Seq)
+	}
+	c.Acknowledge(ms...)
+	require.NoError(t, c.CommitSync(bg))
+	require.Len(t, last, 3)
+	for partition, seq := range last {
+		assert.Equal(t, seq, committed(t, db, "g", "t", partition))
+	}
+	err := c.CommitMessage(bg, dbmq.ConsumerMessage{ID: ms[0].ID, Topic: "t", Partition: 0})
+	assert.ErrorContains(t, err, "Seq is required", "没有 Seq 的提交不得静默忽略")
+}
+
+// 滞后进度查询必须按 (topic, partition, last_seq) 定位批次；误选其他索引时，耗时随批次总数乘以进度行数增长。
+func TestStaleProgress_Plan(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 4, nil)
+	rec := &sqlRecorder{Interface: logger.Discard}
+	_, err := query.NewConsumerQuery(db.Session(&gorm.Session{Logger: rec})).GetStaleProgress(bg, 1)
+	require.NoError(t, err)
+	var plan []struct{ SelectType, Key string }
+	require.NoError(t, db.Raw("EXPLAIN "+rec.sql).Scan(&plan).Error)
+	assert.Contains(t, plan, struct{ SelectType, Key string }{"DEPENDENT SUBQUERY", "idx_consume"})
+}
+
+type sqlRecorder struct {
+	logger.Interface
+	sql string
+}
+
+func (r *sqlRecorder) LogMode(logger.LogLevel) logger.Interface { return r }
+
+func (r *sqlRecorder) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	r.sql, _ = fc()
+}
+
+// 时间相同的消息翻页时不得重复或遗漏。
+func TestMessageList_StablePaging(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	send(t, newProducer(t, db), "t", 60)
+	require.NoError(t, db.Exec("UPDATE mq_messages SET created_at = NOW()").Error)
+	seen := map[int64]bool{}
+	for offset := int64(0); offset < 60; offset += 7 {
+		page, err := query.NewMessageQuery(db).Search(bg, query.MessageSearchRequest{Topic: "t", Offset: offset, Limit: 7})
+		require.NoError(t, err)
+		for _, m := range page.Messages {
+			assert.False(t, seen[m.ID], "消息 %d 重复", m.ID)
+			seen[m.ID] = true
+		}
+	}
+	assert.Len(t, seen, 60)
+}

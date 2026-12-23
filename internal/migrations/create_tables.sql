@@ -12,21 +12,42 @@ CREATE TABLE `mq_topics` (
 
 -- 消息持久化日志表
 CREATE TABLE `mq_messages` (
-    `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '全局唯一ID，用于消息排序和消费',
+    `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '全局唯一ID，写入时分配，不能作为消费位置',
     `created_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '消息创建时间',
     `topic` VARCHAR(255) NOT NULL COMMENT '消息所属Topic',
     `partition` INT UNSIGNED NOT NULL COMMENT '消息所属分区',
     `message_key` VARCHAR(255) NOT NULL COMMENT '消息的业务Key, 用于分区策略',
     `headers` JSON NOT NULL COMMENT '消息头信息',
-    `body` JSON NOT NULL COMMENT '消息体',
+    `payload` LONGBLOB NOT NULL COMMENT '消息体，原样保存。不使用 JSON 列：它会改写数字',
+    `body` LONGBLOB GENERATED ALWAYS AS (NULL) VIRTUAL COMMENT '旧版消息体列，保留以拒绝旧版写入',
     PRIMARY KEY (`id`),
-    INDEX `idx_created_at` (`created_at`),
-    INDEX `idx_message_key` (`message_key`),
-    INDEX `idx_consume_pull` (`topic`, `partition`, `id`),
-    INDEX `idx_topic_partition_created` (`topic`, `partition`, `created_at`),
-    INDEX `idx_topic_created_id` (`topic`, `created_at` DESC, `id` DESC),
-    INDEX `idx_topic_partition_created_id` (`topic`, `partition`, `created_at` DESC, `id` DESC)
+    INDEX `idx_topic_partition_created` (`topic`, `partition`, `created_at`) COMMENT '分区消息列表',
+    INDEX `idx_topic_created` (`topic`, `created_at`) COMMENT 'Topic消息列表'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='消息持久化日志表';
+
+-- 消息批次表：一次写入中同一分区的一段连续消息，与消息在同一事务中写入
+-- 批次内消息的 seq = last_seq - (last_id - id)
+CREATE TABLE `mq_message_batches` (
+    `id` BIGINT NOT NULL AUTO_INCREMENT,
+    `topic` VARCHAR(255) NOT NULL COMMENT 'Topic名称',
+    `partition` INT UNSIGNED NOT NULL COMMENT '分区号',
+    `first_id` BIGINT NOT NULL COMMENT '首条消息ID',
+    `last_id` BIGINT NOT NULL COMMENT '末条消息ID',
+    `size_bytes` BIGINT NOT NULL DEFAULT 0 COMMENT '消息体总字节数，使统计无需读取消息体',
+    `last_seq` BIGINT NULL COMMENT '末条消息的消费序号，提交后由编号器分配，NULL表示尚未编号',
+    `created_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '消息创建时间，用于按保留时间清理',
+    PRIMARY KEY (`id`),
+    INDEX `idx_consume` (`topic`, `partition`, `last_seq`) COMMENT '消费拉取、清理、延迟统计',
+    INDEX `idx_last_seq` (`last_seq`) COMMENT '编号器查找未编号的批次'
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='消息批次表';
+
+-- 消费序号计数器（仅一行）
+CREATE TABLE `mq_message_sequence` (
+    `id` INT UNSIGNED NOT NULL,
+    `next_seq` BIGINT NOT NULL COMMENT '下一个可分配的seq',
+    PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='消费序号计数器';
+INSERT INTO `mq_message_sequence` (`id`, `next_seq`) VALUES (1, 1);
 
 -- 消费组代际与元数据表
 CREATE TABLE `mq_consumer_group_generations` (
@@ -50,25 +71,22 @@ CREATE TABLE `mq_consumer_heartbeats` (
     `offline_at` TIMESTAMP(3) NULL COMMENT '下线时间，仅当offline=true时有效',
     PRIMARY KEY (`group_id`, `consumer_id`),
     INDEX `idx_last_heartbeat` (`last_heartbeat`),
-    INDEX `idx_offline_status` (`offline`, `last_heartbeat`),
-    INDEX `idx_generation_id` (`generation_id`)
+    INDEX `idx_offline_status` (`offline`, `last_heartbeat`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='消费者心跳与分区分配表';
 
 -- 消费组消费进度跟踪表
-CREATE TABLE `mq_consumer_group_consumption_progress` (
+CREATE TABLE `mq_consumer_group_progress` (
     `group_id` VARCHAR(255) NOT NULL COMMENT '消费组ID',
     `topic` VARCHAR(255) NOT NULL COMMENT 'Topic名称',
     `partition` INT UNSIGNED NOT NULL COMMENT '分区号',
-    `last_consumed_message_id` BIGINT NOT NULL DEFAULT -1 COMMENT '最后成功消费的消息ID，-1表示还未消费任何消息',
+    `last_consumed_seq` BIGINT NOT NULL DEFAULT -1 COMMENT '最后成功消费的消息序号(seq)，-1表示还未消费任何消息',
     `subscription_registered_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '消费组首次订阅此分区的时间',
-    `subscription_start_watermark` BIGINT NULL COMMENT '订阅时topic的最新消息ID，用于区分消费策略',
+    `subscription_start_watermark` BIGINT NULL COMMENT '订阅时topic的最新消息seq，用于区分消费策略',
     `generation_id` INT UNSIGNED NOT NULL COMMENT '最后更新此记录时的代际ID，用于并发控制',
     `metadata` VARCHAR(255) DEFAULT '' COMMENT '可选的元数据信息',
     `updated_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3) COMMENT '最后更新时间',
     PRIMARY KEY (`group_id`, `topic`, `partition`),
-    INDEX `idx_topic_partition` (`topic`, `partition`),
-    INDEX `idx_generation_id` (`generation_id`),
-    INDEX `idx_last_consumed` (`last_consumed_message_id`)
+    INDEX `idx_topic_partition` (`topic`, `partition`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='消费组消费进度跟踪表';
 
 -- 手动分区分配配置表
@@ -84,11 +102,11 @@ CREATE TABLE `mq_manual_partition_assignments` (
     `partition` INT UNSIGNED NOT NULL COMMENT '分区号',
     `created_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '创建时间',
     `updated_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3) COMMENT '最后更新时间',
-    UNIQUE KEY `uk_assignment` (`group_id`, `consumer_id_pattern`, `topic`, `partition`) COMMENT '确保同一分配规则不重复',
-    INDEX `idx_group` (`group_id`) COMMENT '按消费组查询索引'
+    UNIQUE KEY `uk_assignment` (`group_id`, `consumer_id_pattern`, `topic`, `partition`) COMMENT '确保同一分配规则不重复'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='手动分区分配配置表';
 
 -- 协调器 Leader 选举锁表（基于 CAS 方式，由 dbleader 库管理）
+-- 若 CoordinatorConfig.LockTable 使用其他表名，本表与下方成员表需同时改名
 CREATE TABLE IF NOT EXISTS `mq_coordinator_leader_lock` (
     `lock_name`   VARCHAR(64)     NOT NULL COMMENT '锁名称/组件名',
     `leader_ip`   VARCHAR(64)     NOT NULL COMMENT '当前持有锁的节点地址',
@@ -96,3 +114,21 @@ CREATE TABLE IF NOT EXISTS `mq_coordinator_leader_lock` (
     `version`     BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '每次易主 +1，Fencing Token',
     PRIMARY KEY (`lock_name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='协调器Leader选举锁表';
+
+-- 参与 Leader 选举的协调器实例，用于查看集群成员。表名必须是锁表名加 _members
+CREATE TABLE IF NOT EXISTS `mq_coordinator_leader_lock_members` (
+    `lock_name`       VARCHAR(64)  NOT NULL COMMENT '锁名称，与锁表对应',
+    `instance_id`     CHAR(36)     NOT NULL COMMENT '进程实例ID，每次启动重新生成',
+    `node_ip`         VARCHAR(64)  NOT NULL COMMENT '节点地址',
+    `mac_address`     VARCHAR(32)  NOT NULL DEFAULT '' COMMENT '第一个非回环网卡的MAC',
+    `hostname`        VARCHAR(128) NOT NULL DEFAULT '' COMMENT '主机名',
+    `pid`             INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '进程号',
+    `os`              VARCHAR(16)  NOT NULL DEFAULT '' COMMENT '操作系统',
+    `go_version`      VARCHAR(32)  NOT NULL DEFAULT '' COMMENT 'Go版本',
+    `service_version` VARCHAR(64)  NOT NULL DEFAULT '' COMMENT '业务服务版本',
+    `description`     VARCHAR(256) NOT NULL DEFAULT '' COMMENT '备注',
+    `start_time`      DATETIME(3)  NOT NULL COMMENT '进程启动时间',
+    `last_seen`       DATETIME(3)  NOT NULL COMMENT '最近一次心跳时间',
+    PRIMARY KEY (`lock_name`, `instance_id`),
+    KEY `idx_lock_lastseen` (`lock_name`, `last_seen`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='协调器Leader选举成员表';

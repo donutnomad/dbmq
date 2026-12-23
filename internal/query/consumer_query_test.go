@@ -11,7 +11,7 @@ import (
 func TestBuildPartitionLagMetrics(t *testing.T) {
 	now := time.Unix(1710000000, 0)
 	progress := &consumerprogressrepo.ProgressPO{
-		LastConsumedMessageID:      42,
+		LastConsumedSeq:            42,
 		SubscriptionStartWatermark: 10,
 		UpdatedAt:                  now,
 	}
@@ -20,8 +20,7 @@ func TestBuildPartitionLagMetrics(t *testing.T) {
 		"orders",
 		3,
 		progress,
-		77,
-		123,
+		batchStats{FirstSeq: 8, LastSeq: 77, MessageCount: 123, SizeBytes: 456},
 		partitionLagCounts{ConsumedCount: 12, LagCount: 5},
 	)
 
@@ -29,6 +28,8 @@ func TestBuildPartitionLagMetrics(t *testing.T) {
 	require.Equal(t, 3, metrics.Partition)
 	require.Equal(t, int64(42), metrics.CurrentOffset)
 	require.Equal(t, int64(77), metrics.LatestOffset)
+	require.Equal(t, int64(8), metrics.FirstMessageID)
+	require.Equal(t, int64(456), metrics.SizeBytes)
 	require.Equal(t, int64(5), metrics.Lag)
 	require.Equal(t, int64(10), metrics.SubscriptionStartWatermark)
 	require.Equal(t, int64(123), metrics.TotalMessageCount)
@@ -43,8 +44,7 @@ func TestBuildPartitionLagMetricsWithoutProgress(t *testing.T) {
 		"orders",
 		1,
 		nil,
-		99,
-		120,
+		batchStats{LastSeq: 99, MessageCount: 120},
 		partitionLagCounts{},
 	)
 
@@ -61,13 +61,13 @@ func TestBuildPartitionLagMetricsWithoutProgress(t *testing.T) {
 
 func TestStaleProgressSQLContainsCoreClauses(t *testing.T) {
 	// 必须 JOIN mq_messages 取已消费消息时间
-	require.Contains(t, staleProgressSQL, "JOIN mq_messages consumed")
-	require.Contains(t, staleProgressSQL, "consumed.id = cgp.last_consumed_message_id")
+	require.Contains(t, staleProgressSQL, "JOIN mq_message_batches consumed")
+	require.Contains(t, staleProgressSQL, "b.last_seq >= cgp.last_consumed_seq")
 	// 必须按天计算落后时间
 	require.Contains(t, staleProgressSQL, "TIMESTAMPDIFF(DAY")
 	require.Contains(t, staleProgressSQL, ">= ?")
 	// 必须排除哨兵值 -1
-	require.Contains(t, staleProgressSQL, "cgp.last_consumed_message_id >= 0")
+	require.Contains(t, staleProgressSQL, "cgp.last_consumed_seq >= 0")
 	// 排序保证最严重的在前
 	require.Contains(t, staleProgressSQL, "ORDER BY stale_days DESC, lag_count DESC")
 }

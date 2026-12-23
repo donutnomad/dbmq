@@ -4,17 +4,17 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/types"
-	"gorm.io/datatypes"
 )
 
 // Message 消息领域实体
 type Message struct {
-	ID         int64             // 全局唯一ID
+	ID         int64             // 全局唯一ID（自增主键，写入时分配）
+	Seq        int64             // 消费序号（提交后由编号器分配），0 表示尚未编号
 	Topic      string            // Topic名称
 	Partition  uint              // 分区号
 	MessageKey string            // 消息的业务Key
 	Headers    map[string]string // 消息头
-	Body       datatypes.JSON    // 消息体
+	Body       []byte            // 消息体，原样保存与返回
 	CreatedAt  time.Time         // 创建时间
 }
 
@@ -30,6 +30,6 @@ func (m *Message) PartitionInfo() types.PartitionInfo {
 type FetchRequest struct {
 	Topic     string // Topic名称
 	Partition uint   // 分区号
-	AfterID   int64  // 获取此ID之后的消息
+	AfterSeq  int64  // 获取此序号之后的消息
 	Limit     int    // 获取限制
 }

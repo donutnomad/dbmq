@@ -26,3 +26,14 @@ func (t *Topic) GetConfig(key string) (float64, bool) {
 	}
 	return 0, false
 }
+
+// Retention 返回消息保留时长：retention_ms 优先于 retention_hours，均未配置时使用 fallback
+func (t *Topic) Retention(fallback time.Duration) time.Duration {
+	if ms, _ := t.GetConfig("retention_ms"); ms > 0 {
+		return time.Duration(ms) * time.Millisecond
+	}
+	if hours, _ := t.GetConfig("retention_hours"); hours > 0 {
+		return time.Duration(hours) * time.Hour
+	}
+	return fallback
+}

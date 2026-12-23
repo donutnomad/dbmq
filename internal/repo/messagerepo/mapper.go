@@ -5,7 +5,7 @@ import (
 	"gorm.io/datatypes"
 )
 
-// ToDomain 从数据库模型转换为领域实体
+// ToDomain 从数据库模型转换为领域实体（Seq 由批次决定，需调用方填充）
 func ToDomain(msg *MessagePO) *message.Message {
 	if msg == nil {
 		return nil

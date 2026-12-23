@@ -8,10 +8,12 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/db/migration"
+	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
 )
 
@@ -23,7 +25,7 @@ type AdminClient struct {
 // NewAdminClient 创建新的管理客户端实例
 func NewAdminClient(db repo.DB) *AdminClient {
 	return &AdminClient{
-		db: db,
+		db: interfaces.Plain(db),
 	}
 }
 
@@ -31,6 +33,24 @@ func (ac *AdminClient) InitDB() error {
 	return migration.ApplySchemas(ac.db)
 }
 
+// InitLeaderLock 创建名为 lockTable 的选主锁表及其成员表（lockTable + "_members"），已存在时不做任何事。
+// InitDB 已创建默认的 mq_coordinator_leader_lock；仅当 CoordinatorConfig.LockTable 使用其他表名时才需要调用
+func (ac *AdminClient) InitLeaderLock(lockTable string) error {
+	return migration.CreateLeaderLockTables(ac.db, lockTable)
+}
+
+// MigrateToSeq 将旧版（按消息 ID 消费）的数据库迁移为按 seq 消费。
+// 必须在停止所有生产者、消费者和协调器后执行；force 跳过在线消费者检查。
+func (ac *AdminClient) MigrateToSeq(ctx context.Context, force bool) error {
+	return migration.MigrateToSeq(ctx, ac.db, force)
+}
+
+// RollbackFromSeq 回滚 MigrateToSeq，供退回旧版程序使用，同样必须停机执行。
+func (ac *AdminClient) RollbackFromSeq(ctx context.Context, force bool) error {
+	return migration.RollbackFromSeq(ctx, ac.db, force)
+}
+
+// CreateTopicIfNotExist 创建 Topic，已存在时视为成功。可由多个实例并发调用
 func (ac *AdminClient) CreateTopicIfNotExist(ctx context.Context, req NewTopicRequest) error {
 	err := ac.CreateTopic(ctx, req)
 	if err != nil {
@@ -140,13 +160,32 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 		return nil
 	}
 
-	// 在事务中执行删除操作
-	return ac.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	for _, topicName := range topicNames {
+		var n int64
+		if err := ac.db.WithContext(ctx).Model(&topicrepo.TopicPO{}).Where("topic_name = ?", topicName).Count(&n).Error; err != nil {
+			return fmt.Errorf("failed to find topic %s: %w", topicName, err)
+		}
+		if n == 0 {
+			return &ErrUnknownTopicOrPartition{Topic: topicName}
+		}
+	}
+	// 消息先在多个小事务中删除；中途失败时 Topic 仍存在，可重新执行
+	for _, topicName := range topicNames {
+		if err := messagerepo.DeleteTopicMessages(ctx, ac.db, topicName); err != nil {
+			return fmt.Errorf("failed to delete messages for topic %s: %w", topicName, err)
+		}
+	}
+
+	return interfaces.Guarded(ac.db).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 删除Topic相关的所有数据
 		for _, topicName := range topicNames {
-			// 1. 删除消息
+			// 1. 删除上一步之后新写入的消息
 			if err := tx.Where("topic = ?", topicName).Delete(&messagerepo.MessagePO{}).Error; err != nil {
 				return fmt.Errorf("failed to delete messages for topic %s: %w", topicName, err)
+			}
+
+			if err := tx.Where("topic = ?", topicName).Delete(&messagerepo.BatchPO{}).Error; err != nil {
+				return fmt.Errorf("failed to delete message batches for topic %s: %w", topicName, err)
 			}
 
 			// 2. 删除消费组偏移量
@@ -219,7 +258,17 @@ func (ac *AdminClient) createTopicInDB(ctx context.Context, req NewTopicRequest)
 		topic.Configs = configBytes
 	}
 	if err := ac.db.WithContext(ctx).Create(topic).Error; err != nil {
+		// 存在性检查之后，可能已有其他实例抢先创建
+		if isDuplicateKey(err) {
+			return &ErrTopicAlreadyExists{TopicName: req.Name}
+		}
 		return fmt.Errorf("failed to create topic '%s': %w", req.Name, err)
 	}
 	return nil
+}
+
+// isDuplicateKey 判断是否为主键或唯一键冲突；gorm 开启 TranslateError 时返回的是 gorm.ErrDuplicatedKey
+func isDuplicateKey(err error) bool {
+	var mysqlErr *mysqldriver.MySQLError
+	return errors.Is(err, gorm.ErrDuplicatedKey) || errors.As(err, &mysqlErr) && mysqlErr.Number == 1062
 }

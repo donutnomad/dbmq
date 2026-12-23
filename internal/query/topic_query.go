@@ -1,12 +1,13 @@
 package query
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/donutnomad/dbmq/internal/interfaces"
-	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
 )
 
@@ -33,17 +34,6 @@ type topicQueryMySQL struct {
 	db interfaces.DB
 }
 
-const allTopicPartitionStatsSelectSQL = `
-	topic,
-	` + "`partition`" + `,
-	COALESCE(MIN(id), -1) AS first_message_id,
-	COALESCE(MAX(id), -1) AS last_message_id,
-	COUNT(*) AS message_count,
-	COALESCE(SUM(LENGTH(body)), 0) AS size_bytes,
-	COALESCE(MIN(created_at), '') AS created_at,
-	COALESCE(MAX(created_at), '') AS updated_at
-`
-
 // NewTopicQuery 创建 Topic 查询实例
 func NewTopicQuery(db interfaces.DB) TopicQuery {
 	return &topicQueryMySQL{db: db}
@@ -51,117 +41,48 @@ func NewTopicQuery(db interfaces.DB) TopicQuery {
 
 // GetPartitionStats 获取指定分区的统计信息
 func (q *topicQueryMySQL) GetPartitionStats(ctx context.Context, topicName string, partition uint) (*PartitionStats, error) {
-	var result struct {
-		FirstMessageID int64  `gorm:"column:first_message_id"`
-		LastMessageID  int64  `gorm:"column:last_message_id"`
-		MessageCount   int64  `gorm:"column:message_count"`
-		SizeBytes      int64  `gorm:"column:size_bytes"`
-		CreatedAt      string `gorm:"column:created_at"`
-		UpdatedAt      string `gorm:"column:updated_at"`
-	}
-
-	sql := `
-		SELECT
-			COALESCE(MIN(id), -1) AS first_message_id,
-			COALESCE(MAX(id), -1) AS last_message_id,
-			COUNT(*) AS message_count,
-			COALESCE(SUM(LENGTH(body)), 0) AS size_bytes,
-			COALESCE(MIN(created_at), '') AS created_at,
-			COALESCE(MAX(created_at), '') AS updated_at
-		FROM mq_messages
-		WHERE topic = ? AND ` + "`partition`" + ` = ?`
-
-	if err := q.db.WithContext(ctx).Raw(sql, topicName, partition).Scan(&result).Error; err != nil {
+	batches, err := loadBatchStats(q.db.WithContext(ctx), "topic = ? AND `partition` = ?", topicName, partition)
+	if err != nil {
 		return nil, err
 	}
-
-	return &PartitionStats{
-		Partition:      partition,
-		FirstMessageID: result.FirstMessageID,
-		LastMessageID:  result.LastMessageID,
-		MessageCount:   result.MessageCount,
-		SizeBytes:      result.SizeBytes,
-		CreatedAt:      result.CreatedAt,
-		UpdatedAt:      result.UpdatedAt,
-	}, nil
+	stats := batches.get(topicName, partition).partitionStats()
+	return &stats, nil
 }
 
 // GetTopicStats 获取 Topic 的统计信息 (包含所有分区)
 func (q *topicQueryMySQL) GetTopicStats(ctx context.Context, topicName string, partitionCount uint) (*TopicStats, error) {
-	stats := &TopicStats{
-		Partitions: make([]PartitionStats, partitionCount),
-	}
-
-	for i := range partitionCount {
-		stats.Partitions[i] = PartitionStats{
-			Partition:      i,
-			FirstMessageID: -1,
-			LastMessageID:  -1,
-		}
-	}
-
-	type partitionStatRow struct {
-		Topic          string `gorm:"column:topic"`
-		Partition      uint   `gorm:"column:partition"`
-		FirstMessageID int64  `gorm:"column:first_message_id"`
-		LastMessageID  int64  `gorm:"column:last_message_id"`
-		MessageCount   int64  `gorm:"column:message_count"`
-		SizeBytes      int64  `gorm:"column:size_bytes"`
-		CreatedAt      string `gorm:"column:created_at"`
-		UpdatedAt      string `gorm:"column:updated_at"`
-	}
-
-	var rows []partitionStatRow
-	err := q.db.WithContext(ctx).Model(&messagerepo.MessagePO{}).
-		Select(allTopicPartitionStatsSelectSQL).
-		Where("topic = ?", topicName).
-		Group("topic, `partition`").
-		Find(&rows).Error
+	batches, err := loadBatchStats(q.db.WithContext(ctx), "topic = ?", topicName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get topic stats: %w", err)
 	}
 
-	for _, row := range rows {
-		if row.Partition >= partitionCount {
-			continue
-		}
-		partStats := PartitionStats{
-			Partition:      row.Partition,
-			FirstMessageID: row.FirstMessageID,
-			LastMessageID:  row.LastMessageID,
-			MessageCount:   row.MessageCount,
-			SizeBytes:      row.SizeBytes,
-			CreatedAt:      row.CreatedAt,
-			UpdatedAt:      row.UpdatedAt,
-		}
-		stats.Partitions[row.Partition] = partStats
-		stats.TotalMessages += partStats.MessageCount
-		stats.TotalSize += partStats.SizeBytes
-		if partStats.LastMessageID > stats.LatestOffset {
-			stats.LatestOffset = partStats.LastMessageID
-		}
+	stats := &TopicStats{Partitions: make([]PartitionStats, partitionCount)}
+	for i := range partitionCount {
+		partition := batches.get(topicName, i).partitionStats()
+		stats.Partitions[i] = partition
+		stats.TotalMessages += partition.MessageCount
+		stats.TotalSize += partition.SizeBytes
+		stats.LatestOffset = max(stats.LatestOffset, partition.LastMessageID)
 	}
-
 	return stats, nil
 }
 
 // GetPartitionMessageCount 获取分区消息数量
 func (q *topicQueryMySQL) GetPartitionMessageCount(ctx context.Context, topicName string, partition uint) (int64, error) {
-	var count int64
-	err := q.db.WithContext(ctx).Model(&messagerepo.MessagePO{}).
-		Where("topic = ? AND `partition` = ?", topicName, partition).
-		Count(&count).Error
-	return count, err
+	stats, err := q.GetPartitionStats(ctx, topicName, partition)
+	if err != nil {
+		return 0, err
+	}
+	return stats.MessageCount, nil
 }
 
 // GetPartitionSizeBytes 获取分区存储大小
 func (q *topicQueryMySQL) GetPartitionSizeBytes(ctx context.Context, topicName string, partition uint) (int64, error) {
-	var sizeBytes int64
-	err := q.db.WithContext(ctx).Model(&messagerepo.MessagePO{}).
-		Select("COALESCE(SUM(LENGTH(body)), 0)").
-		Where("topic = ? AND `partition` = ?", topicName, partition).
-		Scan(&sizeBytes).Error
-	return sizeBytes, err
+	stats, err := q.GetPartitionStats(ctx, topicName, partition)
+	if err != nil {
+		return 0, err
+	}
+	return stats.SizeBytes, nil
 }
 
 // GetTopicMetrics 获取 Topic 完整监控指标
@@ -257,38 +178,16 @@ func (q *topicQueryMySQL) GetAllTopicsMetrics(ctx context.Context) ([]TopicMetri
 }
 
 func (q *topicQueryMySQL) GetAllTopicPartitionStats(ctx context.Context) (map[string][]PartitionStats, error) {
-	type partitionStatRow struct {
-		Topic          string `gorm:"column:topic"`
-		Partition      uint   `gorm:"column:partition"`
-		FirstMessageID int64  `gorm:"column:first_message_id"`
-		LastMessageID  int64  `gorm:"column:last_message_id"`
-		MessageCount   int64  `gorm:"column:message_count"`
-		SizeBytes      int64  `gorm:"column:size_bytes"`
-		CreatedAt      string `gorm:"column:created_at"`
-		UpdatedAt      string `gorm:"column:updated_at"`
-	}
-
-	var rows []partitionStatRow
-	err := q.db.WithContext(ctx).Model(&messagerepo.MessagePO{}).
-		Select(allTopicPartitionStatsSelectSQL).
-		Group("topic, `partition`").
-		Find(&rows).Error
+	batches, err := loadBatchStats(q.db.WithContext(ctx), "")
 	if err != nil {
 		return nil, fmt.Errorf("failed to get partition stats: %w", err)
 	}
-
 	statsByTopic := make(map[string][]PartitionStats)
-	for _, row := range rows {
-		statsByTopic[row.Topic] = append(statsByTopic[row.Topic], PartitionStats{
-			Partition:      row.Partition,
-			FirstMessageID: row.FirstMessageID,
-			LastMessageID:  row.LastMessageID,
-			MessageCount:   row.MessageCount,
-			SizeBytes:      row.SizeBytes,
-			CreatedAt:      row.CreatedAt,
-			UpdatedAt:      row.UpdatedAt,
-		})
+	for _, row := range batches.exact {
+		statsByTopic[row.Topic] = append(statsByTopic[row.Topic], row.partitionStats())
 	}
-
+	for _, partitions := range statsByTopic {
+		slices.SortFunc(partitions, func(a, b PartitionStats) int { return cmp.Compare(a.Partition, b.Partition) })
+	}
 	return statsByTopic, nil
 }

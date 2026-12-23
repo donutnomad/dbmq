@@ -7,7 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestAllTopicPartitionStatsSQLQuotesPartition(t *testing.T) {
-	require.True(t, strings.Contains(allTopicPartitionStatsSelectSQL, "`partition`"))
-	require.False(t, strings.Contains(allTopicPartitionStatsSelectSQL, "\n\tpartition,"))
+func TestBatchStatsSQLQuotesPartition(t *testing.T) {
+	require.True(t, strings.Contains(batchStatsSelectSQL, "`partition`"))
+	require.False(t, strings.Contains(batchStatsSelectSQL, " partition,"))
 }

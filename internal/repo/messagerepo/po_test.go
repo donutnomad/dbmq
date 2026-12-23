@@ -1,26 +1,34 @@
 package messagerepo
 
 import (
-	"reflect"
-	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/schema"
 )
 
-func TestMessagePOHasDashboardIndexes(t *testing.T) {
-	messageType := reflect.TypeOf(MessagePO{})
+// 每个二级索引都有写入成本，增删索引时需同步更新 create_tables.sql 与 migration.messageIndexes
+func TestIndexes(t *testing.T) {
+	require.Equal(t, map[string][]string{
+		"idx_topic_partition_created": {"topic", "partition", "created_at"},
+		"idx_topic_created":           {"topic", "created_at"},
+	}, indexesOf(t, &MessagePO{}))
+	require.Equal(t, map[string][]string{
+		"idx_consume":  {"topic", "partition", "last_seq"},
+		"idx_last_seq": {"last_seq"},
+	}, indexesOf(t, &BatchPO{}))
+}
 
-	createdAtTag := messageType.Field(0).Tag.Get("gorm")
-	idTag := messageType.Field(1).Tag.Get("gorm")
-	topicTag := messageType.Field(2).Tag.Get("gorm")
-	partitionTag := messageType.Field(3).Tag.Get("gorm")
-
-	require.True(t, strings.Contains(createdAtTag, "idx_topic_created_id"))
-	require.True(t, strings.Contains(createdAtTag, "idx_topic_partition_created_id"))
-	require.True(t, strings.Contains(idTag, "idx_topic_created_id"))
-	require.True(t, strings.Contains(idTag, "idx_topic_partition_created_id"))
-	require.True(t, strings.Contains(topicTag, "idx_topic_created_id"))
-	require.True(t, strings.Contains(topicTag, "idx_topic_partition_created_id"))
-	require.True(t, strings.Contains(partitionTag, "idx_topic_partition_created_id"))
+func indexesOf(t *testing.T, model any) map[string][]string {
+	t.Helper()
+	s, err := schema.Parse(model, &sync.Map{}, schema.NamingStrategy{})
+	require.NoError(t, err)
+	got := map[string][]string{}
+	for _, idx := range s.ParseIndexes() {
+		for _, f := range idx.Fields {
+			got[idx.Name] = append(got[idx.Name], f.DBName)
+		}
+	}
+	return got
 }

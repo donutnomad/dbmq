@@ -3,6 +3,7 @@ package dbmq
 import (
 	"context"
 	"errors"
+	"maps"
 	"sync"
 	"testing"
 	"time"
@@ -164,14 +165,14 @@ func (m *mockProgressRepo) GetCommittedOffsets(ctx context.Context, groupID stri
 	return m.committedOffsets, m.getCommittedErr
 }
 
-func (m *mockProgressRepo) CommitOffset(ctx context.Context, groupID string, generationID uint, partition types.PartitionInfo, lastConsumedMessageID int64) error {
+func (m *mockProgressRepo) CommitOffset(ctx context.Context, groupID string, generationID uint, partition types.PartitionInfo, lastConsumedSeq int64) error {
 	return nil
 }
 
 func (m *mockProgressRepo) BatchCommitOffsets(ctx context.Context, groupID string, generationID uint, consumedIDs map[types.PartitionInfo]int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.batchCommitCalls = append(m.batchCommitCalls, batchCommitCall{groupID: groupID, generationID: generationID, consumedIds: consumedIDs})
+	m.batchCommitCalls = append(m.batchCommitCalls, batchCommitCall{groupID: groupID, generationID: generationID, consumedIds: maps.Clone(consumedIDs)})
 	return m.batchCommitErr
 }
 
@@ -181,7 +182,7 @@ func (m *mockProgressRepo) BatchCommitOffsetsWithWatermark(ctx context.Context, 
 	return m.batchCommitWaterErr
 }
 
-func (m *mockProgressRepo) CommitWithSubscriptionRegistration(ctx context.Context, groupID string, generationID uint, partition types.PartitionInfo, lastConsumedMessageID, subscriptionStartWatermark int64) error {
+func (m *mockProgressRepo) CommitWithSubscriptionRegistration(ctx context.Context, groupID string, generationID uint, partition types.PartitionInfo, lastConsumedSeq, subscriptionStartWatermark int64) error {
 	return nil
 }
 
@@ -210,14 +211,15 @@ type mockMessageRepo struct {
 	mu sync.Mutex
 
 	// Call records
-	fetchBatchCalls    []fetchBatchCall
-	latestIDsCallCount int
+	fetchBatchCalls     []fetchBatchCall
+	latestSeqsCallCount int
 
 	// Return value controls
-	latestIDs        map[types.PartitionInfo]int64
-	latestIDsErr     error
+	latestSeqs       map[types.PartitionInfo]int64
+	latestSeqsErr    error
 	fetchedMessages  []*message.Message
 	fetchMessagesErr error
+	hasNew           bool
 	fetchBatchFn     func(context.Context, []message.FetchRequest) ([]*message.Message, error)
 }
 
@@ -227,7 +229,7 @@ type fetchBatchCall struct {
 
 func newMockMessageRepo() *mockMessageRepo {
 	return &mockMessageRepo{
-		latestIDs: make(map[types.PartitionInfo]int64),
+		latestSeqs: make(map[types.PartitionInfo]int64),
 	}
 }
 
@@ -235,7 +237,7 @@ func (m *mockMessageRepo) CreateBatch(ctx context.Context, messages []*message.M
 	return nil
 }
 
-func (m *mockMessageRepo) Fetch(ctx context.Context, topic string, partition uint, afterID int64, limit int) ([]*message.Message, error) {
+func (m *mockMessageRepo) Fetch(ctx context.Context, topic string, partition uint, afterSeq int64, limit int) ([]*message.Message, error) {
 	return nil, nil
 }
 
@@ -253,7 +255,7 @@ func (m *mockMessageRepo) FetchBatch(ctx context.Context, requests []message.Fet
 	return fetchedMessages, fetchMessagesErr
 }
 
-func (m *mockMessageRepo) GetLatestID(ctx context.Context, topic string, partition uint) (int64, error) {
+func (m *mockMessageRepo) GetLatestSeq(ctx context.Context, topic string, partition uint) (int64, error) {
 	return 0, nil
 }
 
@@ -263,24 +265,30 @@ func (m *mockMessageRepo) getFetchBatchCalls() []fetchBatchCall {
 	return append([]fetchBatchCall(nil), m.fetchBatchCalls...)
 }
 
-func (m *mockMessageRepo) GetLatestIDs(ctx context.Context, partitions []types.PartitionInfo) (map[types.PartitionInfo]int64, error) {
+func (m *mockMessageRepo) GetLatestSeqs(ctx context.Context, partitions []types.PartitionInfo) (map[types.PartitionInfo]int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.latestIDsCallCount++
-	return m.latestIDs, m.latestIDsErr
+	m.latestSeqsCallCount++
+	return m.latestSeqs, m.latestSeqsErr
 }
 
-func (m *mockMessageRepo) getLatestIDsCallCount() int {
+func (m *mockMessageRepo) getLatestSeqsCallCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.latestIDsCallCount
+	return m.latestSeqsCallCount
 }
 
-func (m *mockMessageRepo) DeleteConsumed(ctx context.Context, topic string, partition uint, maxID int64, retentionDate time.Time, limit int) (int64, error) {
+func (m *mockMessageRepo) HasNew(ctx context.Context, requests []message.FetchRequest) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hasNew, nil
+}
+
+func (m *mockMessageRepo) AssignSeqs(ctx context.Context, limit int) (int, error) {
 	return 0, nil
 }
 
-func (m *mockMessageRepo) DeleteExpired(ctx context.Context, topic string, partition uint, retentionDate time.Time, limit int) (int64, error) {
+func (m *mockMessageRepo) DeleteExpired(ctx context.Context, topic string, partition uint, maxSeq int64, retentionDate time.Time, limit int) (int64, error) {
 	return 0, nil
 }
 
@@ -536,9 +544,9 @@ func TestConsumerActor_Heartbeat_StateTransition(t *testing.T) {
 		}
 		mocks.progress.committedOffsets = []*consumerprogress.Progress{
 			{
-				Topic:                 "test-topic",
-				Partition:             0,
-				LastConsumedMessageID: 100,
+				Topic:           "test-topic",
+				Partition:       0,
+				LastConsumedSeq: 100,
 			},
 		}
 
@@ -1019,13 +1027,17 @@ func TestConsumerActor_Acknowledge(t *testing.T) {
 			GroupID: "test-group",
 		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
 
+		p0 := types.PartitionInfo{Topic: "test-topic", Partition: 0}
+		p1 := types.PartitionInfo{Topic: "test-topic", Partition: 1}
+		actor.assignment = []types.PartitionInfo{p0, p1}
 		actor.Start()
 		defer actor.Stop()
 
 		messages := []ConsumerMessage{
-			{Topic: "test-topic", Partition: 0, ID: 10},
-			{Topic: "test-topic", Partition: 0, ID: 20},
-			{Topic: "test-topic", Partition: 1, ID: 5},
+			{Topic: "test-topic", Partition: 0, ID: 30, Seq: 10},
+			{Topic: "test-topic", Partition: 0, ID: 3, Seq: 20},
+			{Topic: "test-topic", Partition: 1, ID: 50, Seq: 5},
+			{Topic: "test-topic", Partition: 2, ID: 60, Seq: 9}, // 未分配的分区应被忽略
 		}
 
 		actor.Acknowledge(messages...)
@@ -1034,8 +1046,20 @@ func TestConsumerActor_Acknowledge(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 
 		// Verify offsets are tracked (max per partition)
-		assert.Equal(t, int64(20), actor.offsetsToCommit[types.PartitionInfo{Topic: "test-topic", Partition: 0}])
-		assert.Equal(t, int64(5), actor.offsetsToCommit[types.PartitionInfo{Topic: "test-topic", Partition: 1}])
+		assert.Equal(t, map[types.PartitionInfo]int64{p0: 20, p1: 5}, actor.offsetsToCommit)
+		assert.Empty(t, actor.consumedSeqs, "手动提交模式下，提交前拉取位置不前进")
+	})
+
+	t.Run("acknowledge ignores messages without seq", func(t *testing.T) {
+		mocks := newMockConsumerRepos()
+		actor := NewConsumerActor(ConsumerConfig{GroupID: "test-group"},
+			WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(NewFakeClock(time.Now())))
+		actor.Start()
+
+		actor.Acknowledge(ConsumerMessage{Topic: "test-topic", Partition: 0, ID: 10})
+		actor.Stop()
+
+		assert.Empty(t, actor.offsetsToCommit)
 	})
 
 	t.Run("acknowledge with empty messages does nothing", func(t *testing.T) {
@@ -1197,7 +1221,7 @@ func TestConsumerActor_Rebalance(t *testing.T) {
 			},
 		}
 		mocks.progress.committedOffsets = []*consumerprogress.Progress{
-			{Topic: "test-topic", Partition: 0, LastConsumedMessageID: 100},
+			{Topic: "test-topic", Partition: 0, LastConsumedSeq: 100},
 		}
 
 		actor := NewConsumerActor(ConsumerConfig{
@@ -1226,8 +1250,8 @@ func TestConsumerActor_Rebalance(t *testing.T) {
 			},
 		})
 		mocks.progress.setCommittedOffsets([]*consumerprogress.Progress{
-			{Topic: "test-topic", Partition: 0, LastConsumedMessageID: 100},
-			{Topic: "test-topic", Partition: 1, LastConsumedMessageID: 200},
+			{Topic: "test-topic", Partition: 0, LastConsumedSeq: 100},
+			{Topic: "test-topic", Partition: 1, LastConsumedSeq: 200},
 		})
 
 		// Trigger another heartbeat to detect generation change
@@ -1255,7 +1279,7 @@ func TestConsumerActor_Rebalance(t *testing.T) {
 			},
 		}
 		mocks.progress.committedOffsets = []*consumerprogress.Progress{
-			{Topic: "test-topic", Partition: 0, LastConsumedMessageID: 100},
+			{Topic: "test-topic", Partition: 0, LastConsumedSeq: 100},
 		}
 
 		actor := NewConsumerActor(ConsumerConfig{
@@ -1304,8 +1328,8 @@ func TestConsumerActor_Rebalance(t *testing.T) {
 		mocks.progress.mu.Lock()
 		mocks.progress.getCommittedErr = nil
 		mocks.progress.committedOffsets = []*consumerprogress.Progress{
-			{Topic: "test-topic", Partition: 0, LastConsumedMessageID: 100},
-			{Topic: "test-topic", Partition: 1, LastConsumedMessageID: 200},
+			{Topic: "test-topic", Partition: 0, LastConsumedSeq: 100},
+			{Topic: "test-topic", Partition: 1, LastConsumedSeq: 200},
 		}
 		mocks.progress.mu.Unlock()
 
@@ -1328,7 +1352,7 @@ func TestConsumerActor_ConsumeFromLatestPausesWhenLatestIDLookupFails(t *testing
 		GenerationID:       1,
 		AssignedPartitions: []types.PartitionInfo{partition},
 	})
-	mocks.message.latestIDsErr = errors.New("latest ID query failed")
+	mocks.message.latestSeqsErr = errors.New("latest ID query failed")
 
 	actor := NewConsumerActor(ConsumerConfig{
 		GroupID:           "test-group",
@@ -1340,15 +1364,15 @@ func TestConsumerActor_ConsumeFromLatestPausesWhenLatestIDLookupFails(t *testing
 	actor.SubscribeTopics("test-topic")
 
 	require.Eventually(t, func() bool {
-		return mocks.message.getLatestIDsCallCount() > 0 && actor.State() == StateJoining
+		return mocks.message.getLatestSeqsCallCount() > 0 && actor.State() == StateJoining
 	}, time.Second, 10*time.Millisecond)
 	pausedState := getActorState(t, actor)
 	require.Equal(t, uint(0), pausedState.GenerationID)
 	require.Empty(t, pausedState.Assignment)
 
 	mocks.message.mu.Lock()
-	mocks.message.latestIDsErr = nil
-	mocks.message.latestIDs[partition] = 42
+	mocks.message.latestSeqsErr = nil
+	mocks.message.latestSeqs[partition] = 42
 	mocks.message.mu.Unlock()
 
 	require.Eventually(t, func() bool {
@@ -1361,7 +1385,7 @@ func TestConsumerActor_ConsumeFromLatestPausesWhenLatestIDLookupFails(t *testing
 	require.NoError(t, err)
 	requests := mocks.message.getFetchBatchCalls()
 	require.NotEmpty(t, requests)
-	require.Equal(t, int64(41), requests[len(requests)-1].requests[0].AfterID)
+	require.Equal(t, int64(42), requests[len(requests)-1].requests[0].AfterSeq, "seq=42 是历史消息，不应投递")
 }
 
 // TestBug_CoordinatorRaceWindow 复现 coordinator 两阶段提交竞态导致消费者永久卡死的 bug。
@@ -1451,7 +1475,7 @@ func TestBug_CoordinatorRaceWindow(t *testing.T) {
 			},
 		})
 		mocks.progress.setCommittedOffsets([]*consumerprogress.Progress{
-			{Topic: "test-topic", Partition: 0, LastConsumedMessageID: 0},
+			{Topic: "test-topic", Partition: 0, LastConsumedSeq: 0},
 		})
 
 		// 触发心跳：gen=510 != currentGen=509，触发 doRebalance(510, [p0])
@@ -2241,7 +2265,7 @@ func TestConsumerActor_Poll_OffsetsTakenAfterWait(t *testing.T) {
 
 	// 初始已提交位置为 10
 	mocks.progress.committedOffsets = []*consumerprogress.Progress{
-		{Topic: "test-topic", Partition: 0, LastConsumedMessageID: 10},
+		{Topic: "test-topic", Partition: 0, LastConsumedSeq: 10},
 	}
 
 	actor := startReadyActorWithWaiter(t, mocks, fakeClock, waiter)
@@ -2260,7 +2284,7 @@ func TestConsumerActor_Poll_OffsetsTakenAfterWait(t *testing.T) {
 	}
 
 	// 等待期间确认并提交到 42
-	actor.Acknowledge(ConsumerMessage{Topic: "test-topic", Partition: 0, ID: 42})
+	actor.Acknowledge(ConsumerMessage{Topic: "test-topic", Partition: 0, ID: 7, Seq: 42})
 	require.NoError(t, actor.CommitSync(context.Background()))
 
 	close(waiter.release)
@@ -2275,7 +2299,33 @@ func TestConsumerActor_Poll_OffsetsTakenAfterWait(t *testing.T) {
 	require.NotEmpty(t, calls, "Poll 应执行了 FetchBatch")
 	lastCall := calls[len(calls)-1]
 	require.Len(t, lastCall.requests, 1)
-	assert.Equal(t, int64(42), lastCall.requests[0].AfterID, "fetch 应使用等待后（commit 推进过）的 offset")
+	assert.Equal(t, int64(42), lastCall.requests[0].AfterSeq, "fetch 应使用等待后（commit 推进过）的 offset")
+}
+
+// TestConsumerActor_Poll_UnsequencedMessagesDoNotFloodDB 没有 Coordinator 运行时消息一直未编号：
+// HasNew 始终为 true 但拉取不到。Poll 必须等满 timeout，且重试额度用完后每次最多拉取 2 次（等待前后各一次）。
+func TestConsumerActor_Poll_UnsequencedMessagesDoNotFloodDB(t *testing.T) {
+	mocks := newMockConsumerRepos()
+	mocks.message.hasNew = true
+	actor := startReadyActorWithWaiter(t, mocks, NewFakeClock(time.Now()), nil)
+	defer actor.Stop()
+
+	poll := func(timeout time.Duration) (fetches int) {
+		before, start := len(mocks.message.getFetchBatchCalls()), time.Now()
+		messages, err := actor.Poll(context.Background(), timeout)
+		require.NoError(t, err)
+		require.Empty(t, messages)
+		require.GreaterOrEqual(t, time.Since(start), timeout, "Poll 空转")
+		return len(mocks.message.getFetchBatchCalls()) - before
+	}
+	assert.Equal(t, len(notifiedFetchRetryDelays)+2, poll(maxNotifiedFetchRetry))
+	for range 3 {
+		poll(100 * time.Millisecond) // 用完剩余的重试额度
+	}
+	for range 3 {
+		assert.Equal(t, 2, poll(100*time.Millisecond))
+	}
+	assert.Equal(t, 1, poll(0), "timeout=0 时不检查")
 }
 
 // getActorState 通过命令通道线程安全地读取 actor 状态
@@ -2429,7 +2479,7 @@ func TestConsumerActor_ConcurrentAccess(t *testing.T) {
 					actor.Acknowledge(ConsumerMessage{
 						Topic:     "test-topic",
 						Partition: uint(id % 3),
-						ID:        int64(j),
+						Seq:       int64(j + 1),
 					})
 				}
 			}(i)
@@ -2468,6 +2518,7 @@ func TestConsumerActor_AutoCommitLoop(t *testing.T) {
 			HeartbeatInterval:  10 * time.Second,
 		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
 
+		actor.assignment = []types.PartitionInfo{{Topic: "test-topic", Partition: 0}}
 		actor.Start()
 		defer actor.Stop()
 
@@ -2478,7 +2529,7 @@ func TestConsumerActor_AutoCommitLoop(t *testing.T) {
 		actor.Acknowledge(ConsumerMessage{
 			Topic:     "test-topic",
 			Partition: 0,
-			ID:        100,
+			Seq:       100,
 		})
 
 		// Wait for the acknowledge command to be processed
@@ -2499,4 +2550,42 @@ func TestConsumerActor_AutoCommitLoop(t *testing.T) {
 
 		assert.GreaterOrEqual(t, commitCount, 1)
 	})
+}
+
+// 自动提交模式：确认后拉取位置立即前进；重平衡时先以旧代际提交，再读取新分配的进度。
+func TestConsumerActor_AutoCommit_AcknowledgeAndRebalance(t *testing.T) {
+	mocks := newMockConsumerRepos()
+	actor := startReadyActorWithConfig(t, mocks, NewFakeClock(time.Now()), newBlockingWaiter(), ConsumerConfig{
+		GroupID:            "test-group",
+		HeartbeatInterval:  time.Second,
+		ConsumeStrategy:    ConsumeFromEarliest,
+		EnableAutoCommit:   true,
+		AutoCommitInterval: time.Hour,
+	}) // Ready: gen=1, [p0]
+	defer actor.Stop()
+
+	p0 := types.PartitionInfo{Topic: "test-topic", Partition: 0}
+	p1 := types.PartitionInfo{Topic: "test-topic", Partition: 1}
+	actor.Acknowledge(ConsumerMessage{Topic: "test-topic", Partition: 0, Seq: 42})
+	snap, err := actor.pollSnapshot(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, int64(42), snap.Offsets[p0], "已确认的消息不应再次投递")
+
+	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 2, AssignedPartitions: []types.PartitionInfo{p1}})
+	cmd := NewRebalanceCmd(context.Background(), 2, []types.PartitionInfo{p1})
+	result, err := sendCmd(actor, cmd, cmd.ResultChan())
+	require.NoError(t, err)
+	require.NoError(t, result)
+
+	mocks.progress.mu.Lock()
+	calls := mocks.progress.batchCommitCalls
+	mocks.progress.mu.Unlock()
+	require.Equal(t, []batchCommitCall{{groupID: "test-group", generationID: 1, consumedIds: map[types.PartitionInfo]int64{p0: 42}}}, calls)
+
+	// 撤销后的迟到确认不得再提交
+	actor.Acknowledge(ConsumerMessage{Topic: "test-topic", Partition: 0, Seq: 50})
+	require.NoError(t, actor.CommitSync(context.Background()))
+	mocks.progress.mu.Lock()
+	defer mocks.progress.mu.Unlock()
+	require.Len(t, mocks.progress.batchCommitCalls, 1)
 }

@@ -11,9 +11,9 @@ type Progress struct {
 	GroupID                    string    // 消费组ID
 	Topic                      string    // Topic名称
 	Partition                  uint      // 分区号
-	LastConsumedMessageID      int64     // 最后成功消费的消息ID
+	LastConsumedSeq            int64     // 最后成功消费的消息序号(seq)
 	SubscriptionRegisteredAt   time.Time // 消费组首次订阅此分区的时间
-	SubscriptionStartWatermark int64     // 订阅时topic的最新消息ID
+	SubscriptionStartWatermark int64     // 订阅时topic的最新消息序号(seq)
 	GenerationID               uint      // 最后更新此记录时的代际ID
 	Metadata                   string    // 可选的元数据信息
 	UpdatedAt                  time.Time // 更新时间
@@ -29,6 +29,6 @@ func (p *Progress) PartitionInfo() types.PartitionInfo {
 
 // ProgressWithWatermark 包含消费进度和初始水位线的结构
 type ProgressWithWatermark struct {
-	LastConsumedMessageID      int64 // 最后成功消费的消息ID
+	LastConsumedSeq            int64 // 最后成功消费的消息序号(seq)
 	SubscriptionStartWatermark int64 // 订阅时的水位线
 }

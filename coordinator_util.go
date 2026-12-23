@@ -121,52 +121,70 @@ func hasSameMemberTopics(memberTopics map[string]string, consumers []*heartbeat.
 	})
 }
 
-// calculateAssignments 使用稳定的轮询策略在消费者之间分配分区，支持手动分配覆盖。
-// 通过对消费者和分区进行排序，确保分配结果是确定性的，并在消费者增减时最小化分区迁移的开销。
-// manualAssignments 参数允许为特定消费者指定固定的分区分配，这些分区不会参与自动轮询分配。
+// calculateAssignments 在消费者之间均衡分配分区，支持手动分配覆盖。每个分区最多分配给一个消费者：
+//  1. 手动规则命中的分区，分给命中的消费者之一；
+//  2. 其余分区分给没有手动分区的消费者。持有手动分区的消费者只消费指定的分区，因此其余分区可能无人消费。
+//
+// 分区只会分配给订阅了对应 Topic 的消费者，并优先分给当前分区数最少者；订阅一致且无手动规则时等价于轮询。
+// 通过对消费者和分区进行排序，确保分配结果是确定性的。
 func calculateAssignments(
 	consumers []*heartbeat.Heartbeat,
 	partitions []types.PartitionInfo,
 	manualAssignments map[string][]types.PartitionInfo,
 ) map[string][]types.PartitionInfo {
 	assignments := make(map[string][]types.PartitionInfo, len(consumers))
-	if len(consumers) == 0 {
-		return assignments
-	}
 
 	utils.SortHeartbeatsByID(consumers)
 	utils.SortPartitionsByTopicAndPartition(partitions)
 
-	manualAssignedPartitions := make(map[types.PartitionInfo]struct{})
-	autoConsumerIDs := make([]string, 0, len(consumers))
-
 	for _, consumer := range consumers {
-		consumerID := consumer.ConsumerID
-		manualParts := manualAssignments[consumerID]
+		assignments[consumer.ConsumerID] = []types.PartitionInfo{}
+	}
 
-		if len(manualParts) > 0 {
-			assignments[consumerID] = manualParts
-			for _, partition := range manualParts {
-				manualAssignedPartitions[partition] = struct{}{}
+	// assign 将分区分给候选者中订阅了该 Topic 且分区数最少的一个，没有合适的候选者时返回 false
+	assign := func(partition types.PartitionInfo, eligible func(consumerID string) bool) bool {
+		target := ""
+		for _, consumer := range consumers {
+			id := consumer.ConsumerID
+			if !eligible(id) || !isSubscribed(consumer, partition.Topic) {
+				continue
 			}
-			continue
+			if target == "" || len(assignments[id]) < len(assignments[target]) {
+				target = id
+			}
 		}
-
-		assignments[consumerID] = []types.PartitionInfo{}
-		autoConsumerIDs = append(autoConsumerIDs, consumerID)
+		if target == "" {
+			return false
+		}
+		assignments[target] = append(assignments[target], partition)
+		return true
 	}
 
-	remainingPartitions := lo.Filter(partitions, func(partition types.PartitionInfo, _ int) bool {
-		_, assigned := manualAssignedPartitions[partition]
-		return !assigned
+	pinned := make(map[string]bool) // 持有手动分区的消费者
+	remaining := lo.Filter(partitions, func(partition types.PartitionInfo, _ int) bool {
+		return !assign(partition, func(id string) bool {
+			return lo.SomeBy(manualAssignments[id], func(m types.PartitionInfo) bool {
+				return m.Partition == partition.Partition && strings.EqualFold(m.Topic, partition.Topic)
+			})
+		})
 	})
-
-	if len(autoConsumerIDs) > 0 {
-		for i, partition := range remainingPartitions {
-			consumerID := autoConsumerIDs[i%len(autoConsumerIDs)]
-			assignments[consumerID] = append(assignments[consumerID], partition)
-		}
+	for id, assigned := range assignments {
+		pinned[id] = len(assigned) > 0
 	}
 
+	for _, partition := range remaining {
+		if !assign(partition, func(id string) bool { return !pinned[id] }) {
+			logger.GetLogger().Warn("[LEADER] 分区没有可用的消费者，消息将积压；请检查手动分配规则或增加消费者",
+				"component", "coordinator", "topic", partition.Topic, "partition", partition.Partition)
+		}
+	}
 	return assignments
+}
+
+// isSubscribed 判断消费者是否订阅了 Topic。
+// Topic 按数据库排序规则查找，不区分大小写，此处保持一致，否则大小写不同的订阅会分不到分区。
+func isSubscribed(consumer *heartbeat.Heartbeat, topicName string) bool {
+	return lo.SomeBy(consumer.SubscribedTopics, func(name string) bool {
+		return strings.EqualFold(name, topicName)
+	})
 }

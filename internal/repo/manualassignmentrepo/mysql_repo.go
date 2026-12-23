@@ -3,6 +3,7 @@ package manualassignmentrepo
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/donutnomad/dbmq/internal/domain/manualassignment"
@@ -106,8 +107,17 @@ func (r *mysqlRepo) GetMatching(ctx context.Context, groupID string, consumerIDs
 // 支持两种匹配模式:
 //   - 精确匹配: pattern 不以 * 结尾，要求 consumerID == pattern
 //   - 前缀匹配: pattern 以 * 结尾，去掉 * 后对 consumerID 做前缀匹配
+//
+// 同一分区被精确规则命中时忽略前缀规则。多个消费者命中同一分区时全部返回，由分配算法从中选择一个。
 func matchAssignments(assignments []AssignmentPO, consumerIDs []string) map[string][]types.PartitionInfo {
 	result := make(map[string][]types.PartitionInfo)
+
+	exact := make(map[types.PartitionInfo]bool)
+	for _, a := range assignments {
+		if slices.Contains(consumerIDs, a.ConsumerIDPattern) {
+			exact[types.PartitionInfo{Topic: a.Topic, Partition: a.Partition}] = true
+		}
+	}
 
 	for _, assignment := range assignments {
 		pattern := assignment.ConsumerIDPattern
@@ -117,6 +127,9 @@ func matchAssignments(assignments []AssignmentPO, consumerIDs []string) map[stri
 		}
 
 		if strings.HasSuffix(pattern, "*") {
+			if exact[partition] {
+				continue
+			}
 			prefix := strings.TrimSuffix(pattern, "*")
 			for _, consumerID := range consumerIDs {
 				if strings.HasPrefix(consumerID, prefix) {

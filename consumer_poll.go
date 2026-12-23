@@ -148,6 +148,7 @@ func (c *Consumer) PollLoop(ctx context.Context, timeout time.Duration, onMessag
 }
 
 // Poll 从订阅的Topic和分区中拉取消息
+// timeout 是没有新消息时的最长等待时间；已有尚未投递过的消息时立即返回
 // 会返回的错误:
 // - ErrFailedFetchMessage（包括内部数据库查询超时；应优先使用 errors.As 分类）
 // - ErrRebalanceInProgress

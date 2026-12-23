@@ -9,6 +9,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
 	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
 	"github.com/donutnomad/dbmq/internal/domain/message"
+	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
@@ -64,6 +65,7 @@ func WithConsumerNotifier(notifier Notifier) ConsumerOption {
 func NewConsumer(config ConsumerConfig, opts ...ConsumerOption) (*Consumer, error) {
 	// 自动包装 Redis 客户端, 支持 Redis 7.0+ 集群下的 sharded pub/sub (对调用方透明)
 	config.Redis = wrapSharded(config.Redis)
+	config.DB = interfaces.Plain(config.DB)
 
 	// 如果启用了自动提交但没有设置间隔，使用默认值5秒
 	if config.EnableAutoCommit && config.AutoCommitInterval == 0 {
@@ -144,7 +146,7 @@ func (c *Consumer) GetLastAutoCommitTime() time.Time {
 }
 
 // Acknowledge 确认一批消息已经成功处理
-// 这会将这批消息中最大的偏移量标记为准备提交
+// 这会将这批消息中最大的 Seq 标记为准备提交
 // 在自动提交模式下，后台循环会提交这些偏移量
 // 在手动提交模式下，您仍需调用 CommitSync 来实际提交
 func (c *Consumer) Acknowledge(messages ...ConsumerMessage) {
@@ -161,8 +163,13 @@ func (c *Consumer) CommitSync(ctx context.Context) error {
 // CommitMessage 提交单个消息ACK
 // ctx 用于控制超时
 func (c *Consumer) CommitMessage(ctx context.Context, msg ConsumerMessage) error {
-	c.logger().Debug(fmt.Sprintf("🔍 [CommitMessage] Topic: %s, Partition: %d, ID: %d",
-		msg.Topic, msg.Partition, msg.ID))
+	c.logger().Debug(fmt.Sprintf("🔍 [CommitMessage] Topic: %s, Partition: %d, ID: %d, Seq: %d",
+		msg.Topic, msg.Partition, msg.ID, msg.Seq))
+
+	if msg.Seq <= 0 {
+		// 只有手工构造的消息才会没有 Seq。忽略并返回成功会使该消息反复投递而无从察觉
+		return fmt.Errorf("commit message %d of %s-%d: Seq is required, pass the message returned by Poll", msg.ID, msg.Topic, msg.Partition)
+	}
 
 	// 先 Acknowledge，然后 CommitSync
 	c.actor.Acknowledge(msg)

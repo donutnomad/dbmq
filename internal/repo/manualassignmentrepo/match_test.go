@@ -110,6 +110,17 @@ func TestMatchAssignments(t *testing.T) {
 			},
 		},
 		{
+			name: "同一分区精确规则优先于前缀规则",
+			assignments: []AssignmentPO{
+				{ConsumerIDPattern: "worker-*", Topic: "orders", Partition: 0},
+				{ConsumerIDPattern: "worker-2", Topic: "orders", Partition: 0},
+			},
+			consumerIDs: []string{"worker-1", "worker-2"},
+			want: map[string][]types.PartitionInfo{
+				"worker-2": {p("orders", 0)},
+			},
+		},
+		{
 			name: "精确匹配不做前缀匹配",
 			assignments: []AssignmentPO{
 				{ConsumerIDPattern: "worker", Topic: "orders", Partition: 0},

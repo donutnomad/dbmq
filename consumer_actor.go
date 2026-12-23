@@ -13,6 +13,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
 	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
 	"github.com/donutnomad/dbmq/internal/domain/message"
+	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/pkg/utils"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
@@ -21,8 +22,8 @@ import (
 	"github.com/donutnomad/dbmq/logger"
 )
 
-// firstMessageId 数据库的消息ID主键是从1开始的
-const firstMessageId = int64(1)
+// firstSeq 消费序号从 1 开始
+const firstSeq = int64(1)
 
 // ConsumerActor 管理 Consumer 所有状态的 Actor
 // 所有状态修改都在单一 goroutine 中执行，无需锁
@@ -35,12 +36,12 @@ type ConsumerActor struct {
 	cmdCh chan Command
 
 	// 状态（只在 actor 内访问，无锁）
-	stateMachine             *consumerStateMachine
-	generationID             uint
-	assignment               []types.PartitionInfo
-	alreadyConsumeMessageIDs map[types.PartitionInfo]int64
-	offsetsToCommit          map[types.PartitionInfo]int64
-	topics                   []string
+	stateMachine    *consumerStateMachine
+	generationID    uint
+	assignment      []types.PartitionInfo
+	consumedSeqs    map[types.PartitionInfo]int64
+	offsetsToCommit map[types.PartitionInfo]int64
+	topics          []string
 
 	// 依赖（接口）
 	heartbeatRepo heartbeat.Repo
@@ -49,6 +50,16 @@ type ConsumerActor struct {
 	clock         Clock
 	notifier      Notifier
 	waiter        Waiter // 等待接口，封装通知或超时等待逻辑
+	customWaiter  bool   // waiter 由 WithWaiter 注入
+
+	// 当前代际各分区的投递情况（含未提交），仅由持有 pollPermit 的 goroutine 访问
+	deliveredGen uint
+	delivered    map[types.PartitionInfo]deliveredState
+	// 上次拉取到新消息以来，等待前用于重试的累计时间，访问约束同上。
+	// 没有 Coordinator 在编号时重试总是扑空，累计达到 maxNotifiedFetchRetry 后不再重试，避免每次 Poll 都多次空查
+	retried time.Duration
+	// 此时间之前不再重置通知合并状态，见 resetMerge，访问约束同上
+	resetAfter time.Time
 
 	// 生命周期
 	stopCh          chan struct{}
@@ -68,6 +79,13 @@ type ConsumerActor struct {
 	deliveryCount  int
 	deliveryIdle   chan struct{} // 计数归零时关闭，供 shutdown 等待
 	deliveringGIDs map[int64]int // 正在执行 onMessage 的 goroutine，用于识别重入 Close
+}
+
+// deliveredState 记录分区的投递情况
+type deliveredState struct {
+	maxSeq int64 // 已投递的最大 seq
+	after  int64 // 最近一次拉取的起始位置
+	count  int   // 最近一次拉取到的消息数
 }
 
 // ConsumerActorOption 定义 ConsumerActor 的可选配置函数
@@ -111,6 +129,7 @@ func WithNotifier(notifier Notifier) ConsumerActorOption {
 }
 
 // WithWaiter 设置自定义的等待器实现
+// 何时结束等待完全由它决定：Poll 不会因已有积压而跳过等待，除非同时启用了通知
 func WithWaiter(waiter Waiter) ConsumerActorOption {
 	return func(a *ConsumerActor) {
 		a.waiter = waiter
@@ -130,24 +149,25 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 	}
 
 	actor := &ConsumerActor{
-		config:                   config,
-		id:                       utils.GenerateConsumerID(config.ClientID),
-		cmdCh:                    make(chan Command, 100), // 带缓冲的命令通道
-		stateMachine:             newConsumerStateMachine(),
-		assignment:               nil,
-		alreadyConsumeMessageIDs: make(map[types.PartitionInfo]int64),
-		offsetsToCommit:          make(map[types.PartitionInfo]int64),
-		topics:                   config.Topics,
-		clock:                    NewRealClock(),
-		stopCh:                   make(chan struct{}),
-		lifecycleCtx:             lifecycleCtx,
-		lifecycleCancel:          lifecycleCancel,
-		pollPermit:               pollPermit,
-		rebalanceCh:              make(chan struct{}),
+		config:          config,
+		id:              utils.GenerateConsumerID(config.ClientID),
+		cmdCh:           make(chan Command, 100), // 带缓冲的命令通道
+		stateMachine:    newConsumerStateMachine(),
+		assignment:      nil,
+		consumedSeqs:    make(map[types.PartitionInfo]int64),
+		offsetsToCommit: make(map[types.PartitionInfo]int64),
+		topics:          config.Topics,
+		clock:           NewRealClock(),
+		stopCh:          make(chan struct{}),
+		lifecycleCtx:    lifecycleCtx,
+		lifecycleCancel: lifecycleCancel,
+		pollPermit:      pollPermit,
+		rebalanceCh:     make(chan struct{}),
 	}
 
 	// 如果配置了数据库，创建默认 repo
 	if config.DB != nil {
+		config.DB = interfaces.Plain(config.DB)
 		actor.heartbeatRepo = heartbeatrepo.New(config.DB)
 		actor.progressRepo = consumerprogressrepo.New(config.DB)
 		actor.messageRepo = messagerepo.New(config.DB)
@@ -164,6 +184,7 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 	}
 
 	// 设置默认 waiter：如果有 notifier 则用 notifier，否则用 NoopWaiter
+	actor.customWaiter = actor.waiter != nil
 	if actor.waiter == nil {
 		if actor.notifier != nil {
 			actor.waiter = actor.notifier
@@ -393,7 +414,7 @@ func (a *ConsumerActor) handlePollSnapshot() PollSnapshotResult {
 		State:        a.stateMachine.Get(),
 		GenerationID: a.generationID,
 		Assignment:   slices.Clone(a.assignment),
-		Offsets:      maps.Clone(a.alreadyConsumeMessageIDs),
+		Offsets:      maps.Clone(a.consumedSeqs),
 	}
 }
 
@@ -555,8 +576,8 @@ func (a *ConsumerActor) signalRebalance() {
 	a.rebalanceMu.Unlock()
 }
 
-// fetchMessages 在调用者 goroutine 中按快照批量拉取消息
-func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResult) ([]ConsumerMessage, error) {
+// fetchMessages 在调用者 goroutine 中按快照批量拉取消息，fresh 表示其中有尚未投递过的消息
+func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResult) (messages []ConsumerMessage, fresh bool, err error) {
 	fetchCtx, cancel := context.WithTimeout(ctx, a.config.GetPollFetchTimeout())
 	defer cancel()
 
@@ -565,7 +586,7 @@ func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResu
 		requests[i] = message.FetchRequest{
 			Topic:     p.Topic,
 			Partition: p.Partition,
-			AfterID:   snap.Offsets[p],
+			AfterSeq:  snap.Offsets[p],
 			Limit:     a.config.GetPollFetchLimit(),
 		}
 	}
@@ -573,16 +594,146 @@ func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResu
 	allMessages, err := a.messageRepo.FetchBatch(fetchCtx, requests)
 	if err != nil {
 		if parentErr := ctx.Err(); parentErr != nil {
-			return nil, parentErr
+			return nil, false, parentErr
 		}
-		return nil, &ErrFailedFetchMessage{err}
+		return nil, false, &ErrFailedFetchMessage{err}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	return new(ConsumerMessages).FromDomainMessages(allMessages), nil
+	if a.delivered == nil || a.deliveredGen != snap.GenerationID {
+		a.deliveredGen, a.delivered = snap.GenerationID, make(map[types.PartitionInfo]deliveredState)
+	}
+	for _, p := range snap.Assignment {
+		a.delivered[p] = deliveredState{maxSeq: a.delivered[p].maxSeq, after: snap.Offsets[p]}
+	}
+	for _, m := range allMessages {
+		p := types.PartitionInfo{Topic: m.Topic, Partition: m.Partition}
+		d := a.delivered[p]
+		fresh = fresh || m.Seq > d.maxSeq
+		d.maxSeq = max(m.Seq, d.maxSeq)
+		d.count++
+		a.delivered[p] = d
+	}
+	if fresh {
+		a.retried = 0
+	}
+	return new(ConsumerMessages).FromDomainMessages(allMessages), fresh, nil
 }
+
+// mergedNotifier 由会合并通知的 Notifier 实现
+type mergedNotifier interface {
+	// ResetMerge 重置分区的通知合并状态，使下一条消息重新触发通知
+	ResetMerge(ctx context.Context, partitions []types.PartitionInfo) error
+}
+
+const (
+	resetMergeTimeout  = time.Second     // 等待重置完成的时间上限
+	resetMergeCooldown = 5 * time.Second // 重置失败后暂停重置的时间
+)
+
+// resetMerge 重置通知合并状态，返回是否成功。
+//
+// Redis 不可用时不能拖慢消费：go-redis 默认不理会 ctx 的期限，因此在独立的 goroutine 中执行；
+// 失败后一段时间内不再尝试，期间新消息最迟在轮询超时后被发现。
+func (a *ConsumerActor) resetMerge(ctx context.Context, n mergedNotifier, partitions []types.PartitionInfo) bool {
+	if time.Now().Before(a.resetAfter) {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, resetMergeTimeout)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- n.ResetMerge(ctx, partitions) }()
+	var err error
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	if err == nil {
+		return true
+	}
+	if !errors.Is(err, context.Canceled) { // 调用方取消不代表 Redis 不可用
+		a.resetAfter = time.Now().Add(resetMergeCooldown)
+		a.logger().Warn("重置通知合并状态失败，新消息可能延迟到轮询超时才被发现", "error", err, "consumer-id", a.id)
+	}
+	return false
+}
+
+// prepareWait 返回是否已有尚未投递过的新消息；没有时重置通知合并状态，为空闲等待做准备。
+//
+// 重置后必须再检查一次：重置前到达的消息由检查发现，重置后到达的消息会触发新的通知。
+// 有积压时不访问 Redis，消费速度不受其影响。
+func (a *ConsumerActor) prepareWait(ctx context.Context, snap PollSnapshotResult) (bool, error) {
+	n, merged := a.notifier.(mergedNotifier)
+	if a.customWaiter && !merged {
+		return false, nil
+	}
+	pending, err := a.hasUndelivered(ctx, snap)
+	if err != nil || pending || !merged {
+		return pending, err
+	}
+	if !a.resetMerge(ctx, n, snap.Assignment) {
+		return false, ctx.Err()
+	}
+	return a.hasUndelivered(ctx, snap)
+}
+
+// hasUndelivered 是否有尚未投递过的新消息。
+// 已投递但未提交的消息不算，否则会使 Poll 不再等待，形成空转。
+func (a *ConsumerActor) hasUndelivered(ctx context.Context, snap PollSnapshotResult) (bool, error) {
+	requests := make([]message.FetchRequest, 0, len(snap.Assignment))
+	for _, p := range snap.Assignment {
+		after := snap.Offsets[p]
+		if a.deliveredGen == snap.GenerationID {
+			d := a.delivered[p]
+			if d.after == after && d.count >= a.config.GetPollFetchLimit() {
+				continue // 未提交的消息已占满单次拉取上限，再次拉取只会得到相同的消息
+			}
+			after = max(after, d.maxSeq)
+		}
+		requests = append(requests, message.FetchRequest{Topic: p.Topic, Partition: p.Partition, AfterSeq: after})
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, a.config.GetPollFetchTimeout())
+	defer cancel()
+	pending, err := a.messageRepo.HasNew(checkCtx, requests)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, &ErrFailedFetchMessage{err}
+	}
+	return pending, nil
+}
+
+// fetchNotified 拉取已知存在的新消息，fresh 含义同 fetchMessages。
+// 消息提交后可能尚未编号（见 message.Repo.AssignSeqs），因此在 retryFor 内短暂重试，避免扑空后又等待一个完整的 timeout。
+func (a *ConsumerActor) fetchNotified(ctx context.Context, snap PollSnapshotResult, rebalanceCh <-chan struct{}, retryFor time.Duration) (messages []ConsumerMessage, fresh bool, err error) {
+	for _, delay := range notifiedFetchRetryDelays {
+		messages, fresh, err = a.fetchMessages(ctx, snap)
+		if err != nil || fresh || delay > retryFor {
+			return messages, fresh, err
+		}
+		retryFor -= delay
+		select {
+		case <-time.After(delay):
+		case <-rebalanceCh:
+			return messages, false, nil
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+	}
+	return a.fetchMessages(ctx, snap)
+}
+
+// notifiedFetchRetryDelays 被通知唤醒但未拉取到消息时的重试间隔
+var notifiedFetchRetryDelays = []time.Duration{
+	10 * time.Millisecond, 20 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond,
+}
+
+// maxNotifiedFetchRetry 重试时间上限，不小于上述间隔之和
+const maxNotifiedFetchRetry = 500 * time.Millisecond
 
 // waitForNotification 等待通知、超时或 rebalance 广播。
 func (a *ConsumerActor) waitForNotification(ctx context.Context, timeout time.Duration, rebalanceCh <-chan struct{}) error {
@@ -631,6 +782,14 @@ func (a *ConsumerActor) doRebalance(ctx context.Context, newGeneration uint, new
 	a.signalRebalance()
 
 	oldPartitions := a.assignment
+
+	// 自动提交模式：先以旧代际提交已确认的进度，再读取数据库中的进度。
+	// 否则被撤销分区的确认会丢失，保留分区的拉取位置会回退，导致重复投递。
+	if a.config.EnableAutoCommit {
+		if err := a.commitOffsetsInternal(ctx); err != nil {
+			a.logger().Warn("重新均衡前提交偏移量失败，未提交的消息可能重复投递", "error", err, "consumer-id", a.id)
+		}
+	}
 
 	// 清理旧状态并获取新分配的偏移量
 	if err := a.clearAndFetchOffsetsForNewAssignment(ctx, newGeneration, newPartitions); err != nil {
@@ -688,7 +847,7 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 	}
 	fetchedOffsetsMap := make(map[types.PartitionInfo]int64)
 	for _, p := range fetchedOffsets {
-		fetchedOffsetsMap[types.PartitionInfo{Topic: p.Topic, Partition: p.Partition}] = p.LastConsumedMessageID
+		fetchedOffsetsMap[types.PartitionInfo{Topic: p.Topic, Partition: p.Partition}] = p.LastConsumedSeq
 	}
 
 	// 筛选出新增的分区
@@ -699,16 +858,16 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 		}
 	}
 
-	// 为新增分区确定起始消息ID
-	partitionMaxIDMap, err := a.determineStartMessageID(ctx, addedPartitions)
+	// 为新增分区确定起始消费序号
+	partitionStartSeqs, err := a.determineStartSeq(ctx, addedPartitions)
 	if err != nil {
 		return err
 	}
 	initialProgressWithWatermarks := make(map[types.PartitionInfo]consumerprogress.ProgressWithWatermark)
-	for k, startID := range partitionMaxIDMap {
+	for k, startSeq := range partitionStartSeqs {
 		initialProgressWithWatermarks[k] = consumerprogress.ProgressWithWatermark{
-			LastConsumedMessageID:      startID - 1,
-			SubscriptionStartWatermark: startID,
+			LastConsumedSeq:            startSeq - 1,
+			SubscriptionStartWatermark: startSeq,
 		}
 	}
 
@@ -722,17 +881,17 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 	// 清理被撤销分区的状态
 	for _, p := range revokedPartitions {
 		delete(a.offsetsToCommit, p)
-		delete(a.alreadyConsumeMessageIDs, p)
+		delete(a.consumedSeqs, p)
 	}
 
 	// 更新新增分区的消费位置
 	for k, v := range initialProgressWithWatermarks {
-		a.alreadyConsumeMessageIDs[k] = v.LastConsumedMessageID
+		a.consumedSeqs[k] = v.LastConsumedSeq
 	}
 
 	// 更新已有分区的消费位置
 	for _, item := range fetchedOffsets {
-		a.alreadyConsumeMessageIDs[types.PartitionInfo{Topic: item.Topic, Partition: item.Partition}] = item.LastConsumedMessageID
+		a.consumedSeqs[types.PartitionInfo{Topic: item.Topic, Partition: item.Partition}] = item.LastConsumedSeq
 	}
 
 	// 更新 generation 和分配
@@ -742,24 +901,26 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 	return nil
 }
 
-// determineStartMessageID 根据消费策略确定起始消息ID
-func (a *ConsumerActor) determineStartMessageID(ctx context.Context, partitions []types.PartitionInfo) (map[types.PartitionInfo]int64, error) {
+// determineStartSeq 根据消费策略确定起始消费序号
+func (a *ConsumerActor) determineStartSeq(ctx context.Context, partitions []types.PartitionInfo) (map[types.PartitionInfo]int64, error) {
 	ret := make(map[types.PartitionInfo]int64)
 
 	var needFetchFromDB []types.PartitionInfo
 	for _, partition := range partitions {
-		ret[partition] = firstMessageId
+		ret[partition] = firstSeq
 		if a.config.ConsumeStrategy == ConsumeFromLatest {
 			needFetchFromDB = append(needFetchFromDB, partition)
 		}
 	}
 
 	if len(needFetchFromDB) > 0 {
-		byPartitions, err := a.messageRepo.GetLatestIDs(ctx, needFetchFromDB)
+		byPartitions, err := a.messageRepo.GetLatestSeqs(ctx, needFetchFromDB)
 		if err != nil {
-			return nil, errors.Wrap(err, "get latest message IDs")
+			return nil, errors.Wrap(err, "get latest message seqs")
 		}
-		maps.Copy(ret, byPartitions)
+		for partition, latest := range byPartitions {
+			ret[partition] = latest + 1 // 从最新消息的下一条开始
+		}
 	}
 
 	return ret, nil
@@ -842,8 +1003,8 @@ func (a *ConsumerActor) commitOffsetsInternal(ctx context.Context) error {
 	}
 
 	// 提交成功后，更新内存状态
-	for partition, messageID := range a.offsetsToCommit {
-		a.alreadyConsumeMessageIDs[partition] = max(messageID, a.alreadyConsumeMessageIDs[partition])
+	for partition, seq := range a.offsetsToCommit {
+		a.consumedSeqs[partition] = max(seq, a.consumedSeqs[partition])
 	}
 	clear(a.offsetsToCommit)
 
@@ -853,7 +1014,20 @@ func (a *ConsumerActor) commitOffsetsInternal(ctx context.Context) error {
 // handleUpdateOffsets 处理更新偏移量命令
 func (a *ConsumerActor) handleUpdateOffsets(offsets map[types.PartitionInfo]int64) struct{} {
 	for partition, offset := range offsets {
+		// 分区已被撤销：新 owner 可能已提交更新的进度，迟到的确认不能再提交
+		if !slices.Contains(a.assignment, partition) {
+			a.logger().Warn("忽略未分配分区的消息确认", "topic", partition.Topic, "partition", partition.Partition, "consumer-id", a.id)
+			continue
+		}
+		// 乱序确认：更大的 seq 已提交，不能回退
+		if offset <= a.consumedSeqs[partition] {
+			continue
+		}
 		a.offsetsToCommit[partition] = max(offset, a.offsetsToCommit[partition])
+		if a.config.EnableAutoCommit {
+			// 自动提交模式下确认即视为已消费，拉取位置立即前进，不等待后台提交
+			a.consumedSeqs[partition] = offset
+		}
 	}
 
 	return struct{}{}
@@ -862,6 +1036,7 @@ func (a *ConsumerActor) handleUpdateOffsets(offsets map[types.PartitionInfo]int6
 // ========== 公开 API 方法 ==========
 
 // Poll 从订阅的 Topic 和分区中拉取消息
+// timeout 是没有新消息时的最长等待时间；已有尚未投递过的消息时立即返回
 // 等待与拉取在调用者 goroutine 中执行，不会阻塞 actor 主循环——
 // 否则心跳命令会排队等待长达整个 Poll timeout，导致消费者被协调器误判死亡。
 // 每个 ConsumerActor 同时执行一个 Poll；并发调用会等待当前 Poll 完成。
@@ -897,11 +1072,29 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) ([]Cons
 		return nil, nil
 	}
 
-	// 阶段2：在调用者 goroutine 中等待通知或超时
+	// 阶段2：在调用者 goroutine 中等待通知或超时；已有新消息时不等待，直接返回
 	// （a.waiter 构造后不可变、a.stopCh 仅 close，线程安全）
+	waitStart := time.Now()
+	if timeout > 0 {
+		pending, err := a.prepareWait(pollCtx, snap1)
+		if err != nil {
+			return nil, err
+		}
+		if pending {
+			fetchStart := time.Now()
+			messages, fresh, err := a.fetchNotified(pollCtx, snap1, rebalanceCh, min(timeout, maxNotifiedFetchRetry-a.retried))
+			if err != nil || fresh {
+				return messages, err
+			}
+			a.retried += time.Since(fetchStart)
+		}
+		timeout = max(0, timeout-time.Since(waitStart))
+		waitStart = time.Now()
+	}
 	if err := a.waitForNotification(pollCtx, timeout, rebalanceCh); err != nil {
 		return nil, err
 	}
+	notified := a.notifier != nil && time.Since(waitStart) < timeout
 
 	// 阶段3：重新快照。fetch 必须使用 snap2 的 Assignment+Offsets：
 	// - 等待期间可能发生同代际 assignment 自愈（见 handleHeartbeat），仅比较 generation 查不出
@@ -924,7 +1117,13 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) ([]Cons
 	// 快照通过后到 FetchBatch 之间存在极小窗口可能拉到刚被撤销分区的消息，
 	// 与旧实现（fetch 后排队的 rebalance 同样在应用处理消息前执行）暴露等价，
 	// at-least-once 语义下可接受
-	return a.fetchMessages(pollCtx, snap2)
+	var messages []ConsumerMessage
+	if notified {
+		messages, _, err = a.fetchNotified(pollCtx, snap2, rebalanceCh, maxNotifiedFetchRetry)
+	} else {
+		messages, _, err = a.fetchMessages(pollCtx, snap2)
+	}
+	return messages, err
 }
 
 // SubscribeTopics 注册消费者要监听的 Topic 列表
@@ -990,8 +1189,16 @@ func (a *ConsumerActor) Acknowledge(messages ...ConsumerMessage) {
 	// 按分区分组消息
 	offsets := make(map[types.PartitionInfo]int64)
 	for _, msg := range messages {
+		if msg.Seq <= 0 {
+			// 只有手工构造的消息才会没有 Seq；提交 0 会使进度回到起点，必须忽略
+			a.logger().Warn("忽略没有 Seq 的消息确认", "topic", msg.Topic, "partition", msg.Partition, "id", msg.ID)
+			continue
+		}
 		p := msg.PartitionInfo()
-		offsets[p] = max(msg.ID, offsets[p])
+		offsets[p] = max(msg.Seq, offsets[p])
+	}
+	if len(offsets) == 0 {
+		return
 	}
 
 	cmd := NewUpdateOffsetsCmd(offsets)

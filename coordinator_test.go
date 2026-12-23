@@ -13,7 +13,7 @@ import (
 func makeTestConsumers(ids ...string) []*heartbeat.Heartbeat {
 	consumers := make([]*heartbeat.Heartbeat, len(ids))
 	for i, id := range ids {
-		consumers[i] = &heartbeat.Heartbeat{ConsumerID: id}
+		consumers[i] = &heartbeat.Heartbeat{ConsumerID: id, SubscribedTopics: []string{"topic-1", "topic-2"}}
 	}
 	return consumers
 }
@@ -322,5 +322,64 @@ func TestCalculateAssignments_AllManualNoRemainingPartitions(t *testing.T) {
 
 	if !reflect.DeepEqual(result, expected) {
 		t.Errorf("All-manual no remaining partitions failed.\nGot: %v\nWant: %v", result, expected)
+	}
+}
+
+func TestCalculateAssignments_RespectsSubscription(t *testing.T) {
+	consumers := []*heartbeat.Heartbeat{
+		{ConsumerID: "a", SubscribedTopics: []string{"orders"}},
+		{ConsumerID: "b", SubscribedTopics: []string{"Payments"}}, // Topic 名不区分大小写
+		{ConsumerID: "c", SubscribedTopics: []string{"orders", "payments"}},
+	}
+	partitions := append(makeTestPartitions("orders", 3), makeTestPartitions("payments", 3)...)
+	partitions = append(partitions, types.PartitionInfo{Topic: "unsubscribed", Partition: 0})
+
+	got := sortAssignments(calculateAssignments(consumers, partitions, nil))
+
+	want := map[string][]types.PartitionInfo{
+		"a": {{Topic: "orders", Partition: 0}, {Topic: "orders", Partition: 2}},
+		"b": {{Topic: "payments", Partition: 0}, {Topic: "payments", Partition: 1}},
+		"c": {{Topic: "orders", Partition: 1}, {Topic: "payments", Partition: 2}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+// 手动规则重叠时分区仍须独占，且规则不得把分区交给未订阅的消费者。
+func TestCalculateAssignments_ManualExclusive(t *testing.T) {
+	p := func(topic string, n uint) types.PartitionInfo { return types.PartitionInfo{Topic: topic, Partition: n} }
+	for name, tt := range map[string]struct {
+		consumers []*heartbeat.Heartbeat
+		manual    map[string][]types.PartitionInfo
+		want      map[string][]types.PartitionInfo
+	}{
+		"重叠规则只有一个命中者获得分区，其余参与自动分配": {
+			makeTestConsumers("a", "b"),
+			map[string][]types.PartitionInfo{"a": {p("topic-1", 0)}, "b": {p("topic-1", 0)}},
+			map[string][]types.PartitionInfo{"a": {p("topic-1", 0)}, "b": {p("topic-1", 1), p("topic-1", 2)}},
+		},
+		"手动消费者只消费指定的分区": {
+			makeTestConsumers("a"),
+			map[string][]types.PartitionInfo{"a": {p("topic-1", 1)}},
+			map[string][]types.PartitionInfo{"a": {p("topic-1", 1)}},
+		},
+		"规则命中未订阅的消费者时不生效": {
+			[]*heartbeat.Heartbeat{{ConsumerID: "a", SubscribedTopics: []string{"other"}}, {ConsumerID: "b", SubscribedTopics: []string{"topic-1"}}},
+			map[string][]types.PartitionInfo{"a": {p("topic-1", 0)}},
+			map[string][]types.PartitionInfo{"a": {}, "b": {p("topic-1", 0), p("topic-1", 1), p("topic-1", 2)}},
+		},
+		"规则的 Topic 不区分大小写": {
+			makeTestConsumers("a", "b"),
+			map[string][]types.PartitionInfo{"b": {p("Topic-1", 0)}},
+			map[string][]types.PartitionInfo{"a": {p("topic-1", 1), p("topic-1", 2)}, "b": {p("topic-1", 0)}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := sortAssignments(calculateAssignments(tt.consumers, makeTestPartitions("topic-1", 3), tt.manual))
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
 	}
 }

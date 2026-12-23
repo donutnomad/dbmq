@@ -25,7 +25,7 @@ type HeartbeatPO struct {
 	AssignedPartitions datatypes.JSONSlice[PartitionInfo] `gorm:"type:json;column:assigned_partitions;not null;"`                     // 被分配的分区
 	Offline            bool                               `gorm:"column:;not null;default:false;index:idx_offline_status,priority:1"` // 是否已下线：true=主动下线，false=在线或超时
 	LastHeartbeat      time.Time                          `gorm:"column:last_heartbeat;type:timestamp(3);not null;default:CURRENT_TIMESTAMP(3);index:idx_last_heartbeat;index:idx_offline_status,priority:2"`
-	OfflineAt          *time.Time                         `gorm:"column:offline_at;type:timestamp(3);"` // 下线时间，仅当offline=true时有效
+	OfflineAt          *time.Time                         `gorm:"column:offline_at;type:timestamp(3) null"` // 下线时间，仅当offline=true时有效
 }
 
 func (HeartbeatPO) TableName() string {

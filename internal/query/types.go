@@ -48,8 +48,8 @@ type TopicStats struct {
 // PartitionStats 分区统计数据
 type PartitionStats struct {
 	Partition      uint   // 分区号
-	FirstMessageID int64  // 最早消息 ID
-	LastMessageID  int64  // 最新消息 ID
+	FirstMessageID int64  // 最早消息的 seq（与消费进度同一坐标系）
+	LastMessageID  int64  // 最新消息的 seq
 	MessageCount   int64  // 消息数量
 	SizeBytes      int64  // 存储大小
 	CreatedAt      string // 最早消息时间
@@ -107,31 +107,31 @@ type SubscribedProgress struct {
 }
 
 // StaleProgressDTO 消费严重滞后的进度。
-// 判定：进度行已消费过消息（lcmid >= 0），且分区有更新的消息，
+// 判定：进度行已消费过消息（last_consumed_seq >= 0），且分区有更新的消息，
 // 已消费消息的 created_at 与分区最新消息 created_at 差 >= staleDays 天。
 type StaleProgressDTO struct {
-	GroupID               string    `json:"groupId"`
-	Topic                 string    `json:"topic"`
-	Partition             uint      `json:"partition"`
-	LastConsumedMessageID int64     `json:"lastConsumedMessageId"`
-	ConsumedMsgAt         time.Time `json:"consumedMsgAt"`
-	LatestMsgID           int64     `json:"latestMsgId"`
-	LatestMsgAt           time.Time `json:"latestMsgAt"`
-	StaleDays             int       `json:"staleDays"`
-	LagCount              int64     `json:"lagCount"`
-	ProgressUpdatedAt     time.Time `json:"progressUpdatedAt"`
+	GroupID           string    `json:"groupId"`
+	Topic             string    `json:"topic"`
+	Partition         uint      `json:"partition"`
+	LastConsumedSeq   int64     `json:"lastConsumedMessageId"`
+	ConsumedMsgAt     time.Time `json:"consumedMsgAt"`
+	LatestMsgID       int64     `json:"latestMsgId"` // 最新消息的 seq
+	LatestMsgAt       time.Time `json:"latestMsgAt"`
+	StaleDays         int       `json:"staleDays"`
+	LagCount          int64     `json:"lagCount"`
+	ProgressUpdatedAt time.Time `json:"progressUpdatedAt"`
 }
 
 // DetachedProgressDTO 孤立残留进度。
 // 判定：progress.group_id 在 mq_consumer_group_generations 中已不存在。
 type DetachedProgressDTO struct {
-	GroupID               string    `json:"groupId"`
-	Topic                 string    `json:"topic"`
-	Partition             uint      `json:"partition"`
-	LastConsumedMessageID int64     `json:"lastConsumedMessageId"`
-	ProgressGenerationID  uint      `json:"progressGenerationId"`
-	ProgressUpdatedAt     time.Time `json:"progressUpdatedAt"`
-	DetachedDays          int       `json:"detachedDays"`
+	GroupID              string    `json:"groupId"`
+	Topic                string    `json:"topic"`
+	Partition            uint      `json:"partition"`
+	LastConsumedSeq      int64     `json:"lastConsumedMessageId"`
+	ProgressGenerationID uint      `json:"progressGenerationId"`
+	ProgressUpdatedAt    time.Time `json:"progressUpdatedAt"`
+	DetachedDays         int       `json:"detachedDays"`
 }
 
 // =============================================================================
@@ -243,7 +243,9 @@ type PartitionLagMetrics struct {
 	Lag                        int64   `json:"lag"`
 	SubscriptionStartWatermark int64   `json:"initialTopicWatermark"`
 	TotalMessageCount          int64   `json:"totalMessageCount"`
+	FirstMessageID             int64   `json:"firstMessageId"`
 	LastMessageId              int64   `json:"lastMessageId"`
+	SizeBytes                  int64   `json:"sizeBytes"`
 	ConsumedMessages           int64   `json:"consumedMessages"`
 	RemainingMessages          int64   `json:"remainingMessages"`
 	ConsumedPercentage         float64 `json:"consumedPercentage"`

@@ -57,7 +57,30 @@ type ConsumerGroupAPI interface {
 ```
 
 ### 数据库设置
-项目根目录有`create_tables.sql`文件，包含完整的MySQL表结构定义。集成测试需要运行中的MySQL和Redis实例。
+`internal/migrations/create_tables.sql` 包含完整的MySQL表结构定义。集成测试需要运行中的MySQL和Redis实例。
+
+不依赖 Docker 的回归测试（每个用例使用独立临时库）：
+```bash
+DBMQ_TEST_MYSQL_DSN='user:pass@tcp(host:3306)/' DBMQ_TEST_REDIS_ADDR='host:6379' \
+  go test -tags=integration -parallel 6 -v ./tests/regression/
+```
+
+### 从旧版（按消息 ID 消费）升级
+
+表 `mq_consumer_group_consumption_progress` 存在即为旧版结构，`InitDB` 会拒绝执行。必须停机迁移：
+
+1. 停止所有生产者、消费者、协调器，备份数据库
+2. `DBMQ_MYSQL_DSN='user:pass@tcp(host:3306)/dbname' go run ./cmd/dbmq-migrate up`（可重复执行，中断后重跑即可）
+3. 部署并启动新版
+
+回滚：停止所有服务，执行 `go run ./cmd/dbmq-migrate down`，再启动旧版。
+
+注意：
+- 迁移前确保空闲磁盘不少于 `mq_messages` 表文件的 3 倍，并结束长查询和备份，否则 DDL 会一直等待元数据锁
+- 存在未正常下线的消费者记录时，会先观察 10 秒心跳是否仍在更新；`HeartbeatInterval` 大于 10 秒时工具无法发现在线的消费者，需人工确认
+- 生产者没有心跳，工具无法检查；漏停的旧版生产者在迁移开始后写入会报错
+
+`up`、`down` 都会重建消息表（消息体列在 JSON 与 LONGBLOB 间转换），耗时与磁盘占用随表大小增长。`down` 时空消息体变为 `null`；若存在旧版无法保存的消息体，会在修改任何内容之前报错。
 
 ## 核心架构
 
@@ -120,7 +143,10 @@ internal/query/
 ├── types.go            # DTO 定义
 ├── cluster_query.go    # 集群统计查询
 ├── topic_query.go      # Topic 统计查询
-├── consumer_query.go   # 消费组聚合查询
+├── consumer_query.go   # 消费组进度、消费者查询
+├── group_metrics.go    # 消费组监控指标
+├── lag.go              # 积压与已消费数量
+├── batch_stats.go      # 按分区统计批次
 └── message_query.go    # 消息搜索查询
 ```
 
@@ -135,19 +161,40 @@ internal/query/
 
 ### 数据模型核心概念
 
-**Offset分区隔离**
-- 每个分区维护独立的`per_partition_offset`字段，从0开始计数
-- 避免了早期版本中不同Topic间offset混淆的严重问题
-- 确保消费者可以正确从分区开头消费
+**消费序号 seq（消费位置）**
+- 自增 `id` 在 INSERT 时分配、COMMIT 后才可见，按 `id` 消费会越过"ID 更小但提交更晚"的消息，造成永久丢失，因此**不能用 `id` 作为消费位置**
+- 编号以批次为单位：一次写入中同一分区的连续消息对应 `mq_message_batches` 一行（`first_id`、`last_id`、`last_seq`），与消息在同一事务写入；批次内消息的 `seq = last_seq - (last_id - id)`。`mq_messages` 写入后不再修改
+- 写入时 `last_seq` 为 NULL；提交后由编号器（`coordinator_sequencer.go` → `message.Repo.AssignSeqs`）统一编号，编号后才对消费者可见
+- **必须通过 `message.Repo.CreateBatch` 写入消息**：直接 INSERT `mq_messages` 而没有批次行的消息不会被消费，也不会被清理
+- 每个 Coordinator 实例都运行编号器，由 `mq_message_sequence` 计数行的行锁保证正确，与 Leader 无关；编号必须由单条自动提交的语句完成，**不能改为多语句事务**：持锁期间主机断电会使所有实例无法编号，直到 `wait_timeout`（默认 8 小时）。**没有 Coordinator 运行时，新消息不可消费**
+- Leader 每 `SequenceInterval` 检查一次，其他实例每 500ms 检查一次；Leader 失联到重新选出期间，消息最多晚约 500ms 可消费
+- 批次的 `size_bytes` 记录消息体总字节数。**统计只查批次表，不要对 `mq_messages` 聚合 `payload`**：需读出全部消息体，会拖慢整个数据库
+- `seq` 全局递增、允许空洞；拉取、提交、清理、lag 统计都使用 `seq`
+- `ConsumerMessage.ID`/`SendResult.Offset` 是消息 ID，`ConsumerMessage.Seq` 才是消费位置
+
+**消息体 payload**
+- 旧版的列名是 `body`，现在是恒为 NULL 的生成列，**不要删除**：它使漏停的旧版生产者写入直接报错（否则写入成功却没有批次，永远不会被消费），并阻止旧版 `InitDB` 改动表结构
+- 列类型为 LONGBLOB，原样保存与投递。**不能改回 JSON 列**：MySQL 会把超出 64 位的整数和高精度小数转为 double，并重排键、丢弃重复键
+- `MessagePO.Body` 必须是 `[]byte`：`datatypes.JSON` 写入时会加 `CAST(? AS JSON)`，同样会改写内容，且空值会变成 NULL
+- 生产者只接受空消息体或合法 JSON（保证可以回滚到旧版）
+- 在 SQL 中使用 JSON 函数需先转换字符集并排除空消息体：`JSON_EXTRACT(CONVERT(payload USING utf8mb4), '$.x')`
+
+**数据库连接**（`internal/interfaces/session.go`）
+- 所有入口（Producer、Consumer、Coordinator、AdminClient、API）都用 `interfaces.Plain` 处理使用方的 DB，屏蔽其 `PrepareStmt`、`CreateBatchSize` 配置：前者会使语句缓存随发送量增长，后者会破坏批内 ID 的推算
+- 会被其他实例等待的多语句事务用 `interfaces.Guarded` 开启，主机失联时锁在 15 秒后释放；能写成单条语句的优先写成单条
+
+**消息表与批次表索引**
+- 每个二级索引都有写入成本，用途见 `messagerepo.MessagePO`、`BatchPO` 注释
+- 增删索引需同步修改：`messagerepo/po.go` 或 `batch_po.go`、`create_tables.sql`，消息表还需修改 `migration/seq.go`（`TestSchema_IndexesConsistent` 会校验）
 
 **Generation ID机制**
 - 消费组重新均衡时会递增`generation_id`
 - 防止旧代消费者提交无效偏移量
 - 实现分布式环境下的状态隔离
 
-**双重偏移量状态**
-- `committed_offset`: 数据库中已确认的最后消息偏移量
-- `polledOffsets`: 内存中已拉取但未提交的最大偏移量
+**双重偏移量状态**（进度只进不退，乱序或旧代际的提交会被忽略）
+- `mq_consumer_group_progress.last_consumed_seq`: 数据库中已确认的最后消息序号
+- `offsetsToCommit`: 内存中已确认但未提交的最大序号
 
 ### REST API (`rest_api.go`)
 提供HTTP接口用于监控和管理，支持Dashboard UI的数据获取。
@@ -204,6 +251,13 @@ func corsMiddleware() gin.HandlerFunc {
 ### 智能通知合并
 Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避免高吞吐场景下的惊群效应。
 
+消费者没有积压时，在空闲等待前重置合并状态（`ResetMerge`），之后必须再检查一次是否有新消息（`message.Repo.HasNew`），否则重置前后到达的消息会漏掉唤醒。有积压时不访问 Redis；重置失败后暂停 5 秒，避免 Redis 失联拖慢消费。
+
+### Poll 的等待
+- 等待前先查有没有尚未投递过的新消息，有就立即拉取，与是否启用通知无关；`timeout` 只在没有新消息时生效（自定义 Waiter 除外）
+- 已投递未提交的消息不算新消息，否则 Poll 会空转；它们占满 `PollFetchLimit` 时，需提交或等满 `timeout` 才会再次拉取
+- 新消息可能尚未编号，因此会短暂重试；没有 Coordinator 运行时重试额度用完即止
+
 ### 重新均衡安全协议
 1. 协调器递增`generation_id`隔离旧代消费者
 2. 消费者检测到变化后暂停处理
@@ -211,7 +265,8 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 4. 获取新分配并恢复处理
 
 ### 消息清理机制
-- 双重条件：消费低水位线 + 时间保留策略
+- 双重条件：消费低水位线 + 时间保留策略（Topic 的 `retention_ms` 优先于 `retention_hours`，均未配置时用 `DefaultRetentionAge`）
+- 以批次为单位，消息与批次在同一事务删除
 - 批量删除避免长时间表锁
 - 仅在Leader Coordinator中执行
 
@@ -222,7 +277,7 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 - 集成到消息清理循环中，使用相同的清理间隔
 
 ### 提交模式差异
-- **自动提交模式**: Close()时自动提交，重新均衡时自动提交被撤销分区
+- **自动提交模式**: 确认后拉取位置立即前进；Close()时自动提交，重新均衡时先以旧代际提交再读取新分配的进度
 - **手动提交模式**: Close()时不提交，重新均衡时不提交，记录警告日志
 
 ## 测试策略
@@ -259,10 +314,13 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 - `RebalanceInterval`: 重新均衡检查间隔
 - `RetentionCheckInterval`: 消息清理间隔
 - `HeartbeatRetentionAge`: 心跳记录保留期（默认7天）
+- `SequenceInterval`: Leader 编号器的空闲检查间隔（默认20ms），即消息从提交到可消费的附加延迟
 
 ## 部署注意事项
 
 ### MySQL要求
+- 必须连接主库，不能使用会把查询分发到从库的读写分离：从库延迟会使消费者越过尚未同步的消息
+- 异步复制下主库故障切换可能丢失最近的事务，包括消费序号计数器的推进；不能接受时使用半同步复制，并设置 `innodb_flush_log_at_trx_commit=1`、`sync_binlog=1`
 - 版本 >= 5.7
 - 需要调优`innodb_buffer_pool_size`等参数
 - 建议启用慢查询日志监控
@@ -274,11 +332,13 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 ### 协调器部署
 - 应部署多个实例形成高可用集群
 - 通过MySQL全局锁自动选举Leader
+- `InitDB` 创建默认锁表 `mq_coordinator_leader_lock` 及其成员表；`LockTable` 使用其他表名时，先调用 `AdminClient.InitLeaderLock`
 - 轻量级，主要消耗CPU和数据库连接
 
 ## 监控指标
 
-- **消费者延迟**: `(MAX(per_partition_offset) - committed_offset)` 每分区
+- **消费者延迟**: 每分区 `seq > last_consumed_seq` 及未编号的消息数，由批次区间计算（seq 有空洞，不能直接相减），见 `internal/query/lag.go`
+- **未编号批次数**: `SELECT COUNT(*) FROM mq_message_batches WHERE last_seq IS NULL`，持续增长说明没有 Coordinator 在运行或编号跟不上写入
 - **消息吞吐率**: `mq_messages`表INSERT速率
 - **重新均衡频率**: `mq_consumer_group_generations`表UPDATE频率
 

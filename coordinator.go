@@ -23,7 +23,7 @@ import (
 const leaderLockName = "dbmq:coordinator"
 
 type CoordinatorConfig struct {
-	LockTable              string        // dbleader所在的表名（必填）
+	LockTable              string        // dbleader所在的表名（必填）。InitDB 只创建 mq_coordinator_leader_lock，使用其他表名时先调用 AdminClient.InitLeaderLock
 	NodeAddr               string        // 节点地址标识，用于 leader 选举（必填）
 	DB                     interfaces.DB // 数据库连接
 	HeartbeatTimeout       time.Duration // 消费者心跳超时时间，超过此时间认为消费者已死亡
@@ -32,6 +32,7 @@ type CoordinatorConfig struct {
 	RetentionCheckInterval time.Duration // 消息保留清理检查间隔
 	DefaultRetentionAge    time.Duration // 没有特定保留策略的Topic的默认保留时间
 	HeartbeatRetentionAge  time.Duration // 消费者心跳记录保留时长,超过此时长的心跳记录会被清理
+	SequenceInterval       time.Duration // Leader 编号消息的空闲检查间隔，决定消息从提交到可消费的附加延迟，默认 20ms
 }
 
 func (cfg *CoordinatorConfig) validate() {
@@ -50,16 +51,21 @@ func (cfg *CoordinatorConfig) validate() {
 	if cfg.RebalanceTimeout <= 0 {
 		cfg.RebalanceTimeout = 15 * time.Second
 	}
+	if cfg.SequenceInterval <= 0 {
+		cfg.SequenceInterval = 20 * time.Millisecond
+	}
 	if cfg.HeartbeatRetentionAge == 0 { // 心跳记录保留: 默认7天
 		cfg.HeartbeatRetentionAge = 7 * 24 * time.Hour
 	}
 }
 
-// Coordinator 处理重平衡和消息清理
+// Coordinator 处理重平衡、消息清理和消息编号
+// 重平衡和清理仅由 Leader 执行；消息编号由每个实例执行，Leader 切换期间消费不会停顿
 type Coordinator struct {
 	repos
-	config  CoordinatorConfig // 配置
-	manager *leader.Manager   // dbleader 管理器，负责 leader 选举和续约
+	config    CoordinatorConfig // 配置
+	manager   *leader.Manager   // dbleader 管理器，负责 leader 选举和续约
+	sequencer *sequencer        // 消息编号器
 }
 
 // NewCoordinator 创建一个新的协调器 NodeAddr 是必填参数
@@ -71,24 +77,29 @@ func NewCoordinator(config CoordinatorConfig) *Coordinator {
 		panic("CoordinatorConfig.NodeAddr is required for leader election")
 	}
 	config.validate()
+	config.DB = interfaces.Plain(config.DB)
 
 	repos := newRepos(config.DB)
+	manager := leader.NewManager(leader.NewMysqlLockStore(interfaces.Guarded(config.DB), config.LockTable), leaderLockName, config.NodeAddr, []leader.LeaderTask{
+		newCoordinatorTask(&config, repos),
+		newCleanerTask(&config, repos),
+	})
 	return &Coordinator{
-		config: config,
-		repos:  repos,
-		manager: leader.NewManager(leader.NewMysqlLockStore(config.DB, config.LockTable), leaderLockName, config.NodeAddr, []leader.LeaderTask{
-			newCoordinatorTask(&config, repos),
-			newCleanerTask(&config, repos),
-		}),
+		config:    config,
+		repos:     repos,
+		manager:   manager,
+		sequencer: newSequencer(repos.messageRepo, config.SequenceInterval, manager.IsLeader),
 	}
 }
 
 func (c *Coordinator) Start() {
 	c.manager.Start()
+	c.sequencer.start()
 }
 
 func (c *Coordinator) Stop() {
 	c.manager.Stop()
+	c.sequencer.stop()
 }
 
 func (c *Coordinator) IsLeader() bool {

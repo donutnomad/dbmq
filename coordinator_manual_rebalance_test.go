@@ -215,14 +215,15 @@ func (rebalanceMessageRepo) Fetch(context.Context, string, uint, int64, int) ([]
 func (rebalanceMessageRepo) FetchBatch(context.Context, []message.FetchRequest) ([]*message.Message, error) {
 	return nil, nil
 }
-func (rebalanceMessageRepo) GetLatestID(context.Context, string, uint) (int64, error) { return 0, nil }
-func (rebalanceMessageRepo) GetLatestIDs(context.Context, []types.PartitionInfo) (map[types.PartitionInfo]int64, error) {
+func (rebalanceMessageRepo) GetLatestSeq(context.Context, string, uint) (int64, error) { return 0, nil }
+func (rebalanceMessageRepo) GetLatestSeqs(context.Context, []types.PartitionInfo) (map[types.PartitionInfo]int64, error) {
 	return nil, nil
 }
-func (rebalanceMessageRepo) DeleteConsumed(context.Context, string, uint, int64, time.Time, int) (int64, error) {
-	return 0, nil
+func (rebalanceMessageRepo) HasNew(context.Context, []message.FetchRequest) (bool, error) {
+	return false, nil
 }
-func (rebalanceMessageRepo) DeleteExpired(context.Context, string, uint, time.Time, int) (int64, error) {
+func (rebalanceMessageRepo) AssignSeqs(context.Context, int) (int, error) { return 0, nil }
+func (rebalanceMessageRepo) DeleteExpired(context.Context, string, uint, int64, time.Time, int) (int64, error) {
 	return 0, nil
 }
 
@@ -247,7 +248,7 @@ func TestManualAssignment_ConsumerRestart_PartitionShouldReturn(t *testing.T) {
 		consumerA: {p(topic, 0)},
 	}
 	result1 := calculateAssignments(
-		makeTestConsumers(consumerA, consumerB),
+		makeTestConsumersWithTopics([]string{"approvalflow:transferpolicy"}, consumerA, consumerB),
 		partitions,
 		manualForAB,
 	)
@@ -261,7 +262,7 @@ func TestManualAssignment_ConsumerRestart_PartitionShouldReturn(t *testing.T) {
 
 	// ===== 阶段 2: A 下线，只有 B 在线 =====
 	result2 := calculateAssignments(
-		makeTestConsumers(consumerB),
+		makeTestConsumersWithTopics([]string{"approvalflow:transferpolicy"}, consumerB),
 		partitions,
 		nil,
 	)
@@ -275,7 +276,7 @@ func TestManualAssignment_ConsumerRestart_PartitionShouldReturn(t *testing.T) {
 		consumerAPrime: {p(topic, 0)},
 	}
 	result3 := calculateAssignments(
-		makeTestConsumers(consumerAPrime, consumerB),
+		makeTestConsumersWithTopics([]string{"approvalflow:transferpolicy"}, consumerAPrime, consumerB),
 		partitions,
 		manualForAPrimeB,
 	)

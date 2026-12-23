@@ -1,0 +1,96 @@
+package dbmq
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/donutnomad/dbmq/internal/domain/message"
+	"github.com/donutnomad/dbmq/logger"
+	"github.com/donutnomad/gt"
+)
+
+const (
+	sequenceBatchSize    = 2000             // 单个编号事务处理的最大批次数
+	sequenceTimeout      = 30 * time.Second // 单个编号事务的超时时间
+	sequenceErrorBackoff = time.Second      // 编号失败后的重试间隔
+
+	// 非 Leader 实例的空闲检查间隔，避免实例越多空查询越多。
+	// 也是 Leader 失联到重新选出期间，消息从提交到可消费的最大附加延迟
+	standbySequenceInterval = 500 * time.Millisecond
+)
+
+// sequencer 持续为已提交的消息分配消费序号，未编号的消息对消费者不可见。
+// 并发安全由 message.Repo.AssignSeqs 的行锁保证，因此多个实例可以同时运行；
+// 是否为 Leader 只影响空闲检查的频率，不影响正确性。
+type sequencer struct {
+	repo     message.Repo
+	interval time.Duration
+	isLeader func() bool
+
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func newSequencer(repo message.Repo, interval time.Duration, isLeader func() bool) *sequencer {
+	return &sequencer{repo: repo, interval: interval, isLeader: isLeader}
+}
+
+func (s *sequencer) start() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cancel != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel, s.done = cancel, make(chan struct{})
+	go func(done chan struct{}) {
+		defer close(done)
+		s.run(ctx)
+	}(s.done)
+}
+
+func (s *sequencer) stop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cancel == nil {
+		return
+	}
+	s.cancel()
+	<-s.done
+	s.cancel = nil
+}
+
+func (s *sequencer) run(ctx context.Context) {
+	for ctx.Err() == nil {
+		n, err := s.assign(ctx)
+		switch {
+		case ctx.Err() != nil:
+			return
+		case err != nil:
+			s.logger().Error("分配消息序号失败，新消息暂不可消费", "error", err)
+			gt.SleepCtx(ctx, sequenceErrorBackoff)
+		case n < sequenceBatchSize: // 没有积压
+			gt.SleepCtx(ctx, s.idleInterval())
+		}
+	}
+}
+
+func (s *sequencer) idleInterval() time.Duration {
+	if s.isLeader() {
+		return s.interval
+	}
+	return max(s.interval, standbySequenceInterval)
+}
+
+func (s *sequencer) assign(ctx context.Context) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, sequenceTimeout)
+	defer cancel()
+	return s.repo.AssignSeqs(ctx, sequenceBatchSize)
+}
+
+func (s *sequencer) logger() *slog.Logger {
+	return logger.GetLogger().With("component", "coordinator:sequencer")
+}

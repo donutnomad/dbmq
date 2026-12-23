@@ -18,7 +18,7 @@ type testMessagePO struct {
 	Partition  uint
 	MessageKey string                                `gorm:"column:message_key"`
 	Headers    datatypes.JSONType[map[string]string] `gorm:"column:headers"`
-	Body       datatypes.JSON                        `gorm:"column:body"`
+	Body       datatypes.JSON                        `gorm:"column:payload"`
 }
 
 func (testMessagePO) TableName() string { return "mq_messages" }

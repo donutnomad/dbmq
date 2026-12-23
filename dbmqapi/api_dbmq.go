@@ -240,28 +240,18 @@ func (a *dbmqAPI) GetConsumerGroupExtended(ctx context.Context, groupId string) 
 	enhancedLags := make([]PartitionLagExt, 0, len(group.PartitionLags))
 	for _, lag := range group.PartitionLags {
 		lagExt := PartitionLagExt{
-			Topic:         lag.Topic,
-			Partition:     lag.Partition,
-			CurrentOffset: lag.CurrentOffset,
-			LatestOffset:  lag.LatestOffset,
-			Lag:           lag.Lag,
-		}
-
-		// 使用查询层获取分区统计信息
-		partitionStats, err := a.deps.TopicQuery.GetPartitionStats(ctx, lag.Topic, uint(lag.Partition))
-		if err == nil && partitionStats != nil {
-			lagExt.FirstMessageID = partitionStats.FirstMessageID
-			lagExt.LastMessageID = partitionStats.LastMessageID
-			lagExt.TotalMessageCount = partitionStats.MessageCount
-			lagExt.PartitionSizeBytes = partitionStats.SizeBytes
-
-			if partitionStats.MessageCount > 0 && lag.CurrentOffset >= partitionStats.FirstMessageID {
-				consumedMessages := lag.CurrentOffset - partitionStats.FirstMessageID + 1
-				consumedMessages = min(consumedMessages, partitionStats.MessageCount)
-				lagExt.ConsumedMessages = consumedMessages
-				lagExt.RemainingMessages = partitionStats.MessageCount - consumedMessages
-				lagExt.ConsumedPercentage = float64(consumedMessages) / float64(partitionStats.MessageCount) * 100
-			}
+			Topic:              lag.Topic,
+			Partition:          lag.Partition,
+			CurrentOffset:      lag.CurrentOffset,
+			LatestOffset:       lag.LatestOffset,
+			Lag:                lag.Lag,
+			FirstMessageID:     lag.FirstMessageID,
+			LastMessageID:      lag.LastMessageId,
+			TotalMessageCount:  lag.TotalMessageCount,
+			PartitionSizeBytes: lag.SizeBytes,
+			ConsumedMessages:   lag.ConsumedMessages,
+			RemainingMessages:  lag.RemainingMessages,
+			ConsumedPercentage: lag.ConsumedPercentage,
 		}
 
 		// 从查询层获取的 progress 中查找对应的元数据

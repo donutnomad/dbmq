@@ -50,7 +50,7 @@ func (q *messageQueryMySQL) Search(ctx context.Context, req MessageSearchRequest
 	}
 
 	if req.Search != "" {
-		query = query.Where("(message_key LIKE ? OR body LIKE ?)", "%"+req.Search+"%", "%"+req.Search+"%")
+		query = query.Where("(message_key LIKE ? OR `payload` LIKE ?)", "%"+req.Search+"%", "%"+req.Search+"%")
 	}
 
 	// 统计总数
@@ -61,7 +61,7 @@ func (q *messageQueryMySQL) Search(ctx context.Context, req MessageSearchRequest
 
 	// 查询消息
 	var messages []messagerepo.MessagePO
-	if err := query.Order("created_at DESC").Offset(int(req.Offset)).Limit(limit).Find(&messages).Error; err != nil {
+	if err := query.Order("created_at DESC, id DESC").Offset(int(req.Offset)).Limit(limit).Find(&messages).Error; err != nil {
 		return nil, err
 	}
 

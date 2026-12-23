@@ -52,6 +52,8 @@ type RedisNotifier struct {
 	done     chan struct{}
 	closed   atomic.Bool
 
+	forwarding chan struct{} // 转发 goroutine 退出后关闭；未启动时为 nil
+
 	// 用于跟踪最后活动时间
 	lastActivity atomic.Int64
 }
@@ -89,7 +91,8 @@ func (n *RedisNotifier) Subscribe(partitions []types.PartitionInfo) error {
 		n.lastActivity.Store(time.Now().Unix())
 
 		// 启动消息转发 goroutine
-		go n.forwardMessages()
+		n.forwarding = make(chan struct{})
+		go n.forwardMessages(n.pubsub, n.forwarding)
 	}
 
 	channels := partitionToChannels(partitions)
@@ -131,6 +134,21 @@ func (n *RedisNotifier) Unsubscribe(partitions []types.PartitionInfo) error {
 	return nil
 }
 
+// ResetMerge 删除生产者侧的通知去重键，使下一条消息重新发布通知
+func (n *RedisNotifier) ResetMerge(ctx context.Context, partitions []types.PartitionInfo) error {
+	if len(partitions) == 0 {
+		return nil
+	}
+	// 逐键 DEL：集群下各键位于不同 slot
+	_, err := n.redis.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+		for _, p := range partitions {
+			pipe.Del(ctx, notifyStateKey(p.Topic, p.Partition))
+		}
+		return nil
+	})
+	return err
+}
+
 // NotifyCh 返回通知 channel
 func (n *RedisNotifier) NotifyCh() <-chan NotifyMessage {
 	return n.notifyCh
@@ -149,15 +167,16 @@ func (n *RedisNotifier) Close() error {
 
 	n.healthy.Store(false)
 
+	var err error
 	if n.pubsub != nil {
-		if err := n.pubsub.Close(); err != nil {
-			return err
-		}
+		err = n.pubsub.Close()
 		n.pubsub = nil
 	}
-
+	if n.forwarding != nil {
+		<-n.forwarding // 转发 goroutine 可能正在写入 notifyCh，必须等它退出后才能关闭
+	}
 	close(n.notifyCh)
-	return nil
+	return err
 }
 
 // IsHealthy 返回连接是否健康
@@ -192,15 +211,8 @@ func (n *RedisNotifier) Wait(ctx context.Context, timeout time.Duration) <-chan 
 }
 
 // forwardMessages 将 Redis 消息转发到 notifyCh 和 waitCh
-func (n *RedisNotifier) forwardMessages() {
-	n.mu.Lock()
-	pubsub := n.pubsub
-	n.mu.Unlock()
-
-	if pubsub == nil {
-		return
-	}
-
+func (n *RedisNotifier) forwardMessages(pubsub PubSubHandle, exited chan<- struct{}) {
+	defer close(exited)
 	ch := pubsub.Channel()
 
 	for {

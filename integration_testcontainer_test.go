@@ -120,8 +120,9 @@ func TestMain(m *testing.M) {
 func cleanupTables(t *testing.T) {
 	tables := []string{
 		"mq_messages",
+		"mq_message_batches",
 		"mq_consumer_heartbeats",
-		"mq_consumer_group_consumption_progress",
+		"mq_consumer_group_progress",
 		"mq_consumer_group_generations",
 		"mq_topics",
 		"mq_manual_partition_assignments",
@@ -1196,6 +1197,7 @@ func TestTC_AcknowledgeWrongMessage(t *testing.T) {
 		Topic:     "other-topic",
 		Partition: 99,
 		ID:        99999,
+		Seq:       99999,
 	}
 
 	// Acknowledge 错误消息（应该被忽略或返回错误）
@@ -1929,13 +1931,13 @@ func TestTC_CommitMessage(t *testing.T) {
 
 	// 验证数据库中的提交状态
 	var progress struct {
-		LastConsumedMessageID int64
+		LastConsumedSeq int64
 	}
-	err = globalEnv.DB.Raw(`SELECT last_consumed_message_id FROM mq_consumer_group_consumption_progress
+	err = globalEnv.DB.Raw(`SELECT last_consumed_seq FROM mq_consumer_group_progress
 		WHERE group_id = ? AND topic = ? AND `+"`partition`"+` = ?`,
 		"commit-msg-group", topicName, 0).Scan(&progress).Error
 	require.NoError(t, err)
-	t.Logf("Database committed offset: %d", progress.LastConsumedMessageID)
+	t.Logf("Database committed offset: %d", progress.LastConsumedSeq)
 
 	// 新消费者应该从第4条开始消费
 	newConsumer, _ := NewConsumer(ConsumerConfig{
@@ -2783,7 +2785,7 @@ func TestTC_DeleteTopicCascade(t *testing.T) {
 		// 验证数据存在
 		var msgCount, progressCount, topicCount int64
 		globalEnv.DB.Raw("SELECT COUNT(*) FROM mq_messages WHERE topic = ?", topicName).Scan(&msgCount)
-		globalEnv.DB.Raw("SELECT COUNT(*) FROM mq_consumer_group_consumption_progress WHERE topic = ?", topicName).Scan(&progressCount)
+		globalEnv.DB.Raw("SELECT COUNT(*) FROM mq_consumer_group_progress WHERE topic = ?", topicName).Scan(&progressCount)
 		globalEnv.DB.Raw("SELECT COUNT(*) FROM mq_topics WHERE topic_name = ?", topicName).Scan(&topicCount)
 		t.Logf("Before delete: messages=%d, progress=%d, topics=%d", msgCount, progressCount, topicCount)
 		assert.Greater(t, msgCount, int64(0), "Should have messages before delete")
@@ -2795,7 +2797,7 @@ func TestTC_DeleteTopicCascade(t *testing.T) {
 
 		// 验证级联删除
 		globalEnv.DB.Raw("SELECT COUNT(*) FROM mq_messages WHERE topic = ?", topicName).Scan(&msgCount)
-		globalEnv.DB.Raw("SELECT COUNT(*) FROM mq_consumer_group_consumption_progress WHERE topic = ?", topicName).Scan(&progressCount)
+		globalEnv.DB.Raw("SELECT COUNT(*) FROM mq_consumer_group_progress WHERE topic = ?", topicName).Scan(&progressCount)
 		globalEnv.DB.Raw("SELECT COUNT(*) FROM mq_topics WHERE topic_name = ?", topicName).Scan(&topicCount)
 		t.Logf("After delete: messages=%d, progress=%d, topics=%d", msgCount, progressCount, topicCount)
 

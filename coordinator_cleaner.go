@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"math"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/types"
@@ -61,13 +62,7 @@ func (c *cleanerTask) clean(ctx context.Context) {
 
 	ite := iter.Seq2[types.PartitionInfo, time.Duration](func(yield func(info types.PartitionInfo, v time.Duration) bool) {
 		for _, t := range allTopics {
-			var dur time.Duration
-			retentionMs, _ := t.GetConfig("retention_ms")
-			if retentionMs > 0 {
-				dur = time.Duration(retentionMs) * time.Millisecond
-			} else {
-				dur = c.cfg.DefaultRetentionAge
-			}
+			dur := t.Retention(c.cfg.DefaultRetentionAge)
 			for i := uint(0); i < t.PartitionCount; i++ {
 				p := types.PartitionInfo{Topic: t.Name, Partition: i}
 				if !yield(p, dur) {
@@ -135,17 +130,12 @@ func (c *cleanerTask) delete(ctx context.Context, watermarks map[types.Partition
 			break
 		}
 
-		var deletedCount int64
-		var err error
-
+		// 有消费进度的分区只清理低水位线以下的消息；没有任何消费组的分区仅按时间清理
+		maxSeq := int64(math.MaxInt64)
 		if lowWatermark, ok := watermarks[p]; ok {
-			// This partition is consumed, so use the low watermark
-			deletedCount, err = c.messageRepo.DeleteConsumed(ctx, p.Topic, p.Partition, lowWatermark, retentionDate, cleanupBatchSize)
-		} else {
-			// This partition is not in the watermark map, meaning no group has ever committed an offset for it.
-			// We can only clean it up based on time.
-			deletedCount, err = c.messageRepo.DeleteExpired(ctx, p.Topic, p.Partition, retentionDate, cleanupBatchSize)
+			maxSeq = lowWatermark
 		}
+		deletedCount, err := c.messageRepo.DeleteExpired(ctx, p.Topic, p.Partition, maxSeq, retentionDate, cleanupBatchSize)
 		if err != nil {
 			log.Error("Failed to clean partition", "partition", p, "error", err)
 			break

@@ -131,8 +131,8 @@ func TestIntegration_FullFlow(t *testing.T) {
 		Partition: 0,
 	}).First(&committedOffset).Error
 	require.NoError(t, err, "Failed to find the committed offset in the database")
-	assert.Equal(t, sendResult.Offset, committedOffset.LastConsumedMessageID, "Committed offset in DB does not match sent message offset")
-	log.Printf("Successfully verified committed offset in DB: %d", committedOffset.LastConsumedMessageID)
+	assert.Equal(t, sendResult.Offset, committedOffset.LastConsumedSeq, "Committed offset in DB does not match sent message offset")
+	log.Printf("Successfully verified committed offset in DB: %d", committedOffset.LastConsumedSeq)
 }
 
 // TestIntegration_TriggerRebalanceWakesPollLoop 从 TriggerRebalance API 的持久化
@@ -529,7 +529,6 @@ func TestIntegration_MessageCleanup(t *testing.T) {
 	// 4. Send two "old" messages and two "new" messages.
 	var oldMsgIDs []int64
 	var newMsgIDs []int64
-	var lastOldMessage ConsumerMessage
 
 	// Send old messages
 	for i := 0; i < 2; i++ {
@@ -537,6 +536,8 @@ func TestIntegration_MessageCleanup(t *testing.T) {
 		require.NoError(t, err)
 		// Manually update timestamp to be older than retention period
 		err = dbClient.Model(&messagerepo.MessagePO{}).Where("id = ?", result.Offset).Update("created_at", time.Now().Add(-1*time.Hour)).Error
+		require.NoError(t, err)
+		err = dbClient.Model(&messagerepo.BatchPO{}).Where("first_id = ?", result.Offset).Update("created_at", time.Now().Add(-1*time.Hour)).Error
 		require.NoError(t, err)
 		oldMsgIDs = append(oldMsgIDs, result.Offset)
 	}
@@ -548,7 +549,7 @@ func TestIntegration_MessageCleanup(t *testing.T) {
 		newMsgIDs = append(newMsgIDs, result.Offset)
 	}
 
-	// 5. Create a consumer and consume ONLY the old messages.
+	// 5. Create a consumer and consume the remaining messages.
 	consumer, err := NewConsumer(ConsumerConfig{
 		DB:              dbClient,
 		GroupID:         "cleanup-group",
@@ -560,23 +561,14 @@ func TestIntegration_MessageCleanup(t *testing.T) {
 	consumer.SubscribeTopics(topicReq.Name)
 	require.Eventually(t, consumer.IsReady, 10*time.Second, 200*time.Millisecond)
 
-	// Poll and find the last "old" message
 	msgs, err := consumer.Poll(context.Background(), 5*time.Second)
 	require.NoError(t, err)
 	// 前面手动修改了时间，所以那些都已经过期了，现在消费者消费剩下的两条消息，会按照已消费的逻辑清理
-	require.Len(t, msgs, 2, "Should get all 4 messages initially")
+	require.Len(t, msgs, 2, "过期消息已被清理，应只剩两条新消息")
 
-	for _, msg := range msgs {
-		if msg.ID == oldMsgIDs[len(oldMsgIDs)-1] {
-			lastOldMessage = msg
-			break
-		}
-	}
-	require.NotNil(t, lastOldMessage, "Could not find the last old message in the polled messages")
-
-	// Commit the offset of the last old message
-	err = consumer.CommitMessage(context.Background(), lastOldMessage)
-	require.NoError(t, err, "Failed to commit offset for old messages")
+	// 新消息已消费但未过期，不应被清理
+	err = consumer.CommitMessage(context.Background(), msgs[len(msgs)-1])
+	require.NoError(t, err, "Failed to commit offset")
 
 	// 6. Wait for the retention period and cleanup cycle.
 	time.Sleep(300 * time.Millisecond) // Wait longer than retention_ms and check interval
@@ -697,7 +689,7 @@ func TestIntegration_RedisNotification(t *testing.T) {
 		Partition: 0,
 	}).First(&offset).Error
 	require.NoError(t, err)
-	assert.True(t, offset.LastConsumedMessageID > 0, "偏移量应该已提交")
+	assert.True(t, offset.LastConsumedSeq > 0, "偏移量应该已提交")
 }
 
 // TestIntegration_ConsumerInitialization 验证消费者初始化流程

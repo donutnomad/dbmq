@@ -6,7 +6,6 @@ import (
 
 	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/repo"
-	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/types"
 	"github.com/redis/go-redis/v9"
 	"github.com/samber/lo"
@@ -71,15 +70,15 @@ func (c ProducerConfig) GetTopicMetadataTTL() time.Duration {
 type ProducerMessage struct {
 	Topic   string            // 目标Topic名称
 	Key     string            // 消息Key，用于分区路由
-	Value   []byte            // 消息内容
-	Headers map[string]string // 消息头，键值对格式
+	Value   []byte            // 消息内容，必须是合法的 JSON 或为空；原样投递给消费者
+	Headers map[string]string // 消息头，键值对格式；发送时不会被修改
 }
 
 // SendResult 消息发送后返回的结果（重复定义，为了保持兼容性）
 type SendResult struct {
 	Topic     string // 消息所在的Topic
 	Partition uint   // 消息所在的分区
-	Offset    int64  // 消息的全局ID（用作偏移量）
+	Offset    int64  // 消息的全局ID，与 ConsumerMessage.ID 一致；不是消费位置（见 ConsumerMessage.Seq）
 }
 
 // ConsumeStrategy 消费策略枚举
@@ -157,6 +156,7 @@ type ConsumerMessage struct {
 	Topic     string            // 消息所属的Topic
 	Partition uint              // 消息所属的分区
 	ID        int64             // 消息的ID
+	Seq       int64             // 消费序号，决定消费顺序和提交位置；手工构造消息用于确认时必须填写
 	Key       string            // 消息Key
 	Value     []byte            // 消息内容
 	Headers   map[string]string // 消息头
@@ -293,26 +293,13 @@ func (messages ConsumerMessages) StartBatchConsumerSpan(parentCtx context.Contex
 	return ctx, span
 }
 
-func (*ConsumerMessages) FromMessages(messages []messagerepo.MessagePO) ConsumerMessages {
-	return lo.Map(messages, func(m messagerepo.MessagePO, index int) ConsumerMessage {
-		return ConsumerMessage{
-			Topic:     m.Topic,
-			Partition: m.Partition,
-			ID:        m.ID,
-			Value:     m.Body,
-			Timestamp: m.CreatedAt,
-			Headers:   m.Headers.Data(),
-			Key:       m.MessageKey,
-		}
-	})
-}
-
 func (*ConsumerMessages) FromDomainMessages(messages []*message.Message) ConsumerMessages {
 	return lo.Map(messages, func(m *message.Message, index int) ConsumerMessage {
 		return ConsumerMessage{
 			Topic:     m.Topic,
 			Partition: m.Partition,
 			ID:        m.ID,
+			Seq:       m.Seq,
 			Value:     m.Body,
 			Timestamp: m.CreatedAt,
 			Headers:   m.Headers,
