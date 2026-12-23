@@ -19,6 +19,12 @@ func RetryDeadlock(fn func() error) error {
 	}
 }
 
+// IsQueryTimeout 判断查询是否因超过 MAX_EXECUTION_TIME 而被数据库中止
+func IsQueryTimeout(err error) bool {
+	var mysqlErr *mysql.MySQLError
+	return errors.As(err, &mysqlErr) && mysqlErr.Number == 3024
+}
+
 // IsDuplicateKey 判断是否为主键或唯一键冲突；gorm 开启 TranslateError 时返回的是 gorm.ErrDuplicatedKey
 func IsDuplicateKey(err error) bool {
 	var mysqlErr *mysql.MySQLError

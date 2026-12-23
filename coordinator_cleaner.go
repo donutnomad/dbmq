@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"slices"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/types"
@@ -17,10 +16,12 @@ import (
 type cleanerTask struct {
 	cfg *CoordinatorConfig
 	repos
+	// 每隔多久重新读取保留策略和消费低水位线：清理可能持续很久，期间可能有新的消费组上线
+	reloadInterval time.Duration
 }
 
 func newCleanerTask(cfg *CoordinatorConfig, repos repos) *cleanerTask {
-	return &cleanerTask{cfg: cfg, repos: repos}
+	return &cleanerTask{cfg: cfg, repos: repos, reloadInterval: time.Minute}
 }
 
 func (c *cleanerTask) logger() *slog.Logger {
@@ -37,50 +38,81 @@ func (c *cleanerTask) Start(ctx context.Context) error {
 	})
 }
 
-// cleanPassDuration 每隔多久重新读取保留策略和消费低水位线：清理可能持续很久，期间可能有新的消费组上线
-const cleanPassDuration = time.Minute
-
 func (c *cleanerTask) clean(ctx context.Context) {
 	log := c.logger()
 	startTime := time.Now()
 	c.cleanHeartbeats(ctx, log)
-
-	var total int64
-	for ctx.Err() == nil {
-		deleted, finished, err := c.cleanMessages(ctx, log)
-		total += deleted
-		if err != nil {
-			log.Error("Failed to clean expired messages", "error", err)
-			break
-		}
-		if finished {
-			break
-		}
+	total, err := c.cleanMessages(ctx, log)
+	if err != nil && ctx.Err() == nil {
+		log.Error("Failed to clean expired messages", "error", err)
 	}
 	log.Debug(fmt.Sprintf("Finished retention cleanup cycle in %v. Total messages deleted: %d", time.Since(startTime), total))
 }
 
-// cleanMessages 清理过期消息，持续约 cleanPassDuration 仍未清理完时 finished 为 false。
+// cleanStepTimeout 清理中单次数据库操作的时限。整个清理没有时限：积压很多时可能持续数小时
+const cleanStepTimeout = time.Minute
+
+// cleanMessages 清理过期消息，直到全部清理完。
 // 各分区轮流删除一批，避免积压多的分区使其他分区迟迟得不到清理。
-func (c *cleanerTask) cleanMessages(ctx context.Context, log *slog.Logger) (deleted int64, finished bool, err error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*cleanPassDuration)
+func (c *cleanerTask) cleanMessages(ctx context.Context, log *slog.Logger) (deleted int64, err error) {
+	const batchSize = 1000
+	limits, queue, err := c.cleanLimits(ctx)
+	loaded := time.Now()
+	for err == nil && len(queue) > 0 {
+		if time.Since(loaded) > c.reloadInterval {
+			if limits, _, err = c.cleanLimits(ctx); err != nil {
+				break
+			}
+			loaded = time.Now()
+		}
+		p := queue[0]
+		queue = queue[1:]
+		limit, ok := limits[p]
+		if !ok { // Topic 已删除
+			continue
+		}
+		start := time.Now()
+		stepCtx, cancel := context.WithTimeout(ctx, cleanStepTimeout)
+		n, stepErr := c.messageRepo.DeleteExpired(stepCtx, p.Topic, p.Partition, limit.maxSeq, time.Now().Add(-limit.retention), batchSize)
+		cancel()
+		if ctx.Err() != nil {
+			return deleted, ctx.Err()
+		}
+		if stepErr != nil {
+			log.Error("Failed to clean partition", "partition", p, "error", stepErr)
+			continue
+		}
+		deleted += n
+		if n >= batchSize {
+			queue = append(queue, p)
+		}
+		if n > 0 { // 按耗时休息，给正常读写留出余量
+			gt.SleepCtx(ctx, min(2*time.Since(start), 100*time.Millisecond))
+		}
+	}
+	return deleted, err
+}
+
+type cleanLimit struct {
+	maxSeq    int64 // 只清理 seq 小于它的消息
+	retention time.Duration
+}
+
+// cleanLimits 返回各分区当前的清理范围，以及全部分区
+func (c *cleanerTask) cleanLimits(ctx context.Context) (map[types.PartitionInfo]cleanLimit, []types.PartitionInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, cleanStepTimeout)
 	defer cancel()
-	start := time.Now()
 	topics, err := c.topicRepo.GetAll(ctx)
 	if err != nil {
-		return 0, false, err
+		return nil, nil, err
 	}
 	// 有消费进度的分区只清理低水位线以下的消息；没有任何消费组的分区仅按时间清理
 	watermarks, err := c.progressRepo.GetLowWatermarks(ctx, topics)
 	if err != nil {
-		return 0, false, err
+		return nil, nil, err
 	}
-	type target struct {
-		types.PartitionInfo
-		maxSeq    int64
-		retention time.Duration
-	}
-	var targets []target
+	limits := make(map[types.PartitionInfo]cleanLimit)
+	var partitions []types.PartitionInfo
 	for _, t := range topics {
 		retention := t.Retention(c.cfg.DefaultRetentionAge)
 		for i := range t.PartitionCount {
@@ -89,33 +121,11 @@ func (c *cleanerTask) cleanMessages(ctx context.Context, log *slog.Logger) (dele
 			if !ok {
 				maxSeq = math.MaxInt64
 			}
-			targets = append(targets, target{p, maxSeq, retention})
+			limits[p] = cleanLimit{maxSeq, retention}
+			partitions = append(partitions, p)
 		}
 	}
-
-	const batchSize = 1000
-	for len(targets) > 0 && time.Since(start) < cleanPassDuration {
-		targets = slices.DeleteFunc(targets, func(t target) bool {
-			if ctx.Err() != nil {
-				return false
-			}
-			start := time.Now()
-			n, err := c.messageRepo.DeleteExpired(ctx, t.Topic, t.Partition, t.maxSeq, time.Now().Add(-t.retention), batchSize)
-			if err != nil {
-				log.Error("Failed to clean partition", "partition", t.PartitionInfo, "error", err)
-				return true
-			}
-			deleted += n
-			if n > 0 { // 按耗时休息，给正常读写留出余量
-				gt.SleepCtx(ctx, min(2*time.Since(start), 100*time.Millisecond))
-			}
-			return n < batchSize
-		})
-		if ctx.Err() != nil {
-			return deleted, false, ctx.Err()
-		}
-	}
-	return deleted, len(targets) == 0, nil
+	return limits, partitions, nil
 }
 
 // cleanHeartbeats 分批清理 mq_consumer_heartbeats 中过期的心跳记录,使用 Limit 防止长时间锁表

@@ -200,3 +200,92 @@ func messagesOf(topic string, n int) []*message.Message {
 	}
 	return ms
 }
+
+// 有写入的长事务期间重启协调器后，新实例须能立即编号：它若先用普通查询，该查询随已编号的批次数变慢，
+// 数百万批次时每次都会超时，新消息永远不可消费。
+func TestSequencer_RestartDuringLongTransaction(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	blockPurge(t, db, 400_000)
+	p := newProducer(t, db)
+	fastest := func(assign func() (int, error)) time.Duration {
+		best := time.Hour
+		for range 5 {
+			send(t, p, "t", 1)
+			start := time.Now()
+			n, err := assign()
+			best = min(best, time.Since(start))
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+		}
+		return best
+	}
+	running := messagerepo.New(db)
+	for range 2 {
+		_, err := running.AssignSeqs(bg, 2000)
+		require.NoError(t, err)
+	}
+	base := fastest(func() (int, error) { return running.AssignSeqs(bg, 2000) })
+	restarted := fastest(func() (int, error) { return messagerepo.New(db).AssignSeqs(bg, 2000) })
+	assert.Less(t, restarted, 3*base+50*time.Millisecond, "一直运行的实例用时 %v", base)
+}
+
+// 未提交的批次数略少于一页时，其后已提交的批次须一次编完，不能每轮只编寥寥几个。
+func TestSequencer_NearlyFullPageOfUncommitted(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	blockPurge(t, db, 100_000)
+	insert := func(db *gorm.DB, n int) {
+		require.NoError(t, db.Exec("INSERT INTO mq_message_batches (topic, `partition`, first_id, last_id)"+
+			" SELECT 'other', 0, 0, 0 FROM digits a, digits b, digits c, digits d, digits e LIMIT ?", n).Error)
+	}
+	open := db.Begin()
+	require.NoError(t, open.Error)
+	defer open.Rollback()
+	insert(open, 9_999)
+	insert(db, 5_000)
+	ctx, cancel := context.WithTimeout(bg, 10*time.Second)
+	defer cancel()
+	n, err := messagerepo.New(db).AssignSeqs(ctx, 2000)
+	require.NoError(t, err)
+	assert.Equal(t, 5_000, n)
+}
+
+// 删除正在写入的 Topic 不得残留消息：残留的消息无法清理，重建同名 Topic 后还会被消费。
+func TestAdmin_DeleteTopicWhileSending(t *testing.T) {
+	t.Parallel()
+	for _, isolation := range []string{"READ-COMMITTED", "REPEATABLE-READ"} {
+		t.Run(isolation, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			session := openDB(t, dbName(t, db), "transaction_isolation", "'"+isolation+"'")
+			t.Cleanup(func() { closeDB(session) })
+			ctx, stop := context.WithCancel(bg)
+			var senders sync.WaitGroup
+			for range 6 {
+				senders.Go(func() {
+					for ctx.Err() == nil { // Topic 不存在时会报错
+						_ = session.Transaction(func(tx *gorm.DB) error {
+							p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: tx})
+							if err == nil {
+								_, err = p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
+							}
+							return err
+						})
+					}
+				})
+			}
+			for range 10 {
+				createTopic(t, session, "t", 1, nil)
+				time.Sleep(50 * time.Millisecond)
+				require.NoError(t, dbmq.NewAdminClient(session).DeleteTopics(bg, []string{"t"}))
+				time.Sleep(30 * time.Millisecond)
+				assert.Zero(t, messagesIn(t, db, "t", 0))
+				assert.Zero(t, countRows(t, db, "mq_message_batches"))
+			}
+			stop()
+			senders.Wait()
+		})
+	}
+}

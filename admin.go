@@ -176,6 +176,13 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 	}
 
 	deleteAll := func(tx *gorm.DB) error {
+		// 先锁住 Topic，等待正在写入它的事务结束，并阻止新的写入，否则删除之后仍会有消息提交
+		for _, topicName := range topicNames {
+			var locked []string
+			if err := tx.Raw("SELECT `topic_name` FROM "+topicrepo.TopicPO{}.TableName()+" WHERE `topic_name` = ? FOR UPDATE", topicName).Scan(&locked).Error; err != nil {
+				return fmt.Errorf("failed to lock topic %s: %w", topicName, err)
+			}
+		}
 		for _, topicName := range topicNames {
 			// 1. 删除上一步之后新写入的消息
 			if err := tx.Where("topic = ?", topicName).Delete(&messagerepo.MessagePO{}).Error; err != nil {

@@ -40,16 +40,22 @@ type mysqlRepo struct {
 	assignMu      sync.Mutex // 保护以下字段，见 AssignSeqs
 	purgeLagging  bool
 	nextPurgeLook time.Time
+	lagPage       int
 
 	fetchBytes atomic.Int64 // 当前一次拉取的消息体总字节数上限，见 maxFetchBytes
 
 	cleanupMu     sync.Mutex
+	cleanupHead   map[types.PartitionInfo]int64 // 连续删除时上一批的末尾，见 DeleteExpired
 	cleanupResume map[types.PartitionInfo]int64 // 清理扫描的续扫位置，见 DeleteExpired
 }
 
 // New 创建 MySQL 实现的消息仓储
 func New(db interfaces.DB) message.Repo {
-	r := &mysqlRepo{db: db, cleanupResume: make(map[types.PartitionInfo]int64)}
+	r := &mysqlRepo{
+		db: db, cleanupHead: make(map[types.PartitionInfo]int64), cleanupResume: make(map[types.PartitionInfo]int64),
+		purgeLagging: true, // 重启时可能正处于 purge 滞后，先按滞后处理，确认没有后再切换
+		lagPage:      lagPageSize,
+	}
 	r.idIncrement.Store(1)
 	r.fetchBytes.Store(maxFetchBytes)
 	return r
@@ -174,11 +180,12 @@ func insertBatchesSQL(batches []BatchPO, increment int64) string {
 		fmt.Fprintf(&lastIDs, "%d", b.LastID)
 		fmt.Fprintf(&sizes, " WHEN %d THEN %d", b.LastID, b.SizeBytes)
 	}
-	// 以字面量比较，避免两表排序规则不同时报错或无法使用索引
+	// 以字面量比较，避免两表排序规则不同时报错或无法使用索引。
+	// READ COMMITTED 下须用 FOR SHARE 才会锁住 Topic 行，否则 Topic 可能在本事务提交前被删除
 	var topics strings.Builder
 	for i, b := range batches {
 		if i+1 == len(batches) || batches[i+1].Topic != b.Topic { // 已按 Topic、分区排序，末个批次的分区号最大
-			fmt.Fprintf(&topics, " AND EXISTS (SELECT 1 FROM "+topicrepo.TopicPO{}.TableName()+" WHERE `topic_name` = _utf8mb4 X'%x' AND `partition_count` > %d)", b.Topic, b.Partition)
+			fmt.Fprintf(&topics, " AND EXISTS (SELECT 1 FROM "+topicrepo.TopicPO{}.TableName()+" WHERE `topic_name` = _utf8mb4 X'%x' AND `partition_count` > %d FOR SHARE)", b.Topic, b.Partition)
 		}
 	}
 	// FORCE INDEX 防止小表时退化为全表扫描而被其他未提交的写入阻塞
@@ -441,9 +448,18 @@ const maxUnexpiredPages = 10
 //
 // created_at 来自生产者时钟，大量时间超前的批次可能挡在已过期的批次之前。
 // 因此从头扫描没有结果时，再从上次停下的位置续扫一段，经过若干轮即可覆盖整个分区。
+//
+// 返回值达到 limit 时调用方会接着删下一批，那时从本批末尾开始扫描：有写入的长事务期间，
+// 已删除的条目无法被 purge 清除，每批都从头扫描会越删越慢。
 func (r *mysqlRepo) DeleteExpired(ctx context.Context, topic string, partition uint, maxSeq int64, retentionDate time.Time, limit int) (int64, error) {
 	p := types.PartitionInfo{Topic: topic, Partition: partition}
-	expired, next, err := r.findExpired(ctx, p, math.MinInt64, maxSeq, retentionDate, limit)
+	r.cleanupMu.Lock()
+	head, ok := r.cleanupHead[p]
+	r.cleanupMu.Unlock()
+	if !ok {
+		head = math.MinInt64
+	}
+	expired, next, err := r.findExpired(ctx, p, head, maxSeq, retentionDate, limit)
 	if err != nil {
 		return 0, err
 	}
@@ -471,6 +487,13 @@ func (r *mysqlRepo) DeleteExpired(ctx context.Context, topic string, partition u
 	var messages int64
 	for _, b := range expired {
 		messages += b.LastID - b.FirstID + 1
+	}
+	r.cleanupMu.Lock()
+	defer r.cleanupMu.Unlock()
+	if messages >= int64(limit) {
+		r.cleanupHead[p] = *expired[len(expired)-1].LastSeq
+	} else {
+		delete(r.cleanupHead, p)
 	}
 	return messages, nil
 }
@@ -597,23 +620,26 @@ func (r *mysqlRepo) AssignSeqs(ctx context.Context, limit int) (n int, err error
 		return 0, err
 	}
 	// 删除 Topic 时可能死锁
-	if r.purgeLagging {
-		err = interfaces.RetryDeadlock(func() error {
-			assigned, err := r.assignPurgeLagging(ctx, limit)
-			n += assigned
+	if !r.purgeLagging {
+		start := time.Now()
+		var elapsed time.Duration
+		err = interfaces.RetryDeadlock(func() (err error) {
+			n, elapsed, err = r.assignPending(ctx, limit)
 			return err
 		})
-		return n, err
+		// 出错时也要判断：查询慢到超时的话，不切换就会一直超时，新消息永远无法编号
+		if elapsed > purgeLagSuspected && (err != nil || start.After(r.nextPurgeLook)) {
+			r.purgeLagging = true
+		}
+		if !interfaces.IsQueryTimeout(err) {
+			return n, err
+		}
 	}
-	start := time.Now()
-	var elapsed time.Duration
-	err = interfaces.RetryDeadlock(func() (err error) {
-		n, elapsed, err = r.assignPending(ctx, limit)
+	err = interfaces.RetryDeadlock(func() error {
+		assigned, err := r.assignPurgeLagging(ctx, limit)
+		n += assigned
 		return err
 	})
-	if err == nil && elapsed > purgeLagSuspected && start.After(r.nextPurgeLook) {
-		r.purgeLagging = true
-	}
 	return n, err
 }
 
@@ -646,7 +672,10 @@ func (r *mysqlRepo) assignPending(ctx context.Context, limit int) (n int, elapse
 	return 0, elapsed, nil
 }
 
-const lagPageSize = 10_000 // assignPurgeLagging 每轮处理的候选数
+const (
+	lagPageSize       = 10_000 // assignPurgeLagging 每轮至少处理的候选数
+	snapshotChunkSize = 5_000  // 单条 SQL 中查询的候选数
+)
 
 // assignPurgeLagging 在 purge 滞后时为待编号批次编号。
 //
@@ -659,8 +688,8 @@ const lagPageSize = 10_000 // assignPurgeLagging 每轮处理的候选数
 //   - 每轮都从头查找候选。接着上一轮的位置继续的话，事务在两轮之间提交时，A 在上一轮未提交，B 却会在这一轮编号。
 func (r *mysqlRepo) assignPurgeLagging(ctx context.Context, limit int) (int, error) {
 	assigned := 0
-	for size := lagPageSize; ; {
-		ids, more, slow, err := r.lagCandidates(ctx, size)
+	for {
+		ids, more, slow, err := r.lagCandidates(ctx, r.lagPage)
 		if err != nil {
 			return assigned, err
 		}
@@ -670,13 +699,14 @@ func (r *mysqlRepo) assignPurgeLagging(ctx context.Context, limit int) (int, err
 			return assigned, err
 		}
 		if !more {
+			r.lagPage = max(lagPageSize, 2*(len(ids)-n)) // 下次一轮即可越过仍未提交的批次
 			if !slow {
 				r.purgeLagging, r.nextPurgeLook = false, time.Now().Add(purgeLookInterval)
 			}
 			return assigned, nil
 		}
-		if n == 0 { // 本页全是未提交的批次，扩大范围以找到其后已提交的
-			size *= 2
+		if n < len(ids)/2 { // 本页大多是未提交的批次，扩大范围以找到其后已提交的
+			r.lagPage *= 2
 		}
 	}
 }
@@ -690,6 +720,7 @@ func (r *mysqlRepo) lagCandidates(ctx context.Context, size int) (ids []int64, m
 	const pending = " FROM " + batchTable + " FORCE INDEX (`idx_last_seq`) WHERE `last_seq` IS NULL"
 	err = interfaces.Guarded(r.db).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		ids, more = nil, false
+		start := time.Now()
 		var counter []int64
 		if err := tx.Raw("SELECT `next_seq` FROM " + SequencePO{}.TableName() + " WHERE `id` = 1 FOR UPDATE").Scan(&counter).Error; err != nil {
 			return err
@@ -697,11 +728,12 @@ func (r *mysqlRepo) lagCandidates(ctx context.Context, size int) (ids []int64, m
 		if len(counter) == 0 {
 			return errNoSequenceCounter
 		}
-		start := time.Now()
+		roundTrip := time.Since(start)
+		start = time.Now()
 		if err := tx.Exec("DO 0").Error; err != nil {
 			return err
 		}
-		roundTrip := time.Since(start)
+		roundTrip = min(roundTrip, time.Since(start)) // 取两次中较短的，避免偶尔的网络延迟使 slow 误判为 false
 		start = time.Now()
 		if err := tx.Raw("SELECT `id`"+pending+" ORDER BY `id` DESC LIMIT ?", size+1).Scan(&ids).Error; err != nil {
 			return err
@@ -737,7 +769,7 @@ func (r *mysqlRepo) assignCommitted(ctx context.Context, ids []int64, limit int)
 		if err := tx.Raw("SELECT `next_seq`, " + nowUs + " AS now_us FROM " + SequencePO{}.TableName() + " WHERE `id` = 1").Scan(&state).Error; err != nil {
 			return err
 		}
-		for chunk := range slices.Chunk(ids, idChunkSize) {
+		for chunk := range slices.Chunk(ids, snapshotChunkSize) {
 			var found []BatchPO
 			if err := tx.Raw("SELECT `id`, `first_id`, `last_id` FROM " + batchTable + " FORCE INDEX (PRIMARY) WHERE `id` IN (" + joinInts(chunk) + ") AND `last_seq` IS NULL ORDER BY `id` ASC").
 				Scan(&found).Error; err != nil {
@@ -807,7 +839,8 @@ func pendingBatches(db *gorm.DB, limit int) (batches []BatchPO, counter, now int
 		NextSeq *int64 `gorm:"column:next_seq"`
 		NowUs   int64  `gorm:"column:now_us"`
 	}
-	err = db.Raw("SELECT `id`, `first_id`, `last_id`, (SELECT `next_seq` FROM "+SequencePO{}.TableName()+" WHERE `id` = 1) AS next_seq, "+nowUs+" AS now_us"+
+	// 限时 1 秒：长事务期间该查询可能需要数分钟，超时后由 AssignSeqs 换用 assignPurgeLagging
+	err = db.Raw("SELECT /*+ MAX_EXECUTION_TIME(1000) */ `id`, `first_id`, `last_id`, (SELECT `next_seq` FROM "+SequencePO{}.TableName()+" WHERE `id` = 1) AS next_seq, "+nowUs+" AS now_us"+
 		" FROM "+BatchPO{}.TableName()+" FORCE INDEX (`idx_last_seq`) WHERE `last_seq` IS NULL ORDER BY `id` ASC LIMIT ?", limit).Scan(&rows).Error
 	if err != nil || len(rows) == 0 {
 		return nil, 0, 0, err
