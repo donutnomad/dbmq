@@ -50,7 +50,7 @@ func (a *clusterAPI) GetMetrics(ctx context.Context, clusterId string) (ClusterM
 		PartitionCount:     metrics.PartitionCount,
 		ConsumerGroupCount: metrics.ConsumerGroups,
 		TotalMessages:      metrics.MessageCount,
-		TotalSizeBytes:     0,
+		TotalSizeBytes:     metrics.SizeBytes,
 	}, nil
 }
 

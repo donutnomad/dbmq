@@ -80,7 +80,7 @@ func (c *cleanerTask) cleanMessages(ctx context.Context, log *slog.Logger) (dele
 		queue = queue[1:]
 		checked[p] = time.Now()
 		limit, ok := limits[p]
-		if !ok { // Topic 已删除
+		if !ok { // Topic 已删除，或保留时间无法识别
 			continue
 		}
 		start := time.Now()
@@ -126,7 +126,11 @@ func (c *cleanerTask) cleanLimits(ctx context.Context) (map[types.PartitionInfo]
 	limits := make(map[types.PartitionInfo]cleanLimit)
 	var partitions []types.PartitionInfo
 	for _, t := range topics {
-		retention := t.Retention(c.cfg.DefaultRetentionAge)
+		retention, err := t.Retention(c.cfg.DefaultRetentionAge)
+		if err != nil {
+			c.logger().Error("Topic 的保留时间无法识别，暂不清理其消息", "topic", t.Name, "error", err)
+			continue
+		}
 		for i := range t.PartitionCount {
 			p := types.PartitionInfo{Topic: t.Name, Partition: i}
 			maxSeq, ok := watermarks[p]

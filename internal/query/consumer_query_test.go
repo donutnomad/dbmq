@@ -43,7 +43,7 @@ func TestBuildPartitionLagMetricsWithoutProgress(t *testing.T) {
 	metrics := buildPartitionLagMetrics(
 		"orders",
 		1,
-		nil,
+		&consumerprogressrepo.ProgressPO{},
 		batchStats{LastSeq: 99, MessageCount: 120},
 		partitionLagCounts{},
 	)

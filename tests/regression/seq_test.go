@@ -433,7 +433,9 @@ func TestStats_ManyPartitionsAndGroups(t *testing.T) {
 		require.Len(t, m.PartitionLags, partitions)
 		for _, lag := range m.PartitionLags {
 			if lag.UpdatedAt == 0 {
-				continue // 该组在此分区没有进度
+				want[m.GroupID] += 12 // 该组在此分区没有进度，全部未消费
+				require.EqualValues(t, 12, lag.Lag)
+				continue
 			}
 			var remaining, consumed int64
 			for _, seq := range seqs[lag.Partition] {
@@ -750,6 +752,31 @@ func TestMigration_UpDown(t *testing.T) {
 	require.NoError(t, admin.MigrateToSeq(bg, false))
 	require.NoError(t, admin.InitDB())
 	assert.Equal(t, backlog[0]-1, committed(t, db, "g", "t", 0))
+}
+
+// 数据库开启 sql_safe_updates 时也能迁移、回滚和删除 Topic，且不影响使用方的会话设置。
+func TestMigration_SafeUpdates(t *testing.T) {
+	t.Parallel()
+	db := openDB(t, dbName(t, newLegacyDB(t, 3, 1)), "sql_safe_updates", "1")
+	defer closeDB(db)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(2) // 迁移占用一条，取消时还需要一条
+	admin := dbmq.NewAdminClient(db)
+	require.NoError(t, admin.MigrateToSeq(bg, false))
+	require.NoError(t, admin.RollbackFromSeq(bg, false))
+	assert.EqualValues(t, 1, legacyProgress(t, db))
+	require.NoError(t, admin.MigrateToSeq(bg, false))
+	require.NoError(t, admin.DeleteTopics(bg, []string{"t"}))
+	assert.Zero(t, countRows(t, db, "mq_consumer_group_progress"))
+	for range 2 {
+		conn, err := sqlDB.Conn(bg)
+		require.NoError(t, err)
+		defer conn.Close()
+		var safe int
+		require.NoError(t, conn.QueryRowContext(bg, "SELECT @@SESSION.sql_safe_updates").Scan(&safe))
+		assert.Equal(t, 1, safe)
+	}
 }
 
 // 回滚时，seq 顺序与 ID 顺序不一致也不得跳过未消费的消息。

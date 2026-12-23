@@ -175,8 +175,11 @@ func (q *clusterQueryMySQL) GetClusterMetrics(ctx context.Context) (*ClusterMetr
 		return nil, err
 	}
 
-	// 获取活跃消费组数量
-	activeGroups, err := q.GetActiveGroupCount(ctx, 30*time.Second)
+	groups, err := q.GetConsumerGroupCount(ctx)
+	if err != nil {
+		return nil, err
+	}
+	table, err := q.GetMessageTableStats(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -193,7 +196,8 @@ func (q *clusterQueryMySQL) GetClusterMetrics(ctx context.Context) (*ClusterMetr
 		TopicCount:      clusterStats.TopicCount,
 		PartitionCount:  clusterStats.PartitionCount,
 		MessageCount:    clusterStats.MessageCount,
-		ConsumerGroups:  activeGroups,
+		SizeBytes:       table.TotalBytes,
+		ConsumerGroups:  groups,
 		ActiveConsumers: activeConsumers,
 		Timestamp:       clusterStats.Timestamp,
 	}, nil

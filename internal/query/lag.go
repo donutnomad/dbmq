@@ -139,7 +139,7 @@ func countUnnumbered(tx *gorm.DB) (partitionMap[int64], error) {
 	return counts, err
 }
 
-// buildPartitionLagMetrics progress 为 nil 表示消费组在该分区没有进度
+// buildPartitionLagMetrics progress 的 UpdatedAt 为零值表示消费组在该分区没有进度，见 withMissing
 func buildPartitionLagMetrics(topicName string, partition int, progress *consumerprogressrepo.ProgressPO, stats batchStats, counts partitionLagCounts) PartitionLagMetrics {
 	metrics := PartitionLagMetrics{
 		Topic:             topicName,
@@ -154,7 +154,7 @@ func buildPartitionLagMetrics(topicName string, partition int, progress *consume
 		ConsumedMessages:  counts.ConsumedCount,
 		RemainingMessages: counts.LagCount,
 	}
-	if progress != nil {
+	if !progress.UpdatedAt.IsZero() {
 		metrics.CurrentOffset = progress.LastConsumedSeq
 		metrics.SubscriptionStartWatermark = progress.SubscriptionStartWatermark
 		metrics.UpdatedAt = progress.UpdatedAt.UnixMilli()

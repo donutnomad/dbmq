@@ -128,6 +128,20 @@ func TestCleaner_OthersNotStarvedByBacklog(t *testing.T) {
 	assert.NotEmpty(t, heartbeats.deadlines)
 }
 
+// 保留时间写错时不得按默认时间清理，删除后无法恢复；其他 Topic 不受影响。
+func TestCleaner_InvalidRetention(t *testing.T) {
+	topics := &cleanerTopicRepo{topics: []*topic.Topic{
+		{Name: "bad", PartitionCount: 1, Configs: map[string]any{"retention_ms": "7d"}},
+		{Name: "good", PartitionCount: 1, Configs: map[string]any{"retention_ms": "1000"}},
+	}}
+	messages := &cleanerMessageRepo{remaining: map[types.PartitionInfo]int64{{Topic: "bad"}: 1, {Topic: "good"}: 1}}
+	task := newCleanerTask(&CoordinatorConfig{DefaultRetentionAge: time.Hour}, repos{topicRepo: topics, progressRepo: &cleanerProgressRepo{}, messageRepo: messages})
+	deleted, err := task.cleanMessages(context.Background(), task.logger())
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, deleted)
+	assert.Equal(t, []types.PartitionInfo{{Topic: "good"}}, messages.calls)
+}
+
 type cleanerHeartbeatRepo struct {
 	heartbeat.Repo
 	deadlines []time.Duration

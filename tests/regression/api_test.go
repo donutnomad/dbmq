@@ -90,6 +90,8 @@ func TestAPI_InvalidInput(t *testing.T) {
 		{http.StatusConflict, "POST", "/manual-assignments", `{"group_id":"g","consumer_id_pattern":"*","topic":"t","partition":0}`},
 		{http.StatusBadRequest, "POST", "/manual-assignments", `{"group_id":"` + long + `","consumer_id_pattern":"*","topic":"t","partition":0}`},
 		{http.StatusBadRequest, "POST", "/manual-assignments", `{"group_id":"g","consumer_id_pattern":"*","topic":"t","partition":4294967296}`},
+		{http.StatusBadRequest, "POST", "/manual-assignments", `{"group_id":"g","consumer_id_pattern":"*","topic":"t","partition":1}`},
+		{http.StatusNotFound, "POST", "/manual-assignments", `{"group_id":"g","consumer_id_pattern":"*","topic":"missing","partition":0}`},
 		{http.StatusConflict, "DELETE", "/consumer-groups/g/stale-progress", `{"topic":"t","partition":0}`},
 		{http.StatusConflict, "DELETE", "/consumer-groups/g/detached-progress", `{"topic":"t","partition":0}`},
 		{http.StatusBadRequest, "GET", "/topics/t/messages?from_time=9999-12-31T23:59:59Z", ""},
@@ -265,6 +267,52 @@ func TestAPI_NamesCaseInsensitive(t *testing.T) {
 	call("GET", "/topics/orders/consumer-groups", "", &groups)
 	require.Len(t, groups, 1)
 	assert.EqualValues(t, 6, groups[0].TotalLag)
+}
+
+// 手动规则只覆盖部分分区时，其余分区没有进度也不会被消费，各接口都须计入积压；消费组离线后仍须计入集群指标。
+func TestAPI_LagWithoutProgress(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	call := newAPI(t, db)
+	createTopic(t, db, "t", 3, nil)
+	createTopic(t, db, "other", 1, nil)
+	p := newProducer(t, db)
+	send(t, p, "t", 12)
+	send(t, p, "other", 5)
+	assignAll(t, db)
+	seqs := map[uint][]int64{}
+	for i := range uint(3) {
+		seqs[i] = seqsOf(t, db, "t", i)
+		require.NotEmpty(t, seqs[i])
+	}
+	send(t, p, "t", 3) // 尚未编号
+	// b 的两个分区写法不同
+	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_progress (group_id, topic, `partition`, last_consumed_seq, generation_id) VALUES ('a', 't', 1, ?, 1), ('B', 'T', 0, -1, 1), ('b', 't', 2, -1, 1)", seqs[1][0]).Error)
+	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_generations (group_id, generation_id) VALUES ('a', 1), ('b', 1)").Error)
+
+	want := map[string]int64{"a": 14, "b": 15}
+	for _, path := range []string{"/consumer-groups", "/topics/t/consumer-groups"} {
+		var groups []dbmqapi.ConsumerGroupResp
+		require.Equal(t, http.StatusOK, call("GET", path, "", &groups))
+		got := map[string]int64{}
+		for _, g := range groups {
+			got[strings.ToLower(g.GroupID)] = g.TotalLag
+		}
+		assert.Equal(t, want, got, path)
+	}
+	for group, lag := range want {
+		var detail dbmqapi.ConsumerGroupResp
+		require.Equal(t, http.StatusOK, call("GET", "/consumer-groups/"+group, "", &detail))
+		assert.Equal(t, lag, detail.TotalLag, group)
+		require.Len(t, detail.PartitionLags, 3, group)
+		assert.EqualValues(t, -1, detail.PartitionLags[0].CurrentOffset, group)
+	}
+
+	var cluster dbmqapi.ClusterMetricsResp
+	require.Equal(t, http.StatusOK, call("GET", "/clusters/dbmq-cluster/metrics", "", &cluster))
+	assert.Equal(t, 2, cluster.ConsumerGroupCount)
+	assert.EqualValues(t, 20, cluster.TotalMessages)
+	assert.Positive(t, cluster.TotalSizeBytes)
 }
 
 // 搜索内容中的 LIKE 通配符与反斜杠须按原样匹配。

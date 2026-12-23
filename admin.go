@@ -192,8 +192,8 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 				return fmt.Errorf("failed to delete messages for topic %s: %w", topicName, err)
 			}
 
-			// 2. 删除消费组偏移量
-			if err := tx.Where("topic = ?", topicName).Delete(&consumerprogressrepo.ProgressPO{}).Error; err != nil {
+			// 2. 删除消费组偏移量。topic 没有索引，sql_safe_updates 会拒绝执行
+			if err := tx.Exec("DELETE /*+ SET_VAR(sql_safe_updates = 0) */ FROM "+consumerprogressrepo.ProgressPO{}.TableName()+" WHERE topic = ?", topicName).Error; err != nil {
 				return fmt.Errorf("failed to delete offsets for topic %s: %w", topicName, err)
 			}
 

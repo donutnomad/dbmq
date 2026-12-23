@@ -77,6 +77,7 @@ DBMQ_TEST_MYSQL_DSN='user:pass@tcp(host:3306)/' DBMQ_TEST_REDIS_ADDR='host:6379'
 回滚：停止所有服务，执行 `go run ./cmd/dbmq-migrate down`，再启动旧版。
 
 注意：
+- 迁移账号需要这些表的 SELECT、INSERT、UPDATE、DELETE、CREATE、ALTER、DROP 权限；按表授权的，还须为服务账号授予 `mq_message_batches`、`mq_message_sequence`、`mq_consumer_group_progress`、`mq_coordinator_leader_lock_members` 的读写权限。缺少权限会使迁移中途报错，此时旧版已无法写入，补齐后重跑即可
 - 迁移前确保空闲磁盘不少于 `mq_messages` 表文件的 3 倍，并结束长查询和备份，否则 DDL 会一直等待元数据锁
 - 存在未正常下线的消费者或选主记录时，会先观察 10 秒，心跳或锁仍在更新则拒绝执行；`HeartbeatInterval` 大于 10 秒的消费者、使用自定义 `LockTable` 的协调器无法发现，需人工确认
 - 生产者没有心跳，工具无法检查；漏停的旧版生产者在迁移开始后写入会报错
@@ -188,7 +189,8 @@ internal/query/
 - 在 SQL 中使用 JSON 函数需先转换字符集并排除空消息体：`JSON_EXTRACT(CONVERT(payload USING utf8mb4), '$.x')`
 
 **修改 Topic**
-- 分区数创建后不能修改；只能通过 SQL 修改 `mq_topics` 的 `configs`（如保留时间）
+- 分区数创建后不能修改；只能通过 SQL 修改 `mq_topics` 的 `configs`，如将保留时间改为 1 天（单位毫秒）：`UPDATE mq_topics SET configs = JSON_SET(configs, '$.retention_ms', 86400000) WHERE topic_name = 'x'`
+- 保留时间无法识别（如 `"7d"`）时不清理该 Topic 的消息，并每次清理都记录错误；键名写错则等同于未配置，按 `DefaultRetentionAge` 清理
 - 写入事务对 Topic 行持有共享锁，防止写入已删除的 Topic。生产者主机断电会遗留该锁，此时直接 UPDATE 会一直等待，并使该 Topic 的发送排在它后面：先执行 `SET SESSION innodb_lock_wait_timeout = 1`，失败时用 `information_schema.INNODB_TRX` 找出遗留的事务并 `KILL`
 
 **数据库连接**（`internal/interfaces/session.go`）

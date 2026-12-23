@@ -270,6 +270,7 @@ type ClusterMetrics struct {
 	TopicCount      int       `json:"topicCount"`
 	PartitionCount  int       `json:"partitionCount"`
 	MessageCount    int64     `json:"messageCount"`
+	SizeBytes       int64     `json:"sizeBytes"` // 消息表的数据与索引大小
 	ConsumerGroups  int       `json:"consumerGroups"`
 	ActiveConsumers int       `json:"activeConsumers"`
 	Timestamp       time.Time `json:"timestamp"`

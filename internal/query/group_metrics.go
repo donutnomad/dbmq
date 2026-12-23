@@ -1,6 +1,7 @@
 package query
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -73,6 +74,10 @@ func (q *consumerQueryMySQL) GetAllConsumerGroupsSummary(ctx context.Context) ([
 			if err := tx.Find(&progress).Error; err != nil {
 				return nil, err
 			}
+			progress, err := withMissing(tx, progress)
+			if err != nil {
+				return nil, err
+			}
 			counts, err := loadLagCounts(tx, progress, nil)
 			if err != nil {
 				return nil, err
@@ -105,6 +110,20 @@ func (q *consumerQueryMySQL) GetConsumerGroupsByTopic(ctx context.Context, topic
 		if err := tx.Where("topic = ?", topic).Order("group_id ASC, `partition` ASC").Find(&progress).Error; err != nil || len(progress) == 0 {
 			return err
 		}
+		progress, err := withMissing(tx, progress)
+		if err != nil {
+			return err
+		}
+		// 使同一消费组的分区相邻，消费组的顺序不变
+		order := make(map[string]int)
+		for i, p := range progress {
+			if group := strings.ToLower(p.GroupID); order[group] == 0 {
+				order[group] = i + 1
+			}
+		}
+		slices.SortStableFunc(progress, func(a, b consumerprogressrepo.ProgressPO) int {
+			return cmp.Or(cmp.Compare(order[strings.ToLower(a.GroupID)], order[strings.ToLower(b.GroupID)]), cmp.Compare(a.Partition, b.Partition))
+		})
 		heartbeats, err := loadHeartbeats(tx, lo.Uniq(lo.Map(progress, func(p consumerprogressrepo.ProgressPO, _ int) string { return p.GroupID })))
 		if err != nil {
 			return err
@@ -147,6 +166,9 @@ func loadGroupMetrics(tx *gorm.DB, groups []groupGeneration) ([]ConsumerGroupMet
 	if err := tx.Where("group_id IN ?", groupIDs).Find(&progress).Error; err != nil {
 		return nil, err
 	}
+	if progress, err = withMissing(tx, progress); err != nil {
+		return nil, err
+	}
 	var topics []topicrepo.TopicPO
 	stats := newBatchStatsMap()
 	if len(progress) > 0 {
@@ -174,8 +196,8 @@ func loadGroupMetrics(tx *gorm.DB, groups []groupGeneration) ([]ConsumerGroupMet
 		if progressByGroup[group] == nil {
 			progressByGroup[group] = make(map[lagLookupKey]int)
 		}
-		progressByGroup[group][lagLookupKey{p.Topic, p.Partition}] = i
-		if !slices.Contains(assignedTopics[group], p.Topic) {
+		progressByGroup[group][lagLookupKey{strings.ToLower(p.Topic), p.Partition}] = i
+		if !slices.ContainsFunc(assignedTopics[group], func(t string) bool { return strings.EqualFold(t, p.Topic) }) {
 			assignedTopics[group] = append(assignedTopics[group], p.Topic)
 		}
 	}
@@ -189,12 +211,8 @@ func loadGroupMetrics(tx *gorm.DB, groups []groupGeneration) ([]ConsumerGroupMet
 		for _, topic := range assignedTopics[group] {
 			partitionCount, _ := partitionCounts.lookup(topic, 0)
 			for partition := range partitionCount {
-				var record *consumerprogressrepo.ProgressPO
-				var count partitionLagCounts
-				if i, ok := progressByGroup[group][lagLookupKey{topic, partition}]; ok {
-					record, count = &progress[i], counts[i]
-				}
-				lag := buildPartitionLagMetrics(topic, int(partition), record, stats.get(topic, partition), count)
+				i := progressByGroup[group][lagLookupKey{strings.ToLower(topic), partition}] // 见 withMissing，必定存在
+				lag := buildPartitionLagMetrics(topic, int(partition), &progress[i], stats.get(topic, partition), counts[i])
 				m.PartitionLags = append(m.PartitionLags, lag)
 				m.Lag += lag.Lag
 			}
@@ -202,6 +220,47 @@ func loadGroupMetrics(tx *gorm.DB, groups []groupGeneration) ([]ConsumerGroupMet
 		metrics = append(metrics, m)
 	}
 	return metrics, nil
+}
+
+// withMissing 为各消费组已有进度的 Topic 补上没有进度的分区，按未消费计（与清理的低水位线一致），其 UpdatedAt 为零值。
+// 手动规则只覆盖部分分区时，其余分区不会被消费，须能看到其积压
+func withMissing(tx *gorm.DB, progress []consumerprogressrepo.ProgressPO) ([]consumerprogressrepo.ProgressPO, error) {
+	if len(progress) == 0 {
+		return progress, nil
+	}
+	var topics []topicrepo.TopicPO
+	if err := tx.Select("topic_name, partition_count").Find(&topics).Error; err != nil {
+		return nil, err
+	}
+	partitionCounts := make(map[string]uint, len(topics))
+	for _, t := range topics {
+		partitionCounts[strings.ToLower(t.TopicName)] = t.PartitionCount
+	}
+	type subscription struct{ group, topic string }
+	existing := make(map[subscription]map[uint]bool)
+	key := func(p consumerprogressrepo.ProgressPO) subscription {
+		return subscription{strings.ToLower(p.GroupID), strings.ToLower(p.Topic)}
+	}
+	for _, p := range progress {
+		if existing[key(p)] == nil {
+			existing[key(p)] = make(map[uint]bool)
+		}
+		existing[key(p)][p.Partition] = true
+	}
+	result := progress
+	for _, p := range progress {
+		partitions := existing[key(p)]
+		delete(existing, key(p)) // 每个消费组的每个 Topic 只补一次
+		if partitions == nil {
+			continue
+		}
+		for i := range partitionCounts[strings.ToLower(p.Topic)] {
+			if !partitions[i] {
+				result = append(result, consumerprogressrepo.ProgressPO{GroupID: p.GroupID, Topic: p.Topic, Partition: i, LastConsumedSeq: -1})
+			}
+		}
+	}
+	return result, nil
 }
 
 func loadGenerations(tx *gorm.DB) ([]groupGeneration, error) {

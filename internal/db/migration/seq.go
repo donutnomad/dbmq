@@ -360,10 +360,12 @@ func exclusive(ctx context.Context, db interfaces.DB, wait int, fn func(conn *go
 		}()
 
 		// 主机断电时 MySQL 收不到断开信号，下面的锁会保留到 wait_timeout（默认 8 小时）。空闲时间不超过 heartbeatObservation
-		if err := conn.Exec("SET @dbmq_wait_timeout = @@SESSION.wait_timeout, SESSION wait_timeout = 30").Error; err != nil {
+		// 回滚需要整表 UPDATE，sql_safe_updates 会拒绝执行
+		if err := conn.Exec("SET @dbmq_wait_timeout = @@SESSION.wait_timeout, SESSION wait_timeout = 30," +
+			" @dbmq_safe_updates = @@SESSION.sql_safe_updates, SESSION sql_safe_updates = 0").Error; err != nil {
 			return err
 		}
-		defer conn.WithContext(context.Background()).Exec("SET SESSION wait_timeout = @dbmq_wait_timeout")
+		defer conn.WithContext(context.Background()).Exec("SET SESSION wait_timeout = @dbmq_wait_timeout, SESSION sql_safe_updates = @dbmq_safe_updates")
 		var locked int
 		if err := conn.Raw(fmt.Sprintf("SELECT COALESCE(GET_LOCK(%s, %d), 0)", name, wait)).Scan(&locked).Error; err != nil {
 			return err
