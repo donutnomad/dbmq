@@ -1,8 +1,10 @@
 package dbmq
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -125,8 +127,8 @@ func hasSameMemberTopics(memberTopics map[string]string, consumers []*heartbeat.
 //  1. 手动规则命中的分区，分给命中的消费者之一；
 //  2. 其余分区分给没有手动分区的消费者。持有手动分区的消费者只消费指定的分区，因此其余分区可能无人消费。
 //
-// 分区只会分配给订阅了对应 Topic 的消费者，并优先分给当前分区数最少者；订阅一致且无手动规则时等价于轮询。
-// 通过对消费者和分区进行排序，确保分配结果是确定性的。
+// 分区只会分配给订阅了对应 Topic 的消费者。在均衡的前提下尽量留在当前的持有者（见 balance）；首次分配、订阅一致且无手动规则时等价于轮询。
+// 相同的输入总是得到相同的结果。
 func calculateAssignments(
 	consumers []*heartbeat.Heartbeat,
 	partitions []types.PartitionInfo,
@@ -143,51 +145,151 @@ func calculateAssignments(
 
 	// 先按 Topic、按手动规则归类，避免对每个分区重复比较：Topic 与成员各有上百个时，计算会超过 RebalanceTimeout，永远分配不了。
 	// Topic 按数据库排序规则查找，不区分大小写，此处保持一致，否则大小写不同的订阅会分不到分区
+	key := func(p types.PartitionInfo) types.PartitionInfo {
+		return types.PartitionInfo{Topic: strings.ToLower(p.Topic), Partition: p.Partition}
+	}
 	subscribers := make(map[string][]string) // 小写的 Topic 名 -> 消费者
 	manual := make(map[types.PartitionInfo]map[string]bool)
+	owners := make(map[types.PartitionInfo]string) // 当前的持有者
 	for _, consumer := range consumers {
 		id := consumer.ConsumerID
 		for _, name := range lo.Uniq(lo.Map(consumer.SubscribedTopics, func(name string, _ int) string { return strings.ToLower(name) })) {
 			subscribers[name] = append(subscribers[name], id)
 		}
 		for _, m := range manualAssignments[id] {
-			m.Topic = strings.ToLower(m.Topic)
-			if manual[m] == nil {
-				manual[m] = make(map[string]bool)
+			if manual[key(m)] == nil {
+				manual[key(m)] = make(map[string]bool)
 			}
-			manual[m][id] = true
+			manual[key(m)][id] = true
+		}
+		for _, p := range consumer.AssignedPartitions {
+			owners[key(p)] = id
 		}
 	}
-
-	// assign 将分区分给候选者中订阅了该 Topic 且分区数最少的一个，没有合适的候选者时返回 false
-	assign := func(partition types.PartitionInfo, eligible func(consumerID string) bool) bool {
-		target := ""
-		for _, id := range subscribers[strings.ToLower(partition.Topic)] {
-			if eligible(id) && (target == "" || len(assignments[id]) < len(assignments[target])) {
-				target = id
+	apply := func(shares []partitionShare) {
+		balance(shares, func(p types.PartitionInfo) string { return owners[key(p)] })
+		for _, share := range shares {
+			for i, id := range share.candidates {
+				assignments[id] = append(assignments[id], share.held[i]...)
 			}
 		}
-		if target == "" {
-			return false
+	}
+
+	var pinned []partitionShare // 手动规则命中的分区，各自的候选者可能不同
+	var rest []types.PartitionInfo
+	for _, partition := range partitions {
+		matched := manual[key(partition)]
+		candidates := lo.Filter(subscribers[strings.ToLower(partition.Topic)], func(id string, _ int) bool { return matched[id] })
+		if len(candidates) > 0 {
+			pinned = append(pinned, partitionShare{partitions: []types.PartitionInfo{partition}, candidates: candidates})
+		} else {
+			rest = append(rest, partition)
 		}
-		assignments[target] = append(assignments[target], partition)
-		return true
 	}
+	apply(pinned)
 
-	pinned := make(map[string]bool) // 持有手动分区的消费者
-	remaining := lo.Filter(partitions, func(partition types.PartitionInfo, _ int) bool {
-		matched := manual[types.PartitionInfo{Topic: strings.ToLower(partition.Topic), Partition: partition.Partition}]
-		return len(matched) == 0 || !assign(partition, func(id string) bool { return matched[id] })
-	})
-	for id, assigned := range assignments {
-		pinned[id] = len(assigned) > 0
-	}
-
-	for _, partition := range remaining {
-		if !assign(partition, func(id string) bool { return !pinned[id] }) {
+	var shares []partitionShare
+	for len(rest) > 0 {
+		topicName := rest[0].Topic // 已按 Topic 排序
+		end := slices.IndexFunc(rest, func(p types.PartitionInfo) bool { return p.Topic != topicName })
+		if end < 0 {
+			end = len(rest)
+		}
+		candidates := lo.Filter(subscribers[strings.ToLower(topicName)], func(id string, _ int) bool { return len(assignments[id]) == 0 })
+		if len(candidates) > 0 {
+			shares = append(shares, partitionShare{partitions: rest[:end], candidates: candidates})
+		} else {
 			logger.GetLogger().Warn("[LEADER] 分区没有可用的消费者，消息将积压；请检查手动分配规则或增加消费者",
-				"component", "coordinator", "topic", partition.Topic, "partition", partition.Partition)
+				"component", "coordinator", "topic", topicName, "partitions", lo.Map(rest[:end], func(p types.PartitionInfo, _ int) uint { return p.Partition }))
 		}
+		rest = rest[end:]
+	}
+	apply(shares)
+
+	for _, assigned := range assignments {
+		utils.SortPartitionsByTopicAndPartition(assigned)
 	}
 	return assignments
+}
+
+// partitionShare 是候选者相同的一组分区
+type partitionShare struct {
+	partitions []types.PartitionInfo
+	candidates []string
+	held       [][]types.PartitionInfo // 分给各候选者的分区，由 balance 填写
+}
+
+// balance 把各组分区分给其候选者，使移动任何一个分区都不能更均衡。
+//
+// 分区尽量留在当前的持有者：每移动一个分区，原持有者正在处理的消息都会重复投递。若每次都重新分配，
+// 一个成员加入或退出会使大部分分区易主，某个成员反复重启时，整个消费组都在重复消费。
+// 其次使同组的分区尽量分散，避免某个 Topic 的分区集中在少数消费者上
+func balance(shares []partitionShare, ownerOf func(types.PartitionInfo) string) {
+	load := make(map[string]int)
+	unowned := make([][]types.PartitionInfo, len(shares))
+	for s := range shares {
+		share := &shares[s]
+		share.held = make([][]types.PartitionInfo, len(share.candidates))
+		for _, p := range share.partitions {
+			if i := slices.Index(share.candidates, ownerOf(p)); i >= 0 {
+				share.held[i] = append(share.held[i], p)
+				load[share.candidates[i]]++
+			} else {
+				unowned[s] = append(unowned[s], p)
+			}
+		}
+	}
+
+	// lightest、heaviest 返回分区数最少的候选者，以及持有该组分区的候选者中分区数最多的；相同时比较持有该组分区的数量
+	compare := func(share *partitionShare, a, b int) int {
+		return cmp.Or(cmp.Compare(load[share.candidates[a]], load[share.candidates[b]]), cmp.Compare(len(share.held[a]), len(share.held[b])))
+	}
+	lightest := func(share *partitionShare) int {
+		found := 0
+		for i := range share.candidates {
+			if compare(share, i, found) < 0 {
+				found = i
+			}
+		}
+		return found
+	}
+	heaviest := func(share *partitionShare) int {
+		found := -1
+		for i := range share.candidates {
+			if len(share.held[i]) > 0 && (found < 0 || compare(share, i, found) > 0) {
+				found = i
+			}
+		}
+		return found
+	}
+
+	for s := range shares {
+		share := &shares[s]
+		for _, p := range unowned[s] {
+			to := lightest(share)
+			share.held[to] = append(share.held[to], p)
+			load[share.candidates[to]]++
+		}
+	}
+
+	// 每组每轮最多移动一个，使移出的分区分散在各组；spread 为 true 时只做能使该组更分散的移动。
+	// 每次移动都使各消费者分区数的平方和变小，因此必定结束
+	move := func(spread bool) (moved bool) {
+		for s := range shares {
+			share := &shares[s]
+			from, to := heaviest(share), lightest(share)
+			if from < 0 || load[share.candidates[from]]-load[share.candidates[to]] < 2 || spread && len(share.held[from]) <= len(share.held[to]) {
+				continue
+			}
+			last := len(share.held[from]) - 1
+			share.held[to] = append(share.held[to], share.held[from][last])
+			share.held[from] = share.held[from][:last]
+			load[share.candidates[from]]--
+			load[share.candidates[to]]++
+			moved = true
+		}
+		return moved
+	}
+	for move(true) || move(false) {
+	}
 }

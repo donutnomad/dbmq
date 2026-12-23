@@ -2643,3 +2643,65 @@ func TestConsumerActor_AutoCommit_AcknowledgeAndRebalance(t *testing.T) {
 	defer mocks.progress.mu.Unlock()
 	require.Len(t, mocks.progress.batchCommitCalls, 1)
 }
+
+// 重新均衡失败后，即使数据库中的代际与分配又变得和内存一致，也须重试，否则会一直停在 Joining。
+func TestConsumerActor_RetryFailedRebalanceWhenUnchanged(t *testing.T) {
+	mocks := newMockConsumerRepos()
+	mocks.heartbeat.getFn = func(context.Context, string, string) (*heartbeat.Heartbeat, error) {
+		return &heartbeat.Heartbeat{GenerationID: 1, AssignedPartitions: []types.PartitionInfo{{Topic: "a"}, {Topic: "b"}}}, nil
+	}
+	actor := NewConsumerActor(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Hour},
+		WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+	actor.Start()
+	defer actor.Stop()
+	heartbeatNow := func() {
+		cmd := NewHeartbeatCmd(context.Background())
+		_, err := sendCmd(actor, cmd, cmd.ResultChan())
+		require.NoError(t, err)
+	}
+	fail := func(err error) {
+		mocks.progress.mu.Lock()
+		defer mocks.progress.mu.Unlock()
+		mocks.progress.getCommittedErr = err
+	}
+	actor.SubscribeTopics("a", "b")
+	heartbeatNow()
+	require.Equal(t, StateReady, actor.State())
+
+	fail(errors.New("db down"))
+	actor.SubscribeTopics("a") // 分配随之减少，重新均衡失败
+	heartbeatNow()
+	require.Equal(t, StateJoining, actor.State())
+	fail(nil)
+	actor.SubscribeTopics("a", "b") // 分配与失败之前相同
+	heartbeatNow()
+	assert.Equal(t, StateReady, actor.State())
+}
+
+// registeredByOther 模拟登记起始位置时，上一个持有者刚登记了更早的位置
+type registeredByOther struct {
+	*mockProgressRepo
+	existing []*consumerprogress.Progress
+}
+
+func (r registeredByOther) BatchCommitOffsetsWithWatermark(context.Context, string, uint, map[types.PartitionInfo]consumerprogress.ProgressWithWatermark) error {
+	r.setCommittedOffsets(r.existing)
+	return nil
+}
+
+func TestConsumerActor_InitialPositionRegisteredByOther(t *testing.T) {
+	mocks := newMockConsumerRepos()
+	partition := types.PartitionInfo{Topic: "a"}
+	mocks.heartbeat.heartbeat = &heartbeat.Heartbeat{GenerationID: 1, AssignedPartitions: []types.PartitionInfo{partition}}
+	mocks.message.latestSeqs[partition] = 200
+	progress := registeredByOther{mocks.progress, []*consumerprogress.Progress{{Topic: "a", LastConsumedSeq: 100}}}
+	actor := NewConsumerActor(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Hour, ConsumeStrategy: ConsumeFromLatest},
+		WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(progress), WithMessageRepo(mocks.message))
+	actor.Start()
+	defer actor.Stop()
+	actor.SubscribeTopics("a")
+	require.Eventually(t, func() bool { return actor.State() == StateReady }, 5*time.Second, 10*time.Millisecond)
+	snap, err := actor.pollSnapshot(context.Background())
+	require.NoError(t, err)
+	assert.EqualValues(t, 100, snap.Offsets[partition])
+}

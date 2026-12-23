@@ -78,15 +78,19 @@ func (r *mysqlRepo) BatchCommitOffsets(ctx context.Context, groupID string, gene
 		return nil
 	}
 	now := time.Now()
-	return r.upsert(ctx, "`group_id`, `topic`, `partition`, `last_consumed_seq`, `generation_id`, `updated_at`", "", sortedPartitions(consumedIDs), func(p types.PartitionInfo) []any {
+	// 进度只进不退：旧代际的写入被忽略，同代际或新代际写入更小的 seq 时保留原进度。
+	// 赋值按顺序生效，generation_id 参与其他列的判断，必须在它们之后更新
+	const updates = "`last_consumed_seq` = IF(VALUES(`generation_id`) >= `generation_id`, GREATEST(VALUES(`last_consumed_seq`), `last_consumed_seq`), `last_consumed_seq`)," +
+		" `updated_at` = IF(VALUES(`generation_id`) >= `generation_id`, VALUES(`updated_at`), `updated_at`)," +
+		" `generation_id` = GREATEST(VALUES(`generation_id`), `generation_id`)"
+	return r.upsert(ctx, "`group_id`, `topic`, `partition`, `last_consumed_seq`, `generation_id`, `updated_at`", updates, sortedPartitions(consumedIDs), func(p types.PartitionInfo) []any {
 		return []any{groupID, p.Topic, p.Partition, consumedIDs[p], generationID, now}
 	})
 }
 
 // upsert 每条语句写入多个分区的进度并自动提交，锁不跨越网络往返：
 // 若在多语句事务中途主机断电，进度行会一直被锁住，接手的消费者无法提交。
-// 进度只进不退：旧代际的写入被忽略，同代际或新代际写入更小的 seq 时保留原进度。
-func (r *mysqlRepo) upsert(ctx context.Context, columns, extraUpdates string, partitions []types.PartitionInfo, row func(types.PartitionInfo) []any) error {
+func (r *mysqlRepo) upsert(ctx context.Context, columns, updates string, partitions []types.PartitionInfo, row func(types.PartitionInfo) []any) error {
 	for chunk := range slices.Chunk(partitions, 500) {
 		values := make([]string, len(chunk))
 		var args []any
@@ -95,13 +99,7 @@ func (r *mysqlRepo) upsert(ctx context.Context, columns, extraUpdates string, pa
 			values[i] = "(" + strings.TrimSuffix(strings.Repeat("?, ", len(rowArgs)), ", ") + ")"
 			args = append(args, rowArgs...)
 		}
-		// 赋值按顺序生效，generation_id 参与其他列的判断，必须在它们之后更新
-		sql := "INSERT INTO " + ProgressPO{}.TableName() + " (" + columns + ") VALUES " + strings.Join(values, ", ") +
-			" ON DUPLICATE KEY UPDATE" +
-			" `last_consumed_seq` = IF(VALUES(`generation_id`) >= `generation_id`, GREATEST(VALUES(`last_consumed_seq`), `last_consumed_seq`), `last_consumed_seq`)," +
-			extraUpdates +
-			" `updated_at` = IF(VALUES(`generation_id`) >= `generation_id`, VALUES(`updated_at`), `updated_at`)," +
-			" `generation_id` = GREATEST(VALUES(`generation_id`), `generation_id`)"
+		sql := "INSERT INTO " + ProgressPO{}.TableName() + " (" + columns + ") VALUES " + strings.Join(values, ", ") + " ON DUPLICATE KEY UPDATE " + updates
 		if err := r.db.WithContext(ctx).Exec(sql, args...).Error; err != nil {
 			return err
 		}
@@ -182,7 +180,7 @@ func (r *mysqlRepo) BatchCommitOffsetsWithWatermark(ctx context.Context, groupID
 	}
 	now := time.Now()
 	return r.upsert(ctx, "`group_id`, `topic`, `partition`, `last_consumed_seq`, `subscription_registered_at`, `subscription_start_watermark`, `generation_id`, `updated_at`",
-		" `subscription_start_watermark` = IF(`subscription_start_watermark` IS NULL AND VALUES(`generation_id`) >= `generation_id`, VALUES(`subscription_start_watermark`), `subscription_start_watermark`),",
+		"`last_consumed_seq` = `last_consumed_seq`", // 已有进度时不改变
 		sortedPartitions(progressWithWatermarks), func(p types.PartitionInfo) []any {
 			progress := progressWithWatermarks[p]
 			return []any{groupID, p.Topic, p.Partition, progress.LastConsumedSeq, now, progress.SubscriptionStartWatermark, generationID, now}

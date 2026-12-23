@@ -6,9 +6,13 @@ import (
 	"github.com/donutnomad/dbmq/internal/types"
 
 	"fmt"
+	"math/rand/v2"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/samber/lo"
 )
 
 // Helper function to create a slice of consumer heartbeats for testing.
@@ -340,8 +344,8 @@ func TestCalculateAssignments_RespectsSubscription(t *testing.T) {
 
 	want := map[string][]types.PartitionInfo{
 		"a": {{Topic: "orders", Partition: 0}, {Topic: "orders", Partition: 2}},
-		"b": {{Topic: "payments", Partition: 0}, {Topic: "payments", Partition: 1}},
-		"c": {{Topic: "orders", Partition: 1}, {Topic: "payments", Partition: 2}},
+		"b": {{Topic: "payments", Partition: 0}, {Topic: "payments", Partition: 2}},
+		"c": {{Topic: "orders", Partition: 1}, {Topic: "payments", Partition: 1}},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v, want %v", got, want)
@@ -398,14 +402,140 @@ func TestCalculateAssignments_ManyTopicsAndMembers(t *testing.T) {
 	for i := range consumers {
 		consumers[i] = &heartbeat.Heartbeat{ConsumerID: fmt.Sprintf("c%03d", i), SubscribedTopics: topics}
 	}
-	start := time.Now()
-	assignments := calculateAssignments(consumers, partitions, nil)
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Errorf("耗时 %v", elapsed)
+	for name, owned := range map[string][]types.PartitionInfo{"首次分配": nil, "原先全部由一个成员持有": partitions} {
+		consumers[0].AssignedPartitions = owned
+		start := time.Now()
+		assignments := calculateAssignments(consumers, partitions, nil)
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Errorf("%s：耗时 %v", name, elapsed)
+		}
+		for id, assigned := range assignments {
+			if len(assigned) != 80 {
+				t.Errorf("%s：%s 分到 %d 个分区", name, id, len(assigned))
+			}
+		}
 	}
-	for id, assigned := range assignments {
-		if len(assigned) != 80 {
-			t.Errorf("%s 分到 %d 个分区", id, len(assigned))
+}
+
+// 成员加入或退出时只移动必要的分区，每移动一个都会造成重复投递；移动后每个 Topic 的分区仍须分散。
+func TestCalculateAssignments_KeepsOwners(t *testing.T) {
+	const members, perTopic = 10, 50
+	partitions := append(makeTestPartitions("topic-1", perTopic), makeTestPartitions("topic-2", perTopic)...)
+	consumers := makeTestConsumers(lo.Times(members, func(i int) string { return fmt.Sprintf("c%02d", i) })...)
+	assign := func(consumers []*heartbeat.Heartbeat) (moved int) {
+		t.Helper()
+		owners := make(map[types.PartitionInfo]string)
+		for _, c := range consumers {
+			for _, p := range c.AssignedPartitions {
+				owners[p] = c.ConsumerID
+			}
+		}
+		assignments := calculateAssignments(consumers, partitions, nil)
+		for _, c := range consumers {
+			c.AssignedPartitions = assignments[c.ConsumerID]
+			if n := len(c.AssignedPartitions); n < len(partitions)/len(consumers) || n > len(partitions)/len(consumers)+1 {
+				t.Errorf("%s 分到 %d 个分区", c.ConsumerID, n)
+			}
+			byTopic := lo.CountValuesBy(c.AssignedPartitions, func(p types.PartitionInfo) string { return p.Topic })
+			if diff := byTopic["topic-1"] - byTopic["topic-2"]; diff < -3 || diff > 3 {
+				t.Errorf("%s 的分区集中在一个 Topic：%v", c.ConsumerID, byTopic)
+			}
+			moved += lo.CountBy(c.AssignedPartitions, func(p types.PartitionInfo) bool { return owners[p] != c.ConsumerID })
+		}
+		return moved
+	}
+	if moved := assign(consumers); moved != len(partitions) {
+		t.Fatalf("首次分配了 %d 个", moved)
+	}
+	for i := range 30 { // 某个成员反复以新的 ID 重启
+		i := i % members
+		left := consumers[i]
+		consumers = append(consumers[:i:i], consumers[i+1:]...)
+		if moved := assign(consumers); moved != len(left.AssignedPartitions) {
+			t.Errorf("退出的成员持有 %d 个分区，移动了 %d 个", len(left.AssignedPartitions), moved)
+		}
+		joined := makeTestConsumers(fmt.Sprintf("n%x", rand.Uint32()))[0]
+		consumers = append(consumers, joined)
+		if moved := assign(consumers); moved != len(joined.AssignedPartitions) {
+			t.Errorf("加入的成员分到 %d 个分区，移动了 %d 个", len(joined.AssignedPartitions), moved)
+		}
+	}
+	if moved := assign(consumers); moved != 0 {
+		t.Errorf("成员未变时移动了 %d 个", moved)
+	}
+}
+
+// 订阅、手动规则与原持有者任意组合时：每个有人订阅的分区恰好分给一个合格的成员，且移动任何一个分区都不能更均衡。
+func TestCalculateAssignments_Random(t *testing.T) {
+	pick := func(n int) bool { return rand.IntN(n) == 0 }
+	for range 5000 {
+		var partitions []types.PartitionInfo
+		for i := range 1 + rand.IntN(5) {
+			partitions = append(partitions, makeTestPartitions(fmt.Sprintf("topic-%d", i), uint(1+rand.IntN(8)))...)
+		}
+		consumers := makeTestConsumers(lo.Times(1+rand.IntN(6), func(i int) string { return fmt.Sprintf("c%d", i) })...)
+		manual := make(map[string][]types.PartitionInfo)
+		withRules, sameTopics := pick(2), pick(3)
+		for _, c := range consumers {
+			c.SubscribedTopics = nil
+			for i := range 6 {
+				if sameTopics || pick(2) {
+					c.SubscribedTopics = append(c.SubscribedTopics, fmt.Sprintf("Topic-%d", i))
+				}
+			}
+			for _, p := range partitions {
+				if pick(4) { // 可能与其他成员重复，或已不再订阅
+					c.AssignedPartitions = append(c.AssignedPartitions, p)
+				}
+				if withRules && pick(8) {
+					manual[c.ConsumerID] = append(manual[c.ConsumerID], p)
+				}
+			}
+		}
+		eligible := func(p types.PartitionInfo, rule bool) (ids []string) {
+			for _, c := range consumers {
+				subscribed := lo.ContainsBy(c.SubscribedTopics, func(name string) bool { return strings.EqualFold(name, p.Topic) })
+				if subscribed && (!rule || lo.Contains(manual[c.ConsumerID], p)) {
+					ids = append(ids, c.ConsumerID)
+				}
+			}
+			return ids
+		}
+
+		got := calculateAssignments(consumers, partitions, manual)
+		if again := calculateAssignments(consumers, partitions, manual); !reflect.DeepEqual(got, again) {
+			t.Fatalf("结果不确定：%v 与 %v", got, again)
+		}
+		owner := make(map[types.PartitionInfo]string)
+		pinned := make(map[string]bool)
+		for id, assigned := range got {
+			for _, p := range assigned {
+				if owner[p] != "" {
+					t.Fatalf("%v 同时分给了 %s 和 %s", p, owner[p], id)
+				}
+				owner[p] = id
+				pinned[id] = pinned[id] || len(eligible(p, true)) > 0
+			}
+		}
+		for _, p := range partitions {
+			candidates := eligible(p, true)
+			if len(candidates) == 0 {
+				candidates = lo.Filter(eligible(p, false), func(id string, _ int) bool { return !pinned[id] })
+			}
+			if len(candidates) == 0 {
+				if owner[p] != "" {
+					t.Fatalf("%v 分给了不合格的 %s", p, owner[p])
+				}
+				continue
+			}
+			if !lo.Contains(candidates, owner[p]) {
+				t.Fatalf("%v 分给了 %q，合格的成员 %v", p, owner[p], candidates)
+			}
+			for _, id := range candidates {
+				if len(got[owner[p]])-len(got[id]) > 1 {
+					t.Fatalf("把 %v 从 %s 移到 %s 会更均衡：%v", p, owner[p], id, got)
+				}
+			}
 		}
 	}
 }

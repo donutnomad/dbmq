@@ -78,6 +78,8 @@ type ConsumerActor struct {
 	started         bool
 	lifecycleCtx    context.Context
 	lifecycleCancel context.CancelFunc
+	loopCtx         context.Context // 心跳与自动提交循环的生命周期：关闭时先等进行中的回调结束，期间仍须保持心跳
+	loopCancel      context.CancelFunc
 	pollPermit      chan struct{}
 	rebalanceMu     sync.Mutex
 	rebalanceCh     chan struct{}
@@ -149,6 +151,7 @@ func WithWaiter(waiter Waiter) ConsumerActorOption {
 // 可选参数 opts 用于自定义配置，如注入自定义的 Repo、Clock、Notifier 实现
 func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *ConsumerActor {
 	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
+	loopCtx, loopCancel := context.WithCancel(context.Background())
 	pollPermit := make(chan struct{}, 1)
 	pollPermit <- struct{}{}
 
@@ -168,6 +171,8 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 		stopCh:          make(chan struct{}),
 		lifecycleCtx:    lifecycleCtx,
 		lifecycleCancel: lifecycleCancel,
+		loopCtx:         loopCtx,
+		loopCancel:      loopCancel,
 		pollPermit:      pollPermit,
 		rebalanceCh:     make(chan struct{}),
 		progressCh:      make(chan struct{}),
@@ -296,10 +301,10 @@ func (a *ConsumerActor) heartbeatLoop() {
 
 	for {
 		// 发送心跳命令
-		cmd := NewHeartbeatCmd(a.lifecycleCtx)
+		cmd := NewHeartbeatCmd(a.loopCtx)
 		result, err := sendCmd(a, cmd, cmd.ResultChan())
 		if err != nil {
-			if a.lifecycleCtx.Err() != nil {
+			if a.loopCtx.Err() != nil {
 				return
 			}
 			a.logger().Warn("心跳命令失败", "error", err, "consumer-id", a.id)
@@ -308,7 +313,7 @@ func (a *ConsumerActor) heartbeatLoop() {
 		}
 
 		select {
-		case <-a.lifecycleCtx.Done():
+		case <-a.loopCtx.Done():
 			return
 		default:
 		}
@@ -316,7 +321,7 @@ func (a *ConsumerActor) heartbeatLoop() {
 		// 等待下一次心跳
 		select {
 		case <-ticker.C():
-		case <-a.lifecycleCtx.Done():
+		case <-a.loopCtx.Done():
 			return
 		}
 	}
@@ -332,10 +337,10 @@ func (a *ConsumerActor) autoCommitLoop() {
 	for {
 		select {
 		case <-ticker.C():
-			cmd := NewCommitCmd(a.lifecycleCtx)
+			cmd := NewCommitCmd(a.loopCtx)
 			result, err := sendCmd(a, cmd, cmd.ResultChan())
 			if err != nil {
-				if a.lifecycleCtx.Err() != nil {
+				if a.loopCtx.Err() != nil {
 					return
 				}
 				a.logger().Error("自动提交命令失败", "error", err, "consumer-id", a.id)
@@ -343,11 +348,11 @@ func (a *ConsumerActor) autoCommitLoop() {
 				a.logger().Error("自动提交失败", "error", result, "consumer-id", a.id)
 			}
 			select {
-			case <-a.lifecycleCtx.Done():
+			case <-a.loopCtx.Done():
 				return
 			default:
 			}
-		case <-a.lifecycleCtx.Done():
+		case <-a.loopCtx.Done():
 			// 停止时不需要在这里提交，handleClose 已经负责最终提交
 			a.logger().Debug("自动提交循环收到停止信号", "consumer-id", a.id)
 			return
@@ -392,13 +397,16 @@ func (a *ConsumerActor) handleHeartbeat(ctx context.Context) error {
 	dbGen := hb.GenerationID
 
 	if dbGen == currentGen {
-		if utils.SameElements(hb.AssignedPartitions, a.assignment) {
+		same := utils.SameElements(hb.AssignedPartitions, a.assignment)
+		if same && (dbGen == 0 || !a.stateMachine.Is(StateJoining)) { // 代际不为 0 却在 Joining：上次重新均衡失败，须重试
 			return nil
 		}
-		// 同代际但 assignment 与数据库不一致（手动修数据或未知异常），触发自愈
-		a.logger().Warn("generation 相同但 assignment 与数据库不一致，触发自愈重平衡",
-			"consumer-id", a.id, "generation", dbGen,
-			"db-partitions", len(hb.AssignedPartitions), "local-partitions", len(a.assignment))
+		if !same {
+			// 同代际但 assignment 与数据库不一致（手动修数据或未知异常），触发自愈
+			a.logger().Warn("generation 相同但 assignment 与数据库不一致，触发自愈重平衡",
+				"consumer-id", a.id, "generation", dbGen,
+				"db-partitions", len(hb.AssignedPartitions), "local-partitions", len(a.assignment))
+		}
 		return a.doRebalance(ctx, dbGen, hb.AssignedPartitions)
 	}
 	if dbGen < currentGen {
@@ -534,7 +542,9 @@ func (a *ConsumerActor) shutdown() {
 		// lifecycleCancel 必须早于取 startMu：Start 在 startMu 内检查 lifecycleCtx，
 		// 二者共同保证下方 started==false 分支不会与 run goroutine 并发写状态机。
 		a.lifecycleCancel()
+		// 期间心跳与自动提交照常进行，否则回调超过协调器的 HeartbeatTimeout 时，分区会被移交，剩余的消息由两个消费者同时处理
 		a.waitDeliveriesIdle()
+		a.loopCancel()
 
 		a.startMu.Lock()
 		started := a.started
@@ -924,40 +934,36 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 	revokedPartitions := utils.Subtract(a.assignment, newPartitions)
 
 	// 获取已提交的偏移量
-	fetchedOffsets, err := a.progressRepo.GetCommittedOffsets(ctx, a.config.GroupID, newPartitions)
-	if err != nil {
-		return errors.Wrap(err, "get committed offsets")
-	}
-	fetchedOffsetsMap := make(map[types.PartitionInfo]int64)
-	for _, p := range fetchedOffsets {
-		fetchedOffsetsMap[types.PartitionInfo{Topic: p.Topic, Partition: p.Partition}] = p.LastConsumedSeq
-	}
-
-	// 筛选出新增的分区
-	var addedPartitions []types.PartitionInfo
-	for _, p := range newPartitions {
-		if _, exists := fetchedOffsetsMap[p]; !exists {
-			addedPartitions = append(addedPartitions, p)
+	fetchOffsets := func(partitions []types.PartitionInfo, into map[types.PartitionInfo]int64) error {
+		fetched, err := a.progressRepo.GetCommittedOffsets(ctx, a.config.GroupID, partitions)
+		for _, p := range fetched {
+			into[types.PartitionInfo{Topic: p.Topic, Partition: p.Partition}] = p.LastConsumedSeq
 		}
-	}
-
-	// 为新增分区确定起始消费序号
-	partitionStartSeqs, err := a.determineStartSeq(ctx, addedPartitions)
-	if err != nil {
 		return err
 	}
-	initialProgressWithWatermarks := make(map[types.PartitionInfo]consumerprogress.ProgressWithWatermark)
-	for k, startSeq := range partitionStartSeqs {
-		initialProgressWithWatermarks[k] = consumerprogress.ProgressWithWatermark{
-			LastConsumedSeq:            startSeq - 1,
-			SubscriptionStartWatermark: startSeq,
-		}
+	offsets := make(map[types.PartitionInfo]int64)
+	if err := fetchOffsets(newPartitions, offsets); err != nil {
+		return errors.Wrap(err, "get committed offsets")
 	}
 
-	// 为新增分区注册订阅信息
-	if len(initialProgressWithWatermarks) > 0 {
-		if err := a.progressRepo.BatchCommitOffsetsWithWatermark(ctx, a.config.GroupID, newGenerationID, initialProgressWithWatermarks); err != nil {
+	// 为尚无进度的分区确定起始消费序号并登记
+	addedPartitions := lo.Filter(newPartitions, func(p types.PartitionInfo, _ int) bool { return !lo.HasKey(offsets, p) })
+	if len(addedPartitions) > 0 {
+		partitionStartSeqs, err := a.determineStartSeq(ctx, addedPartitions)
+		if err != nil {
+			return err
+		}
+		initial := make(map[types.PartitionInfo]consumerprogress.ProgressWithWatermark)
+		for p, startSeq := range partitionStartSeqs {
+			initial[p] = consumerprogress.ProgressWithWatermark{LastConsumedSeq: startSeq - 1, SubscriptionStartWatermark: startSeq}
+			offsets[p] = startSeq - 1
+		}
+		if err := a.progressRepo.BatchCommitOffsetsWithWatermark(ctx, a.config.GroupID, newGenerationID, initial); err != nil {
 			return errors.Wrap(err, "batch commit initial watermark")
+		}
+		// 以数据库中的为准：上一个持有者可能刚登记了更早的位置，它已投递而未提交的消息须重新投递
+		if err := fetchOffsets(addedPartitions, offsets); err != nil {
+			return errors.Wrap(err, "get registered offsets")
 		}
 	}
 
@@ -967,15 +973,8 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 		delete(a.consumedSeqs, p)
 	}
 
-	// 更新新增分区的消费位置
-	for k, v := range initialProgressWithWatermarks {
-		a.consumedSeqs[k] = v.LastConsumedSeq
-	}
-
-	// 更新已有分区的消费位置
-	for _, item := range fetchedOffsets {
-		a.consumedSeqs[types.PartitionInfo{Topic: item.Topic, Partition: item.Partition}] = item.LastConsumedSeq
-	}
+	// 更新各分区的消费位置
+	maps.Copy(a.consumedSeqs, offsets)
 
 	// 更新 generation 和分配
 	a.generationID = newGenerationID
