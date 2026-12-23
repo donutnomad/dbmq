@@ -190,7 +190,7 @@ internal/query/
 
 **清空消息**
 - 须停止所有服务，并同时清空 `mq_messages` 和 `mq_message_batches`，不要清空 `mq_message_sequence`。只清空消息表时，自增 ID 从头开始，旧批次会指向新消息：同一分区的新消息会重复投递，也可能随旧批次提前清理（拉取与清理会核对 Topic 和分区，不会影响到其他分区）
-- 只清空个别 Topic 时，用 `AdminClient.DeleteTopics` 删除后重建，在线消费组的消费位置仍然有效，重建时可以改变分区数，名称也可以只差大小写、重音或尾部空格（创建时由 `consumerprogressrepo.FillPartitions` 统一名称并补全新增分区的进度）
+- 只清空个别 Topic 时，用 `AdminClient.DeleteTopics` 删除后重建，在线消费组的消费位置仍然有效，重建时可以改变分区数，名称也可以略有不同，只要数据库视为相同，如只差大小写（创建时由 `consumerprogressrepo.FillPartitions` 统一名称并补全新增分区的进度）
 
 **修改 Topic**
 - 分区数创建后不能修改；只能通过 SQL 修改 `mq_topics` 的 `configs`，如将保留时间改为 1 天（单位毫秒）：`UPDATE mq_topics SET configs = JSON_SET(configs, '$.retention_ms', 86400000) WHERE topic_name = 'x'`
@@ -313,7 +313,7 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 
 ### 消息清理机制
 - 双重条件：消费低水位线（在线且订阅了该 Topic 的消费组中最低的位置，尚无进度的按未消费计）+ 时间保留策略（Topic 的 `retention_ms` 优先于 `retention_hours`，均未配置或为 0 时用 `DefaultRetentionAge`，负数为永久保留）
-- 以批次为单位，消息与批次在同一事务删除
+- 以批次为单位，消息与批次在同一事务删除；先用 `idx_topic_partition_created` 确认分区有过期消息，再扫描批次
 - 每批约 1000 条，各分区轮流删除，每批之后按耗时休息；每轮持续到清理完为止，每分钟重新读取保留策略和低水位线
 - 按主键删除须用 `deleteByIDs`，不能用 `DELETE ... WHERE id IN (...)`：表较小时会退化为全表扫描，被任意未提交的发送阻塞，并进而阻塞编号
 - 仅在Leader Coordinator中执行
@@ -379,6 +379,7 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 - 使用方必须设置连接池的 `SetMaxIdleConns`，建议与 `SetMaxOpenConns` 相同。Go 默认只保留 2 个空闲连接，并发高时会不断新建连接，耗尽本机端口后报 `can't assign requested address`，发送与消费随之停顿
 - 会话的 `completion_type` 保持默认值：设为 CHAIN 时，提交后连接仍处于新事务的快照中，消费者会一直看不到新消息
 - 消费者正在接收大批消息时主机断电，该语句会占用消息表约 1 分钟（`net_write_timeout`），期间执行 DDL 会使收发排队；可在 DSN 中加 `net_write_timeout=15` 缩短
+- 每次心跳都会把消费者的整行（含订阅与分配的 JSON）写入 binlog，订阅的 Topic 很多时空闲也会产生大量日志：50 个消费者各订阅 200 个 Topic 约 25GB/天，100 个各订阅 1000 个约 250GB/天。可调大 `HeartbeatInterval`（须明显小于协调器的 `HeartbeatTimeout`），或设置 `binlog_row_image=MINIMAL`（约减半，需确认下游的 binlog 订阅程序支持）
 - 需要调优`innodb_buffer_pool_size`等参数
 - 建议启用慢查询日志监控
 

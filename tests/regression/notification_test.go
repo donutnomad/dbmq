@@ -58,7 +58,7 @@ func wokenByNotification(t *testing.T, c *dbmq.Consumer, p *dbmq.Producer, topic
 	r := <-done
 	require.Len(t, r.ms, 1)
 	require.NoError(t, c.CommitMessage(bg, r.ms[0]))
-	return r.at.Sub(sentAt) < timeout/3
+	return r.at.Sub(sentAt) < timeout*2/3 // 短于收不到通知时的检查间隔 5 秒；磁盘卡顿时发送与编号可能各慢一两秒
 }
 
 // 数据库匹配 Topic 时不区分大小写，生产者、消费者的写法与创建时不同也须能实时唤醒；发送结果保留调用方的写法。

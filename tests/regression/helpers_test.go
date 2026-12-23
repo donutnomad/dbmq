@@ -253,3 +253,17 @@ func committed(t *testing.T, db *gorm.DB, group, topic string, partition uint) i
 	require.NoError(t, db.Where("group_id = ? AND topic = ? AND `partition` = ?", group, topic, partition).First(&p).Error)
 	return p.LastConsumedSeq
 }
+
+// sqlHook 在每条语句执行之后调用 fn，作为 gorm 的 Logger 使用
+type sqlHook struct {
+	logger.Interface
+	fn func(sql string, elapsed time.Duration)
+}
+
+func (h *sqlHook) Trace(_ context.Context, begin time.Time, fc func() (string, int64), _ error) {
+	elapsed := time.Since(begin)
+	sql, _ := fc()
+	h.fn(sql, elapsed)
+}
+
+func (h *sqlHook) LogMode(logger.LogLevel) logger.Interface { return h }

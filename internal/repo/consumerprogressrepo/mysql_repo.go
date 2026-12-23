@@ -109,26 +109,57 @@ func (r *mysqlRepo) upsert(ctx context.Context, columns, extraUpdates string, pa
 	return nil
 }
 
+const groupChunkSize = 100 // 单条语句写入的消费组数
+
+// groupsOf 返回有该 Topic 进度的消费组，excluded 除外。
+//
+// 按 Topic 更新或删除进度时，须先用它查出消费组，再按主键写入：没有以 topic 开头的索引，REPEATABLE READ 下直接按 Topic 写入
+// 会扫描并锁住所有消费组的进度，它们直到事务结束都无法提交
+func groupsOf(db *gorm.DB, topicName string, excluded []string) ([]string, error) {
+	query := db.Model(&ProgressPO{}).Where("`topic` = ?", topicName)
+	if len(excluded) > 0 {
+		query = query.Where("`group_id` NOT IN ?", excluded)
+	}
+	var groups []string
+	err := query.Distinct("group_id").Order("group_id").Pluck("group_id", &groups).Error
+	return groups, err
+}
+
+// DeleteTopic 删除各消费组在该 Topic 的进度，excluded 除外
+func DeleteTopic(db *gorm.DB, topicName string, excluded []string) error {
+	groups, err := groupsOf(db, topicName, excluded)
+	if err != nil {
+		return err
+	}
+	for ids := range slices.Chunk(groups, groupChunkSize) {
+		if err := db.Exec("DELETE p FROM "+ProgressPO{}.TableName()+" p FORCE INDEX (PRIMARY) WHERE p.`group_id` IN ? AND p.`topic` = ?", ids, topicName).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // FillPartitions 使删除 Topic 时保留的进度适用于即将重建的 Topic，在写入 Topic 之前调用。
 //
 //   - 名称统一为新的写法：可能与原来只差大小写、重音或尾部空格，数据库视为同一行，代码中却对应不上，消费者会一直当作没有进度
 //   - 补全各分区的进度：否则 latest 策略的消费组会跳过新增分区中、分到该分区之前的消息
 func FillPartitions(db *gorm.DB, topicName string, partitionCount uint) error {
 	table := ProgressPO{}.TableName()
-	// 表很小时优化器可能不用索引，sql_safe_updates 会拒绝执行
-	if err := db.Exec("UPDATE /*+ SET_VAR(sql_safe_updates = 0) */ "+table+" SET `topic` = ? WHERE `topic` = ?", topicName, topicName).Error; err != nil {
+	groups, err := groupsOf(db, topicName, nil)
+	if err != nil {
 		return err
 	}
-	var groups []string
-	if err := db.Model(&ProgressPO{}).Where("`topic` = ?", topicName).Distinct("group_id").Order("group_id").Pluck("group_id", &groups).Error; err != nil {
-		return err
+	for ids := range slices.Chunk(groups, groupChunkSize) {
+		if err := db.Exec("UPDATE "+table+" FORCE INDEX (PRIMARY) SET `topic` = ? WHERE `group_id` IN ? AND `topic` = ?", topicName, ids, topicName).Error; err != nil {
+			return err
+		}
 	}
 	for _, group := range groups {
 		for partitions := range slices.Chunk(lo.Range(int(partitionCount)), 1000) {
-			// 消费组可能刚被删除，不能重新写入它的进度
+			// 消费组可能刚被删除，不能重新写入它的进度。READ COMMITTED 下须用 FOR SHARE 才会等待正在进行的删除
 			err := db.Exec("INSERT IGNORE INTO "+table+" (`group_id`, `topic`, `partition`, `subscription_start_watermark`, `generation_id`)"+
 				" SELECT ?, ?, n, 0, 0 FROM JSON_TABLE(?, '$[*]' COLUMNS (n INT UNSIGNED PATH '$')) AS partitions"+
-				" WHERE EXISTS (SELECT 1 FROM "+table+" WHERE `group_id` = ? AND `topic` = ?)",
+				" WHERE EXISTS (SELECT 1 FROM "+table+" FORCE INDEX (PRIMARY) WHERE `group_id` = ? AND `topic` = ? FOR SHARE)",
 				group, topicName, datatypes.NewJSONSlice(partitions), group, topicName).Error
 			if err != nil {
 				return err

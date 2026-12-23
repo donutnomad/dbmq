@@ -18,7 +18,6 @@ import (
 	"github.com/donutnomad/dbmq"
 	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/interfaces"
-	"github.com/donutnomad/dbmq/internal/repo/consumergrouprepo"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
@@ -132,7 +131,7 @@ func TestProducer_ContextExpiredInUserTransaction(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	var expire func()
-	db.Logger = &sqlHook{Interface: db.Logger, fn: func(sql string) {
+	db.Logger = &sqlHook{Interface: db.Logger, fn: func(sql string, _ time.Duration) {
 		if expire != nil && strings.HasPrefix(sql, "INSERT INTO `mq_messages`") {
 			expire()
 			expire = nil
@@ -405,38 +404,80 @@ func TestAdmin_RecreateTopicSimilarName(t *testing.T) {
 // 创建 Topic 时补全进度，不得重新写入期间被删除的消费组。
 func TestAdmin_FillPartitionsDeletedGroup(t *testing.T) {
 	t.Parallel()
+	for _, isolation := range []string{"REPEATABLE-READ", "READ-COMMITTED"} {
+		t.Run(isolation, func(t *testing.T) {
+			t.Parallel()
+			db := openDB(t, dbName(t, newDB(t)), "transaction_isolation", "'"+isolation+"'", "sql_safe_updates", "1")
+			defer closeDB(db)
+			progress := consumerprogressrepo.New(db)
+			for _, g := range []string{"a", "b", "c"} {
+				require.NoError(t, progress.CommitOffset(bg, g, 1, types.PartitionInfo{Topic: "t"}, 5))
+			}
+			// 查询消费组列表之后、写入 b、c 之前，b 已被删除，c 正在删除
+			deleting := db.Begin()
+			require.NoError(t, deleting.Error)
+			deleted := false
+			log := &sqlHook{Interface: logger.Default.LogMode(logger.Silent), fn: func(sql string, _ time.Duration) {
+				if !deleted && strings.HasPrefix(sql, "INSERT") {
+					deleted = true
+					require.NoError(t, consumerprogressrepo.New(db).DeleteByGroup(bg, "b"))
+					require.NoError(t, consumerprogressrepo.New(deleting).DeleteByGroup(bg, "c"))
+					time.AfterFunc(500*time.Millisecond, func() { deleting.Commit() })
+				}
+			}}
+			require.NoError(t, consumerprogressrepo.FillPartitions(db.Session(&gorm.Session{Logger: log}), "t", 3))
+			require.True(t, deleted)
+			time.Sleep(time.Second) // 等待 c 删除完成
+			var rows []string
+			require.NoError(t, db.Raw("SELECT CONCAT(group_id, `partition`, ':', last_consumed_seq) FROM mq_consumer_group_progress ORDER BY 1").Scan(&rows).Error)
+			assert.Equal(t, []string{"a0:5", "a1:-1", "a2:-1"}, rows)
+		})
+	}
+}
+
+// 删除 Topic 的事务可能持续数秒（Topic 很多或网络延迟高），期间不得阻塞其他 Topic 的提交。
+func TestAdmin_DeleteTopicsKeepsCommitsUnblocked(t *testing.T) {
+	t.Parallel()
 	db := newDB(t)
 	progress := consumerprogressrepo.New(db)
-	for _, g := range []string{"a", "b"} {
-		require.NoError(t, progress.CommitOffset(bg, g, 1, types.PartitionInfo{Topic: "t"}, 5))
+	for _, topic := range []string{"other", "deleted"} {
+		createTopic(t, db, topic, 1, nil)
+		require.NoError(t, progress.CommitOffset(bg, "g", 1, types.PartitionInfo{Topic: topic}, 5))
 	}
-	// 查询消费组列表之后、写入之前，b 被删除
-	deleted := false
-	log := &sqlHook{Interface: logger.Default.LogMode(logger.Silent), fn: func(sql string) {
-		if !deleted && strings.HasPrefix(sql, "INSERT") {
-			deleted = true
-			require.NoError(t, consumergrouprepo.New(db).Delete(bg, "b"))
+	commits := 0
+	log := &sqlHook{Interface: logger.Default.LogMode(logger.Silent), fn: func(sql string, _ time.Duration) {
+		if strings.HasPrefix(sql, "DELETE") && strings.Contains(sql, "mq_consumer_group_progress") { // 事务尚未结束
+			commits++
+			ctx, cancel := context.WithTimeout(bg, 2*time.Second)
+			defer cancel()
+			assert.NoError(t, progress.CommitOffset(ctx, "g", 1, types.PartitionInfo{Topic: "other"}, 6))
 		}
 	}}
-	require.NoError(t, consumerprogressrepo.FillPartitions(db.Session(&gorm.Session{Logger: log}), "t", 3))
-	require.True(t, deleted)
-	var rows []string
-	require.NoError(t, db.Raw("SELECT CONCAT(group_id, `partition`, ':', last_consumed_seq) FROM mq_consumer_group_progress ORDER BY 1").Scan(&rows).Error)
-	assert.Equal(t, []string{"a0:5", "a1:-1", "a2:-1"}, rows)
+	require.NoError(t, dbmq.NewAdminClient(db.Session(&gorm.Session{Logger: log})).DeleteTopics(bg, []string{"deleted"}))
+	assert.Equal(t, 1, commits)
+	assert.EqualValues(t, 1, countRows(t, db, "mq_consumer_group_progress"))
 }
 
-// sqlHook 在每条语句执行之后调用 fn
-type sqlHook struct {
-	logger.Interface
-	fn func(sql string)
+// 在使用方的事务中创建 Topic，事务结束前不得阻塞其他 Topic 的提交。
+func TestAdmin_CreateTopicInUserTransaction(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	progress := consumerprogressrepo.New(db)
+	for _, topic := range []string{"other", "recreated"} {
+		require.NoError(t, progress.CommitOffset(bg, "g", 1, types.PartitionInfo{Topic: topic}, 5))
+	}
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		for _, topic := range []string{"new", "Recreated"} {
+			createTopic(t, tx, topic, 2, nil)
+			ctx, cancel := context.WithTimeout(bg, 2*time.Second)
+			defer cancel()
+			assert.NoError(t, progress.CommitOffset(ctx, "g", 1, types.PartitionInfo{Topic: "other"}, 6), "创建 "+topic)
+			assert.NoError(t, progress.CommitOffset(ctx, "g2", 1, types.PartitionInfo{Topic: "other"}, 6), "创建 "+topic)
+		}
+		return nil
+	}))
+	assert.EqualValues(t, 5, committed(t, db, "g", "Recreated", 0))
 }
-
-func (h *sqlHook) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
-	sql, _ := fc()
-	h.fn(sql)
-}
-
-func (h *sqlHook) LogMode(logger.LogLevel) logger.Interface { return h }
 
 // 到数据库的网络往返较长时，不得误判为 purge 滞后而一直使用往返次数多得多的编号方式。
 func TestSequencer_NetworkLatencyIsNotPurgeLag(t *testing.T) {

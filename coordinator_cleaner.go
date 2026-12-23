@@ -98,9 +98,7 @@ func (c *cleanerTask) cleanMessages(ctx context.Context, log *slog.Logger) (dele
 		if n >= batchSize {
 			queue = append(queue, p)
 		}
-		if n > 0 { // 按耗时休息，给正常读写留出余量
-			gt.SleepCtx(ctx, min(2*time.Since(start), 100*time.Millisecond))
-		}
+		gt.SleepCtx(ctx, min(2*time.Since(start), 100*time.Millisecond)) // 按耗时休息，给正常读写留出余量
 	}
 	return deleted, err
 }

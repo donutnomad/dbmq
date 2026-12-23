@@ -141,15 +141,29 @@ func calculateAssignments(
 		assignments[consumer.ConsumerID] = []types.PartitionInfo{}
 	}
 
+	// 先按 Topic、按手动规则归类，避免对每个分区重复比较：Topic 与成员各有上百个时，计算会超过 RebalanceTimeout，永远分配不了。
+	// Topic 按数据库排序规则查找，不区分大小写，此处保持一致，否则大小写不同的订阅会分不到分区
+	subscribers := make(map[string][]string) // 小写的 Topic 名 -> 消费者
+	manual := make(map[types.PartitionInfo]map[string]bool)
+	for _, consumer := range consumers {
+		id := consumer.ConsumerID
+		for _, name := range lo.Uniq(lo.Map(consumer.SubscribedTopics, func(name string, _ int) string { return strings.ToLower(name) })) {
+			subscribers[name] = append(subscribers[name], id)
+		}
+		for _, m := range manualAssignments[id] {
+			m.Topic = strings.ToLower(m.Topic)
+			if manual[m] == nil {
+				manual[m] = make(map[string]bool)
+			}
+			manual[m][id] = true
+		}
+	}
+
 	// assign 将分区分给候选者中订阅了该 Topic 且分区数最少的一个，没有合适的候选者时返回 false
 	assign := func(partition types.PartitionInfo, eligible func(consumerID string) bool) bool {
 		target := ""
-		for _, consumer := range consumers {
-			id := consumer.ConsumerID
-			if !eligible(id) || !isSubscribed(consumer, partition.Topic) {
-				continue
-			}
-			if target == "" || len(assignments[id]) < len(assignments[target]) {
+		for _, id := range subscribers[strings.ToLower(partition.Topic)] {
+			if eligible(id) && (target == "" || len(assignments[id]) < len(assignments[target])) {
 				target = id
 			}
 		}
@@ -162,11 +176,8 @@ func calculateAssignments(
 
 	pinned := make(map[string]bool) // 持有手动分区的消费者
 	remaining := lo.Filter(partitions, func(partition types.PartitionInfo, _ int) bool {
-		return !assign(partition, func(id string) bool {
-			return lo.SomeBy(manualAssignments[id], func(m types.PartitionInfo) bool {
-				return m.Partition == partition.Partition && strings.EqualFold(m.Topic, partition.Topic)
-			})
-		})
+		matched := manual[types.PartitionInfo{Topic: strings.ToLower(partition.Topic), Partition: partition.Partition}]
+		return len(matched) == 0 || !assign(partition, func(id string) bool { return matched[id] })
 	})
 	for id, assigned := range assignments {
 		pinned[id] = len(assigned) > 0
@@ -179,12 +190,4 @@ func calculateAssignments(
 		}
 	}
 	return assignments
-}
-
-// isSubscribed 判断消费者是否订阅了 Topic。
-// Topic 按数据库排序规则查找，不区分大小写，此处保持一致，否则大小写不同的订阅会分不到分区。
-func isSubscribed(consumer *heartbeat.Heartbeat, topicName string) bool {
-	return lo.SomeBy(consumer.SubscribedTopics, func(name string) bool {
-		return strings.EqualFold(name, topicName)
-	})
 }

@@ -29,6 +29,7 @@ const (
 	batchChunkSize  = 500  // 单条 INSERT 的批次数
 	idChunkSize     = 1000 // 单条 SQL 中 IN 列表的 ID 数
 	fetchChunkSize  = 100  // 单条 SQL 中查询的分区数
+	hasNewChunkSize = 1000 // HasNew 单条 SQL 中查询的分区数，单条语句最多 65535 个参数
 
 	// insertChunkBytes 单条 INSERT 的大致字节数。服务端的 max_allowed_packet 可能只有几 MB，超出时会断开连接
 	insertChunkBytes = 1 << 20
@@ -400,9 +401,15 @@ func refsAfter(batches []BatchPO, req message.FetchRequest) []messageRef {
 // 按 last_seq IS NULL 走索引的话，长事务期间会逐条扫过无法 purge 的旧条目（见 AssignSeqs）。
 // 编号之前有大量其他批次写入时会漏判，由消费者在收到通知后持续检查来弥补，编号后即可正常拉取。
 func (r *mysqlRepo) HasNew(ctx context.Context, requests []message.FetchRequest) (bool, error) {
-	if len(requests) == 0 {
-		return false, nil
+	for chunk := range slices.Chunk(requests, hasNewChunkSize) {
+		if found, err := r.hasNew(ctx, chunk); found || err != nil {
+			return found, err
+		}
 	}
+	return false, nil
+}
+
+func (r *mysqlRepo) hasNew(ctx context.Context, requests []message.FetchRequest) (bool, error) {
 	const recentBatches = 1000
 	var conditions, partitions []string
 	var args, partitionArgs []any
@@ -511,6 +518,13 @@ func (r *mysqlRepo) DeleteExpired(ctx context.Context, topic string, partition u
 	r.cleanupMu.Unlock()
 	if !ok {
 		head = math.MinInt64
+		// 多数分区没有过期消息，先从索引确认，避免每轮都回表读取大量批次的 created_at。
+		// 批次的 created_at 与其中一条消息相同，因此最早的消息未过期，就没有过期批次。没有消息时可能残留批次（只清空了消息表），仍须扫描
+		var unexpired bool
+		if err := r.db.WithContext(ctx).Raw("SELECT `created_at` >= ? FROM "+MessagePO{}.TableName()+" FORCE INDEX (`idx_topic_partition_created`)"+
+			" WHERE `topic` = ? AND `partition` = ? ORDER BY `created_at` LIMIT 1", retentionDate, topic, partition).Scan(&unexpired).Error; err != nil || unexpired {
+			return 0, err
+		}
 	}
 	expired, next, err := r.findExpired(ctx, p, head, maxSeq, retentionDate, limit)
 	if err != nil {
@@ -596,23 +610,47 @@ func DeleteTopicMessages(ctx context.Context, db interfaces.DB, topic string) er
 	if err := db.WithContext(ctx).Raw("SELECT COALESCE(MAX(`id`), 0) FROM " + BatchPO{}.TableName()).Scan(&maxID).Error; err != nil {
 		return err
 	}
-	for {
-		var page []BatchPO
-		err := db.WithContext(ctx).Raw("SELECT `id`, `first_id`, `last_id` FROM "+BatchPO{}.TableName()+" FORCE INDEX (`idx_consume`) WHERE `topic` = ? AND `id` <= ? LIMIT ?", topic, maxID, batchesPerTx).
-			Scan(&page).Error
-		if err != nil || len(page) == 0 {
-			return err
-		}
-		var messages int64
-		n := 0
-		for n < len(page) && messages < messagesPerTx {
-			messages += page[n].LastID - page[n].FirstID + 1
-			n++
-		}
-		if err := deleteBatches(ctx, db, page[:n], "`topic` = ?", topic); err != nil {
-			return err
+	var partitions []uint
+	if err := db.WithContext(ctx).Raw("SELECT DISTINCT `partition` FROM "+BatchPO{}.TableName()+" FORCE INDEX (`idx_consume`) WHERE `topic` = ?", topic).Scan(&partitions).Error; err != nil {
+		return err
+	}
+	// 按索引顺序从上一页的末尾继续：有写入的长事务期间，已删除的条目无法被 purge 清除，每页都从头扫描会越删越慢。
+	// 先删除未编号的批次：期间编号的，会在随后删除已编号的批次时处理
+	unassigned := func(b BatchPO) int64 { return b.LastID }
+	assigned := func(b BatchPO) int64 { return *b.LastSeq }
+	for _, partition := range partitions {
+		for _, scan := range []struct {
+			where, order string
+			position     func(BatchPO) int64
+		}{{"`last_seq` IS NULL AND `last_id` > ?", "`last_id`", unassigned}, {"`last_seq` > ?", "`last_seq`", assigned}} {
+			for after := int64(math.MinInt64); ; {
+				var page []BatchPO
+				err := db.WithContext(ctx).Raw("SELECT `id`, `first_id`, `last_id`, `last_seq` FROM "+BatchPO{}.TableName()+" FORCE INDEX (`idx_consume`)"+
+					" WHERE `topic` = ? AND `partition` = ? AND "+scan.where+" AND `id` <= ? ORDER BY "+scan.order+" LIMIT ?", topic, partition, after, maxID, batchesPerTx).
+					Scan(&page).Error
+				if err != nil {
+					return err
+				}
+				if len(page) == 0 {
+					break
+				}
+				after = scan.position(page[len(page)-1])
+				for len(page) > 0 {
+					var messages int64
+					n := 0
+					for n < len(page) && messages < messagesPerTx {
+						messages += page[n].LastID - page[n].FirstID + 1
+						n++
+					}
+					if err := deleteBatches(ctx, db, page[:n], "`topic` = ?", topic); err != nil {
+						return err
+					}
+					page = page[n:]
+				}
+			}
 		}
 	}
+	return nil
 }
 
 // DeleteTopicRemainder 在事务 tx 中删除 DeleteTopicMessages 之后剩余的少量消息。

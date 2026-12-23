@@ -123,9 +123,9 @@ func (r *mysqlRepo) IncrementAndUpdateAssignments(ctx context.Context, groupID s
 			}
 		}
 
-		// Step 3: 清空非活跃消费者的分区分配
+		// Step 3: 清空非活跃消费者的分区分配。已经清空的不再改写：滚动发布多次后，保留期内的旧成员可能有上千个
 		inactiveQuery := tx.Model(&heartbeatrepo.HeartbeatPO{}).
-			Where("`group_id` = ?", groupID)
+			Where("`group_id` = ? AND JSON_LENGTH(`assigned_partitions`) > 0", groupID)
 		if len(activeIDs) > 0 {
 			inactiveQuery = inactiveQuery.Where("`consumer_id` NOT IN ?", activeIDs)
 		}

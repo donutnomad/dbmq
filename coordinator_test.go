@@ -5,8 +5,10 @@ import (
 	"github.com/donutnomad/dbmq/internal/pkg/utils"
 	"github.com/donutnomad/dbmq/internal/types"
 
+	"fmt"
 	"reflect"
 	"testing"
+	"time"
 )
 
 // Helper function to create a slice of consumer heartbeats for testing.
@@ -381,5 +383,29 @@ func TestCalculateAssignments_ManualExclusive(t *testing.T) {
 				t.Errorf("got %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// Topic 与成员都很多时，计算分配的耗时不得接近 RebalanceTimeout，否则永远分配不了。
+func TestCalculateAssignments_ManyTopicsAndMembers(t *testing.T) {
+	topics := make([]string, 1000)
+	var partitions []types.PartitionInfo
+	for i := range topics {
+		topics[i] = fmt.Sprintf("order-service.events.tenant-%04d", i)
+		partitions = append(partitions, makeTestPartitions(topics[i], 8)...)
+	}
+	consumers := make([]*heartbeat.Heartbeat, 100)
+	for i := range consumers {
+		consumers[i] = &heartbeat.Heartbeat{ConsumerID: fmt.Sprintf("c%03d", i), SubscribedTopics: topics}
+	}
+	start := time.Now()
+	assignments := calculateAssignments(consumers, partitions, nil)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("耗时 %v", elapsed)
+	}
+	for id, assigned := range assignments {
+		if len(assigned) != 80 {
+			t.Errorf("%s 分到 %d 个分区", id, len(assigned))
+		}
 	}
 }

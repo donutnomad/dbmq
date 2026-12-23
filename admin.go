@@ -206,14 +206,11 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 				return fmt.Errorf("failed to delete messages for topic %s: %w", topicName, err)
 			}
 
-			// 2. 删除消费组偏移量，在线且仍订阅的除外。topic 没有索引，sql_safe_updates 会拒绝执行
-			stmt, args := "DELETE /*+ SET_VAR(sql_safe_updates = 0) */ FROM "+consumerprogressrepo.ProgressPO{}.TableName()+" WHERE topic = ?", []any{topicName}
-			if subscribers := lo.FilterMap(online, func(m heartbeatrepo.HeartbeatPO, _ int) (string, bool) {
+			// 2. 删除消费组偏移量，在线且仍订阅的除外
+			subscribers := lo.FilterMap(online, func(m heartbeatrepo.HeartbeatPO, _ int) (string, bool) {
 				return m.GroupID, slices.ContainsFunc(m.SubscribedTopics, func(name string) bool { return strings.EqualFold(name, topicName) })
-			}); len(subscribers) > 0 {
-				stmt, args = stmt+" AND group_id NOT IN ?", append(args, lo.Uniq(subscribers))
-			}
-			if err := tx.Exec(stmt, args...).Error; err != nil {
+			})
+			if err := consumerprogressrepo.DeleteTopic(tx, topicName, lo.Uniq(subscribers)); err != nil {
 				return fmt.Errorf("failed to delete offsets for topic %s: %w", topicName, err)
 			}
 

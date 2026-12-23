@@ -3,8 +3,8 @@
 package regression
 
 import (
-	"cmp"
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
