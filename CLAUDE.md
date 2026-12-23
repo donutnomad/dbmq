@@ -193,7 +193,7 @@ internal/query/
 
 **数据库连接**（`internal/interfaces/session.go`）
 - 在使用方的事务中写入须用 `messagerepo.atomically`，不要用 gorm 的嵌套事务：ctx 到期后它不会回滚到保存点，也不报错，会留下没有批次的消息
-- 所有入口（Producer、Consumer、Coordinator、AdminClient、API）都用 `interfaces.Plain` 处理使用方的 DB，屏蔽其 `PrepareStmt`（语句缓存随发送量增长）、`CreateBatchSize`（破坏批内 ID 的推算）、`DisableNestedTransaction`（重试前无法撤销失败的写入）配置
+- 所有入口（Producer、Consumer、Coordinator、AdminClient、API）都用 `interfaces.Plain` 处理使用方的 DB，屏蔽其 `PrepareStmt`（语句缓存随发送量增长）、`CreateBatchSize`（破坏批内 ID 的推算）、`DisableNestedTransaction`（重试前无法撤销失败的写入）配置，并设置 `SkipDefaultTransaction`：gorm 默认把单条写入包在事务中，执行后、提交前主机断电会遗留行锁 8 小时，使整个消费组停止消费
 - 会被其他实例等待的多语句事务用 `interfaces.Guarded` 开启，主机失联时锁在 15 秒后释放；能写成单条语句的优先写成单条
 
 **消息表与批次表索引**

@@ -14,6 +14,8 @@ import (
 //   - PrepareStmt：本库的批量语句形状多变，按 SQL 文本缓存会使客户端内存和服务端预处理语句持续增长，故绕过该缓存
 //   - CreateBatchSize：gorm 会把一条 INSERT 拆成多条，使批内自增 ID 不再等间隔（见 messagerepo.CreateBatch）
 //   - DisableNestedTransaction：在使用方的事务中写入时，需要用保存点撤销失败的写入再重试
+//   - SkipDefaultTransaction：gorm 默认把单条写入包在事务中，执行后、提交前主机断电会遗留行锁直到 wait_timeout；
+//     例如 Leader 清理心跳时断电，会使某个消费者的心跳无法写入，其消费组再也无法重新均衡
 func Plain(db DB) DB {
 	switch d := db.(type) {
 	case nil:
@@ -39,6 +41,7 @@ func plainSession(db *gorm.DB) *gorm.DB {
 	db = db.WithContext(db.Statement.Context) // 复制 Config 与 Statement，不影响使用方的实例
 	db.Config.CreateBatchSize = 0
 	db.Config.DisableNestedTransaction = false
+	db.Config.SkipDefaultTransaction = true
 	switch pool := db.Statement.ConnPool.(type) {
 	case *gorm.PreparedStmtDB:
 		setPool(db, pool.ConnPool)

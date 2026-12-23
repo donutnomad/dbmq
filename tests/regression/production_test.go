@@ -15,9 +15,12 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq"
+	"github.com/donutnomad/dbmq/internal/domain/manualassignment"
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/query"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
+	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
+	"github.com/donutnomad/dbmq/internal/repo/manualassignmentrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/types"
 	mysqldriver "github.com/go-sql-driver/mysql"
@@ -131,6 +134,66 @@ func TestSequencer_HostLostWhileAssigning(t *testing.T) {
 	for len(seqsOf(t, db, "t", 0)) < 6 {
 		_, err := messagerepo.New(db).AssignSeqs(ctx, 100)
 		require.NoError(t, err, "健康的实例无法编号")
+	}
+}
+
+// 单条写入执行后主机随即断电，不得留下未结束的事务：遗留的行锁会保留到 wait_timeout（默认 8 小时）。
+// Leader 清理心跳时断电，会使某个消费者的心跳无法写入，其消费组再也无法重新均衡。
+func TestSingleWrite_HostLostLeavesNoLock(t *testing.T) {
+	t.Parallel()
+	partition := types.PartitionInfo{Topic: "t"}
+	for name, c := range map[string]struct {
+		trigger string
+		write   func(ctx context.Context, db interfaces.DB) error
+	}{
+		"清理过期心跳": {"DELETE FROM `mq_consumer_heartbeats`", func(ctx context.Context, db interfaces.DB) error {
+			_, err := heartbeatrepo.New(db).DeleteExpired(ctx, time.Hour, 500)
+			return err
+		}},
+		"标记下线": {"UPDATE `mq_consumer_heartbeats`", func(ctx context.Context, db interfaces.DB) error {
+			return heartbeatrepo.New(db).MarkOffline(ctx, "g", "c")
+		}},
+		"删除进度": {"DELETE FROM `mq_consumer_group_progress`", func(ctx context.Context, db interfaces.DB) error {
+			return consumerprogressrepo.New(db).DeleteByGroup(ctx, "g")
+		}},
+		"添加手动规则": {"INSERT INTO `mq_manual_partition_assignments`", func(ctx context.Context, db interfaces.DB) error {
+			return manualassignmentrepo.New(db).Create(ctx, &manualassignment.Assignment{GroupID: "g", ConsumerIDPattern: "c", Topic: "t"})
+		}},
+		"创建 Topic": {"INSERT INTO `mq_topics`", func(ctx context.Context, db interfaces.DB) error {
+			return dbmq.NewAdminClient(db).CreateTopics(ctx, []dbmq.NewTopicRequest{{Name: "new", NumPartitions: 1}}).Results[0].Error
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", 1, nil)
+			heartbeats := heartbeatrepo.New(db)
+			require.NoError(t, heartbeats.Upsert(bg, "g", "c", []string{"t"}))
+			require.NoError(t, consumerprogressrepo.New(db).CommitOffset(bg, "g", 1, partition, 1))
+			cfg, err := mysqldriver.ParseDSN(os.Getenv(envMySQLDSN))
+			require.NoError(t, err)
+			addr, frozen := freezingProxy(t, cfg.Addr, c.trigger)
+			cfg.Addr, cfg.DBName, cfg.ParseTime = addr, dbName(t, db), true
+			cfg.InterpolateParams = true // 使语句随 trigger 一次发出
+			lost, err := gorm.Open(mysql.Open(cfg.FormatDSN()), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+			require.NoError(t, err)
+
+			ctx, cancel := context.WithCancel(bg)
+			defer cancel()
+			go func() { _ = c.write(ctx, interfaces.Plain(lost)) }()
+			select {
+			case <-frozen:
+			case <-time.After(10 * time.Second):
+				t.Fatal("未执行到该语句")
+			}
+			time.Sleep(time.Second) // 等待服务器执行完该语句
+			var open int64
+			require.NoError(t, db.Raw("SELECT COUNT(*) FROM information_schema.INNODB_TRX t JOIN information_schema.PROCESSLIST p ON p.ID = t.trx_mysql_thread_id WHERE p.DB = DATABASE()").Scan(&open).Error)
+			assert.Zero(t, open, "遗留了未结束的事务")
+			ctx, cancelUpsert := context.WithTimeout(bg, 5*time.Second)
+			defer cancelUpsert()
+			assert.NoError(t, heartbeats.Upsert(ctx, "g", "c", []string{"t"}), "心跳无法写入")
+		})
 	}
 }
 
