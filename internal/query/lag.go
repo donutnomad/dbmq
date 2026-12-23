@@ -156,6 +156,7 @@ func buildPartitionLagMetrics(topicName string, partition int, progress *consume
 	}
 	if !progress.UpdatedAt.IsZero() {
 		metrics.CurrentOffset = progress.LastConsumedSeq
+		metrics.LatestOffset = max(stats.LastSeq, progress.LastConsumedSeq) // 消息可能已全部清理
 		metrics.SubscriptionStartWatermark = progress.SubscriptionStartWatermark
 		metrics.UpdatedAt = progress.UpdatedAt.UnixMilli()
 	}

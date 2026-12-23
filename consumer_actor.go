@@ -66,6 +66,8 @@ type ConsumerActor struct {
 	waited time.Duration
 	// 此时间之前不再重置通知合并状态，见 resetMerge，访问约束同上
 	resetAfter time.Time
+	// 此时间之前每 unnumberedRecheck 检查一次新消息，见 expectWatch，访问约束同上
+	expectUntil time.Time
 
 	// 生命周期
 	stopCh          chan struct{}
@@ -669,6 +671,7 @@ func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResu
 	}
 	if fresh {
 		a.retried = 0
+		a.expectUntil = time.Time{}
 	}
 	return new(ConsumerMessages).FromDomainMessages(allMessages), fresh, nil
 }
@@ -796,6 +799,10 @@ const maxNotifiedFetchRetry = 500 * time.Millisecond
 // unnumberedRecheck 重试后新消息仍未编号时，再次检查的间隔。
 // 编号因 Leader 切换、磁盘卡顿等推迟时不会再有通知，等满 timeout 会使延迟远大于编号的耗时
 const unnumberedRecheck = time.Second
+
+// expectWatch 得知有新消息后，未取到之前持续检查的时长。
+// 通知只有一次，且早于编号；而 message.Repo.HasNew 只查最近的批次，编号之前若有大量其他批次写入，就查不到它了
+const expectWatch = 20 * time.Second
 
 // uncommittedWatch 收到事务中的消息的通知后，检查其是否已提交的时长。更晚提交的消息等满 timeout 才会被发现
 const uncommittedWatch = 5 * time.Second
@@ -1217,12 +1224,15 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 					return messages, nil
 				}
 				a.retried += time.Since(fetchStart)
-				maxWait = unnumberedRecheck
+				a.expectUntil = time.Now().Add(expectWatch)
 			} else if n, ok := a.notifier.(interface{ UncommittedNotifiedAt() time.Time }); ok {
 				// 消息在使用方的事务中写入，提交时不会再有通知，因此按递增的间隔检查一段时间
 				if since := time.Since(n.UncommittedNotifiedAt()); since < uncommittedWatch {
 					maxWait = max(since, 10*time.Millisecond)
 				}
+			}
+			if time.Now().Before(a.expectUntil) {
+				maxWait = min(maxWait, unnumberedRecheck)
 			}
 			// 重置失败后，后续通知可能一直被生产者合并掉，暂停期结束时须醒来重新重置，不能等满 timeout
 			if cooldown := time.Until(a.resetAfter); cooldown > 0 {
@@ -1248,7 +1258,9 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 			return nil, err
 		}
 		if a.notifier != nil && time.Since(waitStart) < wait {
-			a.retried = 0 // 收到通知说明有新消息，重新计算重试额度
+			// 收到通知说明有新消息，重新计算重试额度
+			a.retried = 0
+			a.expectUntil = time.Now().Add(expectWatch)
 		}
 	}
 }

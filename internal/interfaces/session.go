@@ -138,8 +138,8 @@ func (t *connTx) end(stmt string) error {
 		_, err = t.Conn.ExecContext(t.ctx, stmt)
 	}
 	discard := err != nil
-	if !discard && stmt != commitGuarded { // 事务已经结束，恢复失败不影响结果
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.ctx), 5*time.Second)
+	if !discard && stmt != commitGuarded { // 事务已经结束，恢复失败只需丢弃连接，不影响结果
+		ctx, cancel := context.WithTimeout(t.ctx, 5*time.Second)
 		defer cancel()
 		_, restoreErr := t.Conn.ExecContext(ctx, commitGuarded)
 		discard = restoreErr != nil

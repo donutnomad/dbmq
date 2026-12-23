@@ -54,40 +54,19 @@ func (q *consumerQueryMySQL) GetAllConsumerGroupsMetrics(ctx context.Context) ([
 	return metrics, err
 }
 
-// GetAllConsumerGroupsSummary 获取所有消费组摘要信息，不含分区明细。
-// Dashboard 会定时刷新它，因此只扫描积压部分，不统计整个批次表
+// GetAllConsumerGroupsSummary 获取所有消费组摘要信息，不含分区明细
 func (q *consumerQueryMySQL) GetAllConsumerGroupsSummary(ctx context.Context) ([]ConsumerGroupMetrics, error) {
+	lags, err := q.groupLags(ctx) // 可能需要等待其他请求的统计结果，因此不能在下面的事务中执行
+	if err != nil {
+		return nil, err
+	}
 	var metrics []ConsumerGroupMetrics
-	err := readSnapshot(ctx, q.db, func(tx *gorm.DB) error {
+	err = readSnapshot(ctx, q.db, func(tx *gorm.DB) error {
 		groups, err := loadGenerations(tx)
 		if err != nil || len(groups) == 0 {
 			return err
 		}
-		groupIDs := lo.Map(groups, func(g groupGeneration, _ int) string { return g.GroupID })
-		heartbeats, err := loadHeartbeats(tx, groupIDs)
-		if err != nil {
-			return err
-		}
-		// 有积压时需要扫描积压的批次，而每个打开的仪表板都会定时刷新，因此缓存结果
-		lags, err := q.lags.get(10, 5*time.Second, func() (map[string]int64, error) {
-			var progress []consumerprogressrepo.ProgressPO
-			if err := tx.Find(&progress).Error; err != nil {
-				return nil, err
-			}
-			progress, err := withMissing(tx, progress)
-			if err != nil {
-				return nil, err
-			}
-			counts, err := loadLagCounts(tx, progress, nil)
-			if err != nil {
-				return nil, err
-			}
-			lags := make(map[string]int64)
-			for i, p := range progress {
-				lags[strings.ToLower(p.GroupID)] += counts[i].LagCount
-			}
-			return lags, nil
-		})
+		heartbeats, err := loadHeartbeats(tx, lo.Map(groups, func(g groupGeneration, _ int) string { return g.GroupID }))
 		if err != nil {
 			return err
 		}
@@ -100,6 +79,33 @@ func (q *consumerQueryMySQL) GetAllConsumerGroupsSummary(ctx context.Context) ([
 		return nil
 	})
 	return metrics, err
+}
+
+// groupLags 返回各消费组的总积压，键为小写的消费组名。
+// 只扫描积压部分，不统计整个批次表；每个打开的仪表板都会定时刷新，因此缓存结果
+func (q *consumerQueryMySQL) groupLags(ctx context.Context) (map[string]int64, error) {
+	return q.lags.get(10, 5*time.Second, func() (map[string]int64, error) {
+		lags := make(map[string]int64)
+		err := readSnapshot(ctx, q.db, func(tx *gorm.DB) error {
+			var progress []consumerprogressrepo.ProgressPO
+			if err := tx.Find(&progress).Error; err != nil {
+				return err
+			}
+			progress, err := withMissing(tx, progress)
+			if err != nil {
+				return err
+			}
+			counts, err := loadLagCounts(tx, progress, nil)
+			if err != nil {
+				return err
+			}
+			for i, p := range progress {
+				lags[strings.ToLower(p.GroupID)] += counts[i].LagCount
+			}
+			return nil
+		})
+		return lags, err
+	})
 }
 
 // GetConsumerGroupsByTopic 获取消费指定 Topic 的消费组信息

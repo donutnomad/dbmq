@@ -19,6 +19,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
 	"github.com/donutnomad/dbmq/internal/types"
+	"github.com/samber/lo"
 	"gorm.io/gorm"
 )
 
@@ -248,14 +249,7 @@ func (r *mysqlRepo) FetchBatch(ctx context.Context, requests []message.FetchRequ
 			return nil, err
 		}
 		taken := takeWithin(pages, budget)
-		var ids []int64
-		for i, refs := range pages {
-			for _, ref := range refs[:taken[i]] {
-				ids = append(ids, ref.id)
-			}
-		}
-
-		found, err := r.findByIDs(ctx, ids)
+		found, err := r.findMessages(ctx, requests, lo.Map(pages, func(refs []messageRef, i int) []messageRef { return refs[:taken[i]] }))
 		if err != nil {
 			return nil, err
 		}
@@ -265,7 +259,7 @@ func (r *mysqlRepo) FetchBatch(ctx context.Context, requests []message.FetchRequ
 		for i, refs := range pages {
 			req, n := requests[i], 0
 			for _, ref := range refs[:taken[i]] {
-				if po := found[ref.id]; po != nil {
+				if po := found[i][ref.id]; po != nil {
 					m := ToDomain(po)
 					m.Seq = ref.seq
 					// 数据库按不区分大小写匹配 Topic；统一为请求的名称，保证确认时能对应到已分配的分区
@@ -377,7 +371,7 @@ func refsAfter(batches []BatchPO, req message.FetchRequest) []messageRef {
 
 // HasNew 只在最近的批次中查找未编号的批次。
 // 按 last_seq IS NULL 走索引的话，长事务期间会逐条扫过无法 purge 的旧条目（见 AssignSeqs）。
-// 提交得很晚、已不在此范围内的批次会漏判，只影响本次是否立即返回，编号后即可正常拉取。
+// 编号之前有大量其他批次写入时会漏判，由消费者在收到通知后持续检查来弥补，编号后即可正常拉取。
 func (r *mysqlRepo) HasNew(ctx context.Context, requests []message.FetchRequest) (bool, error) {
 	if len(requests) == 0 {
 		return false, nil
@@ -399,18 +393,45 @@ func (r *mysqlRepo) HasNew(ctx context.Context, requests []message.FetchRequest)
 	return found, err
 }
 
-func (r *mysqlRepo) findByIDs(ctx context.Context, ids []int64) (map[int64]*MessagePO, error) {
-	found := make(map[int64]*MessagePO, len(ids))
-	for chunk := range slices.Chunk(ids, idChunkSize) {
-		var messages []MessagePO
-		if err := r.db.WithContext(ctx).Where("`id` IN ?", chunk).Find(&messages).Error; err != nil {
-			return nil, err
+// findMessages 按 ID 读取各分区的消息，pages、返回值与 requests 一一对应。
+// 须限定 Topic 与分区：如果有人只清空了消息表，自增 ID 会从头开始，旧批次便会指向其他 Topic 的新消息
+func (r *mysqlRepo) findMessages(ctx context.Context, requests []message.FetchRequest, pages [][]messageRef) ([]map[int64]*MessagePO, error) {
+	type row struct {
+		Idx       int `gorm:"column:idx"`
+		MessagePO `gorm:"embedded"`
+	}
+	found := make([]map[int64]*MessagePO, len(requests))
+	var (
+		selects []string
+		args    []any
+		count   int
+	)
+	query := func() error {
+		if count == 0 {
+			return nil
 		}
-		for i := range messages {
-			found[messages[i].ID] = &messages[i]
+		var rows []row
+		err := r.db.WithContext(ctx).Raw(strings.Join(selects, " UNION ALL "), args...).Scan(&rows).Error
+		for i := range rows {
+			found[rows[i].Idx][rows[i].ID] = &rows[i].MessagePO
+		}
+		selects, args, count = nil, nil, 0
+		return err
+	}
+	for i, refs := range pages {
+		found[i] = make(map[int64]*MessagePO, len(refs))
+		for chunk := range slices.Chunk(refs, idChunkSize) {
+			ids := lo.Map(chunk, func(ref messageRef, _ int) int64 { return ref.id })
+			selects = append(selects, "(SELECT ? AS idx, m.* FROM "+MessagePO{}.TableName()+" m FORCE INDEX (PRIMARY) WHERE m.`id` IN ? AND m.`topic` = ? AND m.`partition` = ?)")
+			args = append(args, i, ids, requests[i].Topic, requests[i].Partition)
+			if count += len(ids); count >= idChunkSize || len(selects) >= fetchChunkSize {
+				if err := query(); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
-	return found, nil
+	return found, query()
 }
 
 func (r *mysqlRepo) GetLatestSeq(ctx context.Context, topic string, partition uint) (int64, error) {
@@ -448,7 +469,7 @@ func (r *mysqlRepo) GetLatestSeqs(ctx context.Context, partitions []types.Partit
 // 清理时连续遇到这么多页都没有过期批次即停止，避免每轮都扫描整个分区
 const maxUnexpiredPages = 10
 
-// DeleteExpired 按 seq 顺序删除早于 retentionDate 的整批消息，maxSeq 及之后的消息不会被删除。
+// DeleteExpired 按 seq 顺序删除早于 retentionDate 的整批消息，maxSeq 之后的消息不会被删除。
 // 未编号的批次尚未对消费者可见，不参与清理。
 //
 // created_at 来自生产者时钟，大量时间超前的批次可能挡在已过期的批次之前。
@@ -486,7 +507,7 @@ func (r *mysqlRepo) DeleteExpired(ctx context.Context, topic string, partition u
 		}
 		r.cleanupMu.Unlock()
 	}
-	if err := deleteBatches(ctx, r.db, expired); err != nil {
+	if err := deleteBatches(ctx, r.db, expired, "`topic` = ? AND `partition` = ?", topic, partition); err != nil {
 		return 0, err
 	}
 	var messages int64
@@ -514,7 +535,7 @@ func (r *mysqlRepo) findExpired(ctx context.Context, p types.PartitionInfo, afte
 		}
 		err := r.db.WithContext(ctx).
 			Raw("SELECT `id`, `first_id`, `last_id`, `last_seq`, `created_at` < ? AS expired FROM "+BatchPO{}.TableName()+" FORCE INDEX (`idx_consume`)"+
-				" WHERE `topic` = ? AND `partition` = ? AND `last_seq` > ? AND `last_seq` < ? ORDER BY `last_seq` ASC LIMIT ?",
+				" WHERE `topic` = ? AND `partition` = ? AND `last_seq` > ? AND `last_seq` <= ? ORDER BY `last_seq` ASC LIMIT ?",
 				retentionDate, p.Topic, p.Partition, after, maxSeq, limit).
 			Scan(&page).Error
 		if err != nil {
@@ -561,24 +582,35 @@ func DeleteTopicMessages(ctx context.Context, db interfaces.DB, topic string) er
 			messages += page[n].LastID - page[n].FirstID + 1
 			n++
 		}
-		if err := deleteBatches(ctx, db, page[:n]); err != nil {
+		if err := deleteBatches(ctx, db, page[:n], "`topic` = ?", topic); err != nil {
 			return err
 		}
 	}
 }
 
 // DeleteTopicRemainder 在事务 tx 中删除 DeleteTopicMessages 之后剩余的少量消息。
-// 须指定索引：有长事务时，刚删除的行尚未被 purge，仍计入优化器的估算，优化器会改为全表扫描，
-// 锁住其他 Topic 的行，使它们的发送停顿
+// 调用前须已在 tx 中取得 Topic 行的排他锁，此后提交的写入都会因 Topic 不存在而失败。
+//
+// 先用普通查询取出已提交的行，再按主键删除。直接按 Topic 删除会碰到正在等待上述锁的写入方尚未提交的行，与它们反复死锁，
+// 写入频繁时一直删不完；REPEATABLE READ 下还会锁住索引间隙，使其他 Topic 的发送停顿
 func DeleteTopicRemainder(tx *gorm.DB, topic string) error {
-	if err := tx.Exec("DELETE m FROM "+MessagePO{}.TableName()+" m FORCE INDEX (`idx_topic_created`) WHERE m.`topic` = ?", topic).Error; err != nil {
-		return err
+	for _, t := range []struct{ table, index string }{{MessagePO{}.TableName(), "idx_topic_created"}, {batchTable, "idx_consume"}} {
+		var ids []int64
+		if err := tx.Raw("SELECT `id` FROM "+t.table+" FORCE INDEX (`"+t.index+"`) WHERE `topic` = ?", topic).Scan(&ids).Error; err != nil {
+			return err
+		}
+		slices.Sort(ids)
+		for chunk := range slices.Chunk(ids, idChunkSize) {
+			if err := deleteByIDs(tx, t.table, chunk, "`topic` = ?", topic); err != nil {
+				return err
+			}
+		}
 	}
-	return tx.Exec("DELETE b FROM "+batchTable+" b FORCE INDEX (`idx_consume`) WHERE b.`topic` = ?", topic).Error
+	return nil
 }
 
-// deleteBatches 在同一事务中删除批次及其消息
-func deleteBatches(ctx context.Context, db interfaces.DB, batches []BatchPO) error {
+// deleteBatches 在同一事务中删除批次及其消息。owner 为它们所属的 Topic 与分区，不符合的不删除，原因见 findMessages
+func deleteBatches(ctx context.Context, db interfaces.DB, batches []BatchPO, owner string, args ...any) error {
 	if len(batches) == 0 {
 		return nil
 	}
@@ -591,12 +623,12 @@ func deleteBatches(ctx context.Context, db interfaces.DB, batches []BatchPO) err
 	}
 	deleteAll := func(tx *gorm.DB) error {
 		for chunk := range slices.Chunk(messageIDs, idChunkSize) {
-			if err := deleteByIDs(tx, MessagePO{}.TableName(), chunk); err != nil {
+			if err := deleteByIDs(tx, MessagePO{}.TableName(), chunk, owner, args...); err != nil {
 				return err
 			}
 		}
 		for chunk := range slices.Chunk(batchIDs, idChunkSize) {
-			if err := deleteByIDs(tx, batchTable, chunk); err != nil {
+			if err := deleteByIDs(tx, batchTable, chunk, owner, args...); err != nil {
 				return err
 			}
 		}
@@ -607,10 +639,10 @@ func deleteBatches(ctx context.Context, db interfaces.DB, batches []BatchPO) err
 	})
 }
 
-// deleteByIDs 按主键删除。不用 DELETE ... WHERE id IN (...)：删除的行占全表比例较大时，
+// deleteByIDs 按主键删除符合条件 where 的行。不用 DELETE ... WHERE id IN (...)：删除的行占全表比例较大时，
 // 优化器会改为全表扫描，被其他未提交的写入阻塞，等待期间又会阻塞编号，且 FORCE INDEX 无法避免
-func deleteByIDs(tx *gorm.DB, table string, ids []int64) error {
-	return tx.Exec("DELETE d FROM JSON_TABLE('[" + joinInts(ids) + "]', '$[*]' COLUMNS (`id` BIGINT PATH '$')) v STRAIGHT_JOIN " + table + " d ON d.`id` = v.`id`").Error
+func deleteByIDs(tx *gorm.DB, table string, ids []int64, where string, args ...any) error {
+	return tx.Exec("DELETE d FROM JSON_TABLE('["+joinInts(ids)+"]', '$[*]' COLUMNS (`id` BIGINT PATH '$')) v STRAIGHT_JOIN "+table+" d FORCE INDEX (PRIMARY) ON d.`id` = v.`id` WHERE "+where, args...).Error
 }
 
 // AssignSeqs 实现说明：

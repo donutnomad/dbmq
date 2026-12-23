@@ -244,7 +244,7 @@ func TestContext_HonoredWhenConnectionSilent(t *testing.T) {
 		"回滚": {"ROLLBACK", func(ctx context.Context, db *gorm.DB) error {
 			return interfaces.Plain(db).WithContext(ctx).Transaction(func(tx *gorm.DB) error { return errors.New("rollback") })
 		}},
-		"创建 Topic": {"count(*)", func(ctx context.Context, db *gorm.DB) error {
+		"创建 Topic": {"SELECT `topic_name` FROM `mq_topics`", func(ctx context.Context, db *gorm.DB) error {
 			return dbmq.NewAdminClient(db).CreateTopic(ctx, dbmq.NewTopicRequest{Name: "new", NumPartitions: 1})
 		}},
 	} {
@@ -280,6 +280,60 @@ func TestContext_HonoredWhenConnectionSilent(t *testing.T) {
 			}
 		})
 	}
+}
+
+// 事务结束后恢复会话设置时连接静默，也须按 ctx 的期限返回。
+func TestSnapshot_RestoreHonorsContext(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	faulty, fired := openFaulty(t, db, "autocommit = 1", false)
+	for range 2 {
+		ctx, cancel := context.WithTimeout(bg, time.Second)
+		start := time.Now()
+		_, err := query.NewConsumerQuery(interfaces.Plain(faulty)).GetConsumerGroupMetrics(ctx, "g")
+		cancel()
+		require.NoError(t, err, "查询已经完成；静默的连接不得留在连接池中")
+		assert.Less(t, time.Since(start), 3*time.Second)
+	}
+	select {
+	case <-fired:
+	default:
+		t.Fatal("未执行到该语句")
+	}
+}
+
+// 多个仪表板同时刷新时，只有一个请求统计积压，其余等待其结果。统计耗时较长时，等待者不得报错，也不得一直占用数据库连接。
+func TestAPI_SummaryWaitsForSlowLag(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	send(t, newProducer(t, db), "t", 3)
+	assignAll(t, db)
+	generation, err := consumergrouprepo.New(db).IncrementAndUpdateAssignments(bg, "g", nil)
+	require.NoError(t, err)
+	require.NoError(t, consumerprogressrepo.New(db).CommitOffset(bg, "g", generation, types.PartitionInfo{Topic: "t"}, 0))
+
+	require.NoError(t, db.Connection(func(conn *gorm.DB) error { // 使统计等待 17 秒
+		require.NoError(t, conn.Exec("LOCK TABLES mq_message_batches WRITE").Error)
+		defer conn.Exec("UNLOCK TABLES")
+		q := query.NewConsumerQuery(interfaces.Plain(db))
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		for range 5 {
+			wg.Go(func() {
+				summary, err := q.GetAllConsumerGroupsSummary(bg)
+				if assert.NoError(t, err) && assert.Len(t, summary, 1) {
+					assert.EqualValues(t, 3, summary[0].Lag)
+				}
+			})
+		}
+		time.Sleep(time.Second)
+		other := openDB(t, dbName(t, db))
+		defer closeDB(other)
+		assert.LessOrEqual(t, openTransactions(t, other), int64(1))
+		time.Sleep(16 * time.Second)
+		return conn.Exec("UNLOCK TABLES").Error
+	}))
 }
 
 // 只读快照中途主机断电时，遗留的快照会使整个数据库停止 purge，须很快释放。
@@ -529,6 +583,37 @@ func TestCleanup_NotBlockedByAheadClock(t *testing.T) {
 	}
 	assert.EqualValues(t, 255, total)
 	assert.Len(t, seqsOf(t, db, "t", 0), 45, "未过期的消息不得删除")
+}
+
+// 仅尾部空格、重音或表情不同的 Topic 名，数据库视为相同，分区分配却视为不同：不得发送成功而无人消费。
+func TestAdmin_TopicNamesEqualInDatabase(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	require.NoError(t, db.Exec("ALTER TABLE mq_topics MODIFY topic_name varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL").Error)
+	admin := dbmq.NewAdminClient(db)
+	create := func(name string) error {
+		return admin.CreateTopicIfNotExist(bg, dbmq.NewTopicRequest{Name: name, NumPartitions: 1})
+	}
+	var (
+		invalid *dbmq.ErrInvalidTopic
+		unknown *dbmq.ErrUnknownTopicOrPartition
+	)
+	require.ErrorAs(t, create("orders "), &invalid)
+	require.NoError(t, db.Exec("INSERT INTO mq_topics (topic_name, partition_count, configs, created_at) VALUES ('orders ', 1, '{}', NOW())").Error)
+	require.NoError(t, create("café"))
+	require.NoError(t, create("a😀"))
+	for _, name := range []string{"orders", "cafe", "a🎉"} {
+		assert.ErrorAs(t, create(name), &invalid, name)
+		_, err := newProducer(t, db).Send(bg, dbmq.ProducerMessage{Topic: name, Value: []byte("1")})
+		assert.ErrorAs(t, err, &unknown, name)
+		assert.ErrorAs(t, admin.DeleteTopics(bg, []string{name}), &unknown, name)
+	}
+	assert.EqualValues(t, 3, countRows(t, db, "mq_topics"))
+	for _, name := range []string{"orders ", "café", "CAFÉ", "a😀"} {
+		assert.NoError(t, create(name), name)
+		send(t, newProducer(t, db), name, 1)
+	}
+	assert.NoError(t, admin.DeleteTopics(bg, []string{"orders ", "CAFÉ", "a😀"}))
 }
 
 // 删除 Topic 期间，其他 Topic 的写入不得被阻塞；删除后不得残留。

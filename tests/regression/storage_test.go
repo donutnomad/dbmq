@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq"
+	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/types"
@@ -49,6 +50,44 @@ func TestRetention_HugeValues(t *testing.T) {
 	assert.ErrorContains(t, err, "compact", "未实现的清理策略须报错，而不是按时间删除")
 }
 
+// 清空消息表后自增 ID 从头开始。如果批次表没有一起清空，旧批次会指向其他 Topic 的新消息：不得误投、误删。
+func TestTruncate_MessagesOnly(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	repo := messagerepo.New(db)
+	p := newProducer(t, db)
+	createTopic(t, db, "a", 1, nil)
+	createTopic(t, db, "b", 2, nil)
+	send(t, p, "a", 30)
+	assignAll(t, db)
+	require.NoError(t, db.Exec("TRUNCATE TABLE mq_messages").Error)
+	send(t, p, "b", 30)
+	assignAll(t, db)
+
+	got, err := repo.FetchBatch(bg, []message.FetchRequest{{Topic: "a", Limit: 100}, {Topic: "b", Limit: 100}, {Topic: "b", Partition: 1, Limit: 100}})
+	require.NoError(t, err)
+	assert.Len(t, got, 30)
+	for _, m := range got {
+		assert.Equal(t, "b", m.Topic)
+	}
+	n, err := repo.DeleteExpired(bg, "a", 0, math.MaxInt64, time.Now().Add(time.Hour), 1000)
+	require.NoError(t, err)
+	assert.EqualValues(t, 30, n)
+	assert.EqualValues(t, 30, messagesIn(t, db, "b", 0)+messagesIn(t, db, "b", 1))
+
+	// 两张表一起清空后，已有的消费位置仍然有效
+	latest, err := repo.GetLatestSeq(bg, "b", 0)
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("TRUNCATE TABLE mq_messages").Error)
+	require.NoError(t, db.Exec("TRUNCATE TABLE mq_message_batches").Error)
+	send(t, p, "b", 30)
+	assignAll(t, db)
+	got, err = repo.Fetch(bg, "b", 0, latest, 100)
+	require.NoError(t, err)
+	assert.EqualValues(t, messagesIn(t, db, "b", 0), len(got))
+	assert.NotEmpty(t, got)
+}
+
 // 清理的低水位线只由在线且订阅了该 Topic 的消费组决定，尚无进度的按未消费计。
 func TestCleanup_WatermarkBySubscription(t *testing.T) {
 	t.Parallel()
@@ -70,7 +109,7 @@ func TestCleanup_WatermarkBySubscription(t *testing.T) {
 	require.NoError(t, progress.CommitOffset(bg, "g", 1, types.PartitionInfo{Topic: "left"}, -1))
 
 	require.NoError(t, newCoordinator(db).CleanupExpiredMessages(bg))
-	assert.LessOrEqual(t, messagesIn(t, db, "Never", 0), int64(1), "已消费的须清理")
+	assert.Zero(t, messagesIn(t, db, "Never", 0), "已消费的须清理，包括最后一批")
 	assert.EqualValues(t, 5, messagesIn(t, db, "Never", 1), "订阅者尚未消费的不得清理")
 	assert.Zero(t, messagesIn(t, db, "left", 0), "已不订阅的消费组不得阻止清理")
 	assert.Zero(t, messagesIn(t, db, "alone", 0))

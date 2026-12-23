@@ -50,7 +50,7 @@ type ConsumerQuery interface {
 type consumerQueryMySQL struct {
 	db interfaces.DB
 
-	lags cached[map[string]int64] // 各消费组的总积压，键为小写的消费组名，见 GetAllConsumerGroupsSummary
+	lags cached[map[string]int64] // 各消费组的总积压，键为小写的消费组名，见 groupLags
 }
 
 // detachedProgressSQL 列出孤立残留进度行（progress.group_id 在 mq_consumer_group_generations 中已不存在）。

@@ -6,14 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/db/migration"
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
+	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
+	"github.com/samber/lo"
 	"gorm.io/gorm"
 )
 
@@ -153,19 +156,24 @@ func (ac *AdminClient) DescribeTopics(ctx context.Context, topicNames []string) 
 	return result, nil
 }
 
-// DeleteTopics 删除Topic
+// DeleteTopics 删除Topic及其消息
 // 模仿Kafka AdminClient.DeleteTopics
+//
+// 在线且仍订阅该 Topic 的消费组会保留消费进度：之后以相同名称重建时，它们从重建后的第一条消息开始消费；
+// 若一并删除，latest 策略的消费组会跳过重建后、下次重新均衡之前的消息。其他消费组的进度随 Topic 删除。
+//
+// 不要用已开启事务的 DB 调用：会残留事务开始之后写入的消息
 func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) error {
 	if len(topicNames) == 0 {
 		return nil
 	}
 
 	for _, topicName := range topicNames {
-		var n int64
-		if err := ac.db.WithContext(ctx).Model(&topicrepo.TopicPO{}).Where("topic_name = ?", topicName).Count(&n).Error; err != nil {
+		found, err := topicrepo.New(ac.db).FindByNames(ctx, []string{topicName})
+		if err != nil {
 			return fmt.Errorf("failed to find topic %s: %w", topicName, err)
 		}
-		if n == 0 {
+		if len(found) == 0 {
 			return &ErrUnknownTopicOrPartition{Topic: topicName}
 		}
 	}
@@ -186,14 +194,24 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 				return fmt.Errorf("failed to lock topic %s: %w", topicName, err)
 			}
 		}
+		var online []heartbeatrepo.HeartbeatPO
+		if err := tx.Where("`offline` = FALSE").Select("group_id", "subscribed_topics").Find(&online).Error; err != nil {
+			return fmt.Errorf("failed to find subscribers: %w", err)
+		}
 		for _, topicName := range topicNames {
 			// 1. 删除上一步之后新写入的消息
 			if err := messagerepo.DeleteTopicRemainder(tx, topicName); err != nil {
 				return fmt.Errorf("failed to delete messages for topic %s: %w", topicName, err)
 			}
 
-			// 2. 删除消费组偏移量。topic 没有索引，sql_safe_updates 会拒绝执行
-			if err := tx.Exec("DELETE /*+ SET_VAR(sql_safe_updates = 0) */ FROM "+consumerprogressrepo.ProgressPO{}.TableName()+" WHERE topic = ?", topicName).Error; err != nil {
+			// 2. 删除消费组偏移量，在线且仍订阅的除外。topic 没有索引，sql_safe_updates 会拒绝执行
+			stmt, args := "DELETE /*+ SET_VAR(sql_safe_updates = 0) */ FROM "+consumerprogressrepo.ProgressPO{}.TableName()+" WHERE topic = ?", []any{topicName}
+			if subscribers := lo.FilterMap(online, func(m heartbeatrepo.HeartbeatPO, _ int) (string, bool) {
+				return m.GroupID, slices.ContainsFunc(m.SubscribedTopics, func(name string) bool { return strings.EqualFold(name, topicName) })
+			}); len(subscribers) > 0 {
+				stmt, args = stmt+" AND group_id NOT IN ?", append(args, lo.Uniq(subscribers))
+			}
+			if err := tx.Exec(stmt, args...).Error; err != nil {
 				return fmt.Errorf("failed to delete offsets for topic %s: %w", topicName, err)
 			}
 
@@ -242,15 +260,20 @@ func (ac *AdminClient) validateTopicRequest(ctx context.Context, req NewTopicReq
 	}
 
 	// 检查Topic是否已存在
-	var count int64
-	err := ac.db.WithContext(ctx).Model(&topicrepo.TopicPO{}).Where("topic_name = ?", req.Name).Count(&count).Error
+	var existing []string
+	err := ac.db.WithContext(ctx).Model(&topicrepo.TopicPO{}).Where("topic_name = ?", req.Name).Pluck("topic_name", &existing).Error
 	if err != nil {
 		return fmt.Errorf("failed to check topic existence: %w", err)
 	}
-	if count > 0 {
+	if len(existing) > 0 {
+		if !strings.EqualFold(existing[0], req.Name) { // 见 topicrepo.FindByNames
+			return &ErrInvalidTopic{fmt.Sprintf("topic name %q conflicts with existing topic %q: the database treats them as equal", req.Name, existing[0])}
+		}
 		return &ErrTopicAlreadyExists{TopicName: req.Name}
 	}
-
+	if strings.TrimSpace(req.Name) != req.Name {
+		return &ErrInvalidTopic{fmt.Sprintf("topic name %q must not start or end with spaces", req.Name)}
+	}
 	return nil
 }
 

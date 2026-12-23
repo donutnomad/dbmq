@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -60,6 +61,44 @@ func wokenByNotification(t *testing.T, c *dbmq.Consumer, p *dbmq.Producer, topic
 }
 
 // 数据库匹配 Topic 时不区分大小写，生产者、消费者的写法与创建时不同也须能实时唤醒；发送结果保留调用方的写法。
+// 通知早于编号。编号推迟期间如果有大量其他消息写入，编号后消费者仍须很快收到，而不是等满 timeout。
+func TestNotification_NumberingDelayed(t *testing.T) {
+	t.Parallel()
+	addr := os.Getenv(envRedisAddr)
+	if addr == "" {
+		t.Skipf("%s 未设置", envRedisAddr)
+	}
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	createTopic(t, db, "busy", 1200, nil)
+	c, p := startNotified(t, db, redis.NewClient(&redis.Options{Addr: addr}), "t")
+	waitReady(t, c)
+	others := make([]dbmq.ProducerMessage, 5000) // 几乎每个分区都有消息，每个分区一批
+	for i := range others {
+		others[i] = dbmq.ProducerMessage{Topic: "busy", Value: []byte("1")}
+	}
+
+	tx := db.Begin()
+	require.NoError(t, tx.Error)
+	assert.NoError(t, tx.Exec("SELECT * FROM mq_message_sequence FOR UPDATE").Error)
+	var numbering sync.WaitGroup
+	defer numbering.Wait()
+	numbering.Go(func() {
+		defer tx.Rollback()
+		time.Sleep(500 * time.Millisecond)
+		_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
+		assert.NoError(t, err)
+		_, err = newProducer(t, db).SendBatch(bg, others...)
+		assert.NoError(t, err)
+		time.Sleep(2 * time.Second)
+	})
+	start := time.Now()
+	ms, err := c.Poll(bg, 15*time.Second)
+	require.NoError(t, err)
+	require.Len(t, ms, 1)
+	assert.Less(t, time.Since(start), 9*time.Second)
+}
+
 func TestNotification_TopicCase(t *testing.T) {
 	t.Parallel()
 	redisVariants(t, func(t *testing.T, db *gorm.DB, topic string, rdb redis.UniversalClient) {

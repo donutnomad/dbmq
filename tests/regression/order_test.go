@@ -19,6 +19,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	mysqldriver "github.com/go-sql-driver/mysql"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -291,6 +292,67 @@ func TestAdmin_DeleteTopicWhileSending(t *testing.T) {
 			}
 			stop()
 			senders.Wait()
+		})
+	}
+}
+
+// 写入方插入消息之后、登记批次之前尚未持有 Topic 的锁。删除 Topic 不得等待这些未提交的消息，也不得阻塞其他 Topic 的发送：
+// 否则会与写入方反复死锁，写入频繁时一直删不完。
+func TestAdmin_DeleteTopicIgnoresUncommitted(t *testing.T) {
+	t.Parallel()
+	for _, isolation := range []string{"READ-COMMITTED", "REPEATABLE-READ"} {
+		t.Run(isolation, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			session := openDB(t, dbName(t, db), "transaction_isolation", "'"+isolation+"'")
+			defer closeDB(session)
+			createTopic(t, db, "t", 1, nil)
+			createTopic(t, db, "u", 1, nil)
+			send(t, newProducer(t, db), "t", 3)
+
+			writer := session.Begin()
+			require.NoError(t, writer.Error)
+			defer writer.Rollback()
+			require.NoError(t, writer.Exec("INSERT INTO mq_messages (topic, `partition`, message_key, headers, payload) VALUES ('t', 0, '', '{}', '1')").Error)
+
+			ctx, cancel := context.WithTimeout(bg, 10*time.Second)
+			defer cancel()
+			require.NoError(t, dbmq.NewAdminClient(session).DeleteTopics(ctx, []string{"t"}))
+			_, err := newProducer(t, session).Send(ctx, dbmq.ProducerMessage{Topic: "u", Value: []byte("1")})
+			require.NoError(t, err)
+			assert.Zero(t, messagesIn(t, db, "t", 0))
+			assert.EqualValues(t, 1, countRows(t, db, "mq_message_batches"))
+		})
+	}
+}
+
+// 在线的 latest 消费组不得因 Topic 删除后重建而跳过消息，包括以不同大小写重建。
+func TestAdmin_RecreateTopicKeepsPosition(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"t", "T"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			startCoordinator(t, db)
+			createTopic(t, db, name, 1, nil)
+			cfg := dbmq.ConsumerConfig{DB: db, GroupID: "g", ClientID: "c", ConsumeStrategy: dbmq.ConsumeFromLatest}
+			c := startConsumer(t, cfg, "t")
+			waitReady(t, c)
+			send(t, newProducer(t, db), "t", 3)
+			got := pollBatch(t, c, 3)
+			require.Len(t, got, 3)
+			c.Acknowledge(got...)
+			require.NoError(t, c.CommitSync(bg))
+
+			admin := dbmq.NewAdminClient(db)
+			require.NoError(t, admin.DeleteTopics(bg, []string{"t"}))
+			createTopic(t, db, "t", 1, nil)
+			c.Close()
+			want := send(t, newProducer(t, db), "t", 5)
+			c = startConsumer(t, cfg, "t")
+			waitReady(t, c)
+			got = pollBatch(t, c, 5)
+			assert.Equal(t, want, lo.Map(got, func(m dbmq.ConsumerMessage, _ int) int64 { return m.ID }))
 		})
 	}
 }

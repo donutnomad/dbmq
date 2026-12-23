@@ -3,6 +3,8 @@ package topicrepo
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 
 	"github.com/donutnomad/dbmq/internal/domain/topic"
 	"github.com/donutnomad/dbmq/internal/interfaces"
@@ -54,6 +56,11 @@ func (r *mysqlRepo) FindByNames(ctx context.Context, topicNames []string) ([]*to
 	if err != nil {
 		return nil, err
 	}
+	// 数据库的排序规则还会忽略尾部空格、重音，并视不同的表情为相同，而分区分配只忽略大小写。
+	// 名称以这种方式对应的 Topic 视为不存在：否则发送成功，消息却没有消费者
+	topics = slices.DeleteFunc(topics, func(t TopicPO) bool {
+		return !slices.ContainsFunc(topicNames, func(name string) bool { return strings.EqualFold(name, t.TopicName) })
+	})
 	return ToDomainSlice(topics), nil
 }
 

@@ -188,6 +188,10 @@ internal/query/
 - 生产者只接受空消息体或合法 JSON（保证可以回滚到旧版）
 - 在 SQL 中使用 JSON 函数需先转换字符集并排除空消息体：`JSON_EXTRACT(CONVERT(payload USING utf8mb4), '$.x')`
 
+**清空消息**
+- 须停止所有服务，并同时清空 `mq_messages` 和 `mq_message_batches`，不要清空 `mq_message_sequence`。只清空消息表时，自增 ID 从头开始，旧批次会指向新消息：同一分区的新消息会重复投递，也可能随旧批次提前清理（拉取与清理会核对 Topic 和分区，不会影响到其他分区）
+- 只清空个别 Topic 时，用 `AdminClient.DeleteTopics` 删除后重建，在线消费组的消费位置仍然有效
+
 **修改 Topic**
 - 分区数创建后不能修改；只能通过 SQL 修改 `mq_topics` 的 `configs`，如将保留时间改为 1 天（单位毫秒）：`UPDATE mq_topics SET configs = JSON_SET(configs, '$.retention_ms', 86400000) WHERE topic_name = 'x'`
 - 保留时间无法识别（如 `"7d"`）时不清理该 Topic 的消息，并每次清理都记录错误；键名写错则等同于未配置，按 `DefaultRetentionAge` 清理
@@ -294,7 +298,7 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 - 单次拉取的消息体总量不超过 8MB（至少一条），超时后减半、成功后逐步恢复，否则大消息积压或网络慢时，每次拉取都会超时，消费永久停住
 - 各分区的位置用 `UNION ALL` 合并查询：扫描行数与逐个查询相同，服务端耗时更少。**不要改回逐分区查询**：往返次数随分区数增长，网络延迟高时同样会一直超时
 - 因此处理完一批就提交，延迟最低；定时提交时，新消息的延迟约为提交间隔
-- 新消息可能尚未编号，因此会短暂重试；仍未编号时每秒检查一次，直到等满 `timeout`
+- 新消息可能尚未编号，因此会短暂重试；仍未取到时每秒检查一次，最近一次得知有新消息（收到通知或查到未编号的批次）20 秒后停止。**不能只依赖 `HasNew`**：它只查最近的批次，而通知只有一次
 
 ### 重新均衡安全协议
 1. 协调器递增`generation_id`隔离旧代消费者
@@ -366,9 +370,12 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 - 版本 >= 8.0
 - 隔离级别为 READ COMMITTED 或 REPEATABLE READ；READ UNCOMMITTED 会漏读消息，消费者与编号器会拒绝工作
 - `binlog_format` 为 ROW 或 MIXED；会话的 `autocommit` 不能关闭
+- 所有服务 DSN 的 `charset` 使用 `utf8mb4`：使用 `utf8` 的消费者收到的 Key 和 Header 中，表情会变成 `?`
 - 所有服务 DSN 的 `loc` 必须一致，并与会话 `time_zone` 相符：不一致时，刚发送的消息可能被当作过期清理，监控页显示的时间也不正确
 - 会话 `time_zone`（包括取自主机的 SYSTEM）使用 UTC 或没有夏令时的时区：夏令时结束、时钟回拨的那一小时内，心跳与选主锁的过期判断最多晚 1 小时，已崩溃的消费者仍会分到分区，崩溃的 Leader 无人接管
 - 使用方必须设置连接池的 `SetMaxIdleConns`，建议与 `SetMaxOpenConns` 相同。Go 默认只保留 2 个空闲连接，并发高时会不断新建连接，耗尽本机端口后报 `can't assign requested address`，发送与消费随之停顿
+- 会话的 `completion_type` 保持默认值：设为 CHAIN 时，提交后连接仍处于新事务的快照中，消费者会一直看不到新消息
+- 消费者正在接收大批消息时主机断电，该语句会占用消息表约 1 分钟（`net_write_timeout`），期间执行 DDL 会使收发排队；可在 DSN 中加 `net_write_timeout=15` 缩短
 - 需要调优`innodb_buffer_pool_size`等参数
 - 建议启用慢查询日志监控
 

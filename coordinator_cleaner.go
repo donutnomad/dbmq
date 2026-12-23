@@ -106,7 +106,7 @@ func (c *cleanerTask) cleanMessages(ctx context.Context, log *slog.Logger) (dele
 }
 
 type cleanLimit struct {
-	maxSeq    int64 // 只清理 seq 小于它的消息
+	maxSeq    int64 // 只清理 seq 不大于它的消息
 	retention time.Duration
 }
 
@@ -118,7 +118,7 @@ func (c *cleanerTask) cleanLimits(ctx context.Context) (map[types.PartitionInfo]
 	if err != nil {
 		return nil, nil, err
 	}
-	// 有消费进度的分区只清理低水位线以下的消息；没有任何消费组的分区仅按时间清理
+	// 有消费进度的分区只清理低水位线及以下的消息；没有任何消费组的分区仅按时间清理
 	watermarks, err := c.progressRepo.GetLowWatermarks(ctx, topics)
 	if err != nil {
 		return nil, nil, err

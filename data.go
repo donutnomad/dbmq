@@ -110,7 +110,7 @@ func (s ConsumeStrategy) String() string {
 type ConsumerConfig struct {
 	DB                        repo.DB               // 数据库连接，用于消息拉取和偏移量提交
 	Redis                     redis.UniversalClient // Redis连接，用于实时通知（可选）
-	GroupID                   string                // 消费组ID，同一消费组内的消费者共同消费Topic
+	GroupID                   string                // 消费组ID，同一消费组内的消费者共同消费Topic。各组的名称不能只有大小写、重音、尾部空格或表情不同：数据库会视为同一个
 	ClientID                  string                // 用户自定义的稳定标识，组内必须唯一：相同的 ClientID 会被视为同一个消费者，各自消费全部分区。为空则自动生成
 	NotificationEnabled       bool                  // 是否启用Redis实时通知优化
 	HeartbeatInterval         time.Duration         // 心跳间隔，用于向协调器报告存活状态

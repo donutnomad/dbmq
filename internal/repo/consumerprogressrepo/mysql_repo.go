@@ -13,6 +13,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/types"
+	"github.com/samber/lo"
 	"gorm.io/gorm"
 )
 
@@ -50,6 +51,12 @@ func (r *mysqlRepo) GetCommittedOffsets(ctx context.Context, groupID string, par
 
 	if err != nil {
 		return nil, err
+	}
+	// 数据库比较 Topic 时不区分大小写；统一为请求的名称，否则调用方会当作没有进度
+	for i := range progressRecords {
+		if p, ok := lo.Find(partitions, func(p types.PartitionInfo) bool { return strings.EqualFold(p.Topic, progressRecords[i].Topic) }); ok {
+			progressRecords[i].Topic = p.Topic
+		}
 	}
 	return ToDomainSlice(progressRecords), nil
 }
