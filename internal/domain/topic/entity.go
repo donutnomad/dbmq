@@ -44,5 +44,5 @@ func duration(n float64, unit time.Duration) time.Duration {
 	if n < 0 || n >= float64(math.MaxInt64)/float64(unit) {
 		return math.MaxInt64
 	}
-	return time.Duration(n) * unit
+	return time.Duration(n * float64(unit)) // 先乘后取整：配置可能是小数，如 0.5 小时
 }

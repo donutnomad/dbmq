@@ -549,6 +549,13 @@ func TestIntegration_MessageCleanup(t *testing.T) {
 		newMsgIDs = append(newMsgIDs, result.Offset)
 	}
 
+	// 在线消费组尚未消费的消息不会被清理，因此先等过期消息清理完再启动消费者
+	require.Eventually(t, func() bool {
+		var n int64
+		err := dbClient.Model(&messagerepo.MessagePO{}).Where("id IN ?", oldMsgIDs).Count(&n).Error
+		return err == nil && n == 0
+	}, 10*time.Second, 50*time.Millisecond)
+
 	// 5. Create a consumer and consume the remaining messages.
 	consumer, err := NewConsumer(ConsumerConfig{
 		DB:              dbClient,

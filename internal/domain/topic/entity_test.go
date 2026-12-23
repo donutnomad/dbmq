@@ -17,6 +17,7 @@ func TestRetention(t *testing.T) {
 		"未配置":      {nil, fallback},
 		"毫秒":       {map[string]any{"retention_ms": 1500.0}, 1500 * time.Millisecond},
 		"小时":       {map[string]any{"retention_hours": 720.0}, 720 * time.Hour},
+		"小数":       {map[string]any{"retention_hours": 0.5}, 30 * time.Minute},
 		"毫秒优先":     {map[string]any{"retention_ms": 1000.0, "retention_hours": 1.0}, time.Second},
 		"零视为未配置":   {map[string]any{"retention_ms": 0.0, "retention_hours": 0.0}, fallback},
 		"负数为永久保留":  {map[string]any{"retention_ms": -1.0}, math.MaxInt64},

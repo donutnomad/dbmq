@@ -27,6 +27,8 @@ const (
 	batchChunkSize  = 500  // 单条 INSERT 的批次数
 	idChunkSize     = 1000 // 单条 SQL 中 IN 列表的 ID 数
 	fetchChunkSize  = 100  // 单条 SQL 中查询的分区数
+
+	rollbackTimeout = 5 * time.Second
 )
 
 type mysqlRepo struct {
@@ -72,7 +74,7 @@ func (r *mysqlRepo) CreateBatch(ctx context.Context, messages []*message.Message
 		po.Fix()
 	}
 
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := atomically(ctx, r.db, func(tx *gorm.DB) error {
 		for chunk := range slices.Chunk(pos, insertChunkSize) {
 			if err := tx.Create(chunk).Error; err != nil {
 				return err
@@ -102,6 +104,34 @@ func (r *mysqlRepo) CreateBatch(ctx context.Context, messages []*message.Message
 		ordered[i].ID = po.ID
 	}
 	return nil
+}
+
+// atomically 在事务中执行 write，失败时撤销其全部写入；db 已在使用方的事务中时使用保存点。
+//
+// 不用 gorm 的嵌套事务：它用同一个 ctx 回滚到保存点，ctx 已到期时语句不会发出，且不报错。
+// 使用方随后提交的话，会留下没有批次的消息，永远不会被消费和清理。
+func atomically(ctx context.Context, db interfaces.DB, write func(tx *gorm.DB) error) (err error) {
+	tx := db.WithContext(ctx)
+	if _, inTx := tx.Statement.ConnPool.(gorm.TxCommitter); !inTx {
+		return tx.Transaction(write)
+	}
+	const savepoint = "dbmq_send"
+	if err := tx.SavePoint(savepoint).Error; err != nil {
+		return err
+	}
+	done := false
+	defer func() {
+		if done && err == nil {
+			return
+		}
+		// 忽略错误：保存点不存在说明整个事务已因死锁回滚；连接已断开（执行超时时驱动会断开）时事务也会回滚，均不会残留
+		undo, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+		defer cancel()
+		_ = tx.WithContext(undo).RollbackTo(savepoint).Error
+	}()
+	err = write(tx)
+	done = true
+	return err
 }
 
 // insertBatches 按自增步长推算已写入消息的 ID 并写入批次。步长不符或 Topic 无效时返回 false
@@ -523,12 +553,12 @@ func deleteBatches(ctx context.Context, db interfaces.DB, batches []BatchPO) err
 	}
 	deleteAll := func(tx *gorm.DB) error {
 		for chunk := range slices.Chunk(messageIDs, idChunkSize) {
-			if err := tx.Where("`id` IN ?", chunk).Delete(&MessagePO{}).Error; err != nil {
+			if err := deleteByIDs(tx, MessagePO{}.TableName(), chunk); err != nil {
 				return err
 			}
 		}
 		for chunk := range slices.Chunk(batchIDs, idChunkSize) {
-			if err := tx.Where("`id` IN ?", chunk).Delete(&BatchPO{}).Error; err != nil {
+			if err := deleteByIDs(tx, batchTable, chunk); err != nil {
 				return err
 			}
 		}
@@ -537,6 +567,12 @@ func deleteBatches(ctx context.Context, db interfaces.DB, batches []BatchPO) err
 	return interfaces.RetryDeadlock(func() error {
 		return interfaces.Guarded(db).WithContext(ctx).Transaction(deleteAll)
 	})
+}
+
+// deleteByIDs 按主键删除。不用 DELETE ... WHERE id IN (...)：删除的行占全表比例较大时，
+// 优化器会改为全表扫描，被其他未提交的写入阻塞，等待期间又会阻塞编号，且 FORCE INDEX 无法避免
+func deleteByIDs(tx *gorm.DB, table string, ids []int64) error {
+	return tx.Exec("DELETE d FROM JSON_TABLE('[" + joinInts(ids) + "]', '$[*]' COLUMNS (`id` BIGINT PATH '$')) v STRAIGHT_JOIN " + table + " d ON d.`id` = v.`id`").Error
 }
 
 // AssignSeqs 实现说明：
@@ -597,7 +633,8 @@ func (r *mysqlRepo) assignPending(ctx context.Context, limit int) (n int, elapse
 		if err != nil || len(batches) == 0 {
 			return 0, elapsed, err
 		}
-		result := db.Exec(assignSeqsSQL(batches, counter, max(counter, now)))
+		stmt, _ := assignSeqsSQL(batches, counter, max(counter, now))
+		result := db.Exec(stmt)
 		if result.Error != nil {
 			return 0, elapsed, result.Error
 		}
@@ -609,75 +646,130 @@ func (r *mysqlRepo) assignPending(ctx context.Context, limit int) (n int, elapse
 	return 0, elapsed, nil
 }
 
+const lagPageSize = 10_000 // assignPurgeLagging 每轮处理的候选数
+
 // assignPurgeLagging 在 purge 滞后时为待编号批次编号。
 //
 // 先以 READ UNCOMMITTED 查出候选 ID：该隔离级别直接跳过标记删除的条目，不回表判断可见性。
-// 候选可能含未提交的批次，再以 SKIP LOCKED 按主键读取，其写入者仍持有行锁，会被跳过。
+// 候选可能含未提交的批次，再用一次快照读按主键取出其中已提交的，之后与 assignPending 相同。
 //
-// 先提交的必须先编号，否则同一生产者的消息会乱序，为此：
-//   - 只处理 ID 不大于 maxID 的批次：maxID 在查询候选之前读取，若批次 B 不大于 maxID，
-//     则在 B 写入之前已提交的批次必然也在候选之中；
-//   - 查询候选期间必须持有计数行的锁：其他实例正在编号的批次不会出现在候选中，若它随后回滚，
-//     就会给更晚提交的批次先编号。因此这里使用多语句事务，由 Guarded 限制主机失联时锁的保留时间。
+// 若批次 A 先于 B 写入（同一事务中，或同一生产者先后发送），则 A 必须先编号或同时编号，否则消息会乱序。为此：
+//   - 候选中有 B 就必须有 A，见 lagCandidates；
+//   - 是否已提交由同一个快照判断。**不能逐行加锁（SKIP LOCKED）判断**：事务在扫描途中提交时，A 已被跳过，B 却能锁住；
+//   - 每轮都从头查找候选。接着上一轮的位置继续的话，事务在两轮之间提交时，A 在上一轮未提交，B 却会在这一轮编号。
 func (r *mysqlRepo) assignPurgeLagging(ctx context.Context, limit int) (int, error) {
-	var maxID, after int64
 	assigned := 0
-	for {
-		var ids []int64
-		var batches []BatchPO
-		var scan, roundTrip time.Duration
-		err := interfaces.Guarded(r.db).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			var counter []int64
-			if err := tx.Raw("SELECT `next_seq` FROM " + SequencePO{}.TableName() + " WHERE `id` = 1 FOR UPDATE").Scan(&counter).Error; err != nil {
-				return err
-			}
-			if len(counter) == 0 {
-				return errNoSequenceCounter
-			}
-			start := time.Now()
-			var latest struct {
-				ID    int64 `gorm:"column:id"`
-				NowUs int64 `gorm:"column:now_us"`
-			}
-			if err := tx.Raw("SELECT COALESCE(MAX(`id`), 0) AS id, " + nowUs + " AS now_us FROM " + BatchPO{}.TableName()).Scan(&latest).Error; err != nil {
-				return err
-			}
-			if after == 0 {
-				maxID = latest.ID
-			}
-			roundTrip = time.Since(start)
-			start = time.Now()
-			if err := tx.Raw("SELECT `id` FROM "+BatchPO{}.TableName()+" FORCE INDEX (`idx_last_seq`) WHERE `last_seq` IS NULL AND `id` > ? AND `id` <= ? ORDER BY `id` ASC LIMIT ?", after, maxID, limit).
-				Scan(&ids).Error; err != nil {
-				return err
-			}
-			scan = time.Since(start)
-			if len(ids) == 0 {
-				return nil
-			}
-			if err := tx.Raw("SELECT `id`, `first_id`, `last_id` FROM " + BatchPO{}.TableName() + " FORCE INDEX (PRIMARY) WHERE `id` IN (" + joinInts(ids) + ") AND `last_seq` IS NULL ORDER BY `id` ASC FOR UPDATE SKIP LOCKED").
-				Scan(&batches).Error; err != nil || len(batches) == 0 {
-				return err
-			}
-			return tx.Exec(assignSeqsSQL(batches, counter[0], max(counter[0], latest.NowUs))).Error
-		}, &sql.TxOptions{Isolation: sql.LevelReadUncommitted})
+	for size := lagPageSize; ; {
+		ids, more, slow, err := r.lagCandidates(ctx, size)
 		if err != nil {
 			return assigned, err
 		}
-		assigned += len(batches)
-		if after == 0 && scan-roundTrip < purgeLagConfirmed {
-			r.purgeLagging, r.nextPurgeLook = false, time.Now().Add(purgeLookInterval)
+		n, err := r.assignCommitted(ctx, ids, limit)
+		assigned += n
+		if err != nil {
+			return assigned, err
 		}
-		if len(ids) < limit {
+		if !more {
+			if !slow {
+				r.purgeLagging, r.nextPurgeLook = false, time.Now().Add(purgeLookInterval)
+			}
 			return assigned, nil
 		}
-		after = ids[len(ids)-1] // 本页可能全是未提交的批次，继续查找其后已提交的
+		if n == 0 { // 本页全是未提交的批次，扩大范围以找到其后已提交的
+			size *= 2
+		}
 	}
+}
+
+// lagCandidates 返回待编号批次的 ID（含未提交的），按 ID 升序。超过 size 个时只返回最小的约 size 个，more 为 true。
+//
+// 查询期间持有计数行的锁：其他实例正在编号的批次不会出现在结果中，若它随后回滚，就会给更晚提交的批次先编号。
+//
+// 按 ID 降序扫描：扫描到 B 时，先于它写入的 A 已经存在且 ID 更小，稍后必能扫描到。升序扫描则可能先经过 A 的位置，之后 A、B 才写入。
+func (r *mysqlRepo) lagCandidates(ctx context.Context, size int) (ids []int64, more, slow bool, err error) {
+	const pending = " FROM " + batchTable + " FORCE INDEX (`idx_last_seq`) WHERE `last_seq` IS NULL"
+	err = interfaces.Guarded(r.db).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		ids, more = nil, false
+		var counter []int64
+		if err := tx.Raw("SELECT `next_seq` FROM " + SequencePO{}.TableName() + " WHERE `id` = 1 FOR UPDATE").Scan(&counter).Error; err != nil {
+			return err
+		}
+		if len(counter) == 0 {
+			return errNoSequenceCounter
+		}
+		start := time.Now()
+		if err := tx.Exec("DO 0").Error; err != nil {
+			return err
+		}
+		roundTrip := time.Since(start)
+		start = time.Now()
+		if err := tx.Raw("SELECT `id`"+pending+" ORDER BY `id` DESC LIMIT ?", size+1).Scan(&ids).Error; err != nil {
+			return err
+		}
+		slow = time.Since(start)-roundTrip >= purgeLagConfirmed
+		if len(ids) <= size {
+			return nil
+		}
+		more = true
+		var maxID int64
+		if err := tx.Raw("SELECT MAX(`id`) FROM (SELECT `id`"+pending+" ORDER BY `id` ASC LIMIT ?) t", size).Scan(&maxID).Error; err != nil {
+			return err
+		}
+		ids = nil
+		return tx.Raw("SELECT `id`"+pending+" AND `id` <= ? ORDER BY `id` DESC", maxID).Scan(&ids).Error
+	}, &sql.TxOptions{Isolation: sql.LevelReadUncommitted})
+	slices.Reverse(ids)
+	return ids, more, slow, err
+}
+
+// assignCommitted 为 ids 中已提交且未编号的批次按 ID 顺序编号，每条语句最多 limit 个
+func (r *mysqlRepo) assignCommitted(ctx context.Context, ids []int64, limit int) (assigned int, err error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	var batches []BatchPO
+	var state struct {
+		NextSeq int64 `gorm:"column:next_seq"`
+		NowUs   int64 `gorm:"column:now_us"`
+	}
+	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 事务内的查询共用首条查询建立的快照
+		if err := tx.Raw("SELECT `next_seq`, " + nowUs + " AS now_us FROM " + SequencePO{}.TableName() + " WHERE `id` = 1").Scan(&state).Error; err != nil {
+			return err
+		}
+		for chunk := range slices.Chunk(ids, idChunkSize) {
+			var found []BatchPO
+			if err := tx.Raw("SELECT `id`, `first_id`, `last_id` FROM " + batchTable + " FORCE INDEX (PRIMARY) WHERE `id` IN (" + joinInts(chunk) + ") AND `last_seq` IS NULL ORDER BY `id` ASC").
+				Scan(&found).Error; err != nil {
+				return err
+			}
+			batches = append(batches, found...)
+		}
+		return nil
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return 0, err
+	}
+	counter := state.NextSeq
+	for chunk := range slices.Chunk(batches, limit) {
+		stmt, next := assignSeqsSQL(chunk, counter, max(counter, state.NowUs))
+		result := r.db.WithContext(ctx).Exec(stmt)
+		if result.Error != nil {
+			return assigned, result.Error
+		}
+		if result.RowsAffected == 0 {
+			return assigned, nil // 其他实例在快照之后编过号，下次重新读取
+		}
+		assigned += len(chunk)
+		counter = next
+	}
+	return assigned, nil
 }
 
 // assignSeqsSQL 生成从 nextSeq 开始编号的语句，计数器已不是 counter 时不修改任何行。
 // 各批次的 ID 区间互不重叠，整体平移同一偏移量即可得到互不重叠的 seq 区间；序号允许有空洞。
-func assignSeqsSQL(batches []BatchPO, counter, nextSeq int64) string {
+// next 为执行后计数器的值。
+func assignSeqsSQL(batches []BatchPO, counter, nextSeq int64) (stmt string, next int64) {
 	ids := make([]int64, len(batches))
 	first, last := batches[0].FirstID, batches[0].LastID
 	for i, b := range batches {
@@ -685,10 +777,11 @@ func assignSeqsSQL(batches []BatchPO, counter, nextSeq int64) string {
 		first, last = min(first, b.FirstID), max(last, b.LastID)
 	}
 	// STRAIGHT_JOIN 保证先锁计数行再锁批次；FORCE INDEX 防止优化器选择全表扫描而被其他未提交的写入阻塞
+	next = nextSeq + last - first + 1
 	return fmt.Sprintf("UPDATE "+SequencePO{}.TableName()+" s STRAIGHT_JOIN "+BatchPO{}.TableName()+" b FORCE INDEX (PRIMARY)"+
 		" SET b.`last_seq` = b.`last_id` + %d, s.`next_seq` = %d"+
 		" WHERE s.`id` = 1 AND s.`next_seq` = %d AND b.`id` IN (%s) AND b.`last_seq` IS NULL",
-		nextSeq-first, nextSeq+last-first+1, counter, joinInts(ids))
+		nextSeq-first, next, counter, joinInts(ids)), next
 }
 
 func joinInts(ids []int64) string {

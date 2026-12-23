@@ -3,9 +3,9 @@ package dbmq
 import (
 	"context"
 	"fmt"
-	"iter"
 	"log/slog"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/types"
@@ -37,54 +37,85 @@ func (c *cleanerTask) Start(ctx context.Context) error {
 	})
 }
 
+// cleanPassDuration 每隔多久重新读取保留策略和消费低水位线：清理可能持续很久，期间可能有新的消费组上线
+const cleanPassDuration = time.Minute
+
 func (c *cleanerTask) clean(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute) // 清理的慷慨超时时间
-	defer cancel()
-
 	log := c.logger()
-	log.Debug("Starting message retention cleanup cycle.")
 	startTime := time.Now()
-
-	// 1. 获取Topic的时长保留策略
-	allTopics, err := c.topicRepo.GetAll(ctx)
-	if err != nil {
-		log.Error("Cleanup failed to get topics", "error", err)
-		return
-	}
-
-	// 2. Calculate global low watermark for all consumed partitions
-	watermarks, err := c.progressRepo.GetLowWatermarks(ctx, allTopics)
-	if err != nil {
-		log.Error("Cleanup failed to get low watermarks", "error", err)
-		return
-	}
-	log.Debug(fmt.Sprintf("Found %d consumed partitions with a low watermark.", len(watermarks)))
-
-	ite := iter.Seq2[types.PartitionInfo, time.Duration](func(yield func(info types.PartitionInfo, v time.Duration) bool) {
-		for _, t := range allTopics {
-			dur := t.Retention(c.cfg.DefaultRetentionAge)
-			for i := uint(0); i < t.PartitionCount; i++ {
-				p := types.PartitionInfo{Topic: t.Name, Partition: i}
-				if !yield(p, dur) {
-					return
-				}
-			}
-		}
-	})
-
-	var totalDeletedCount int64
-	for p, dur := range ite {
-		partitionTotalDeleted := c.delete(ctx, watermarks, p, time.Now().Add(-dur), 1000, log)
-		if partitionTotalDeleted == 0 {
-			continue
-		}
-		totalDeletedCount += partitionTotalDeleted
-		log.Debug(fmt.Sprintf("Cleaned up %d messages from partition %v", partitionTotalDeleted, p))
-	}
-
-	log.Debug(fmt.Sprintf("Finished message retention cleanup cycle in %v. Total messages deleted: %d", time.Since(startTime), totalDeletedCount))
-
 	c.cleanHeartbeats(ctx, log)
+
+	var total int64
+	for ctx.Err() == nil {
+		deleted, finished, err := c.cleanMessages(ctx, log)
+		total += deleted
+		if err != nil {
+			log.Error("Failed to clean expired messages", "error", err)
+			break
+		}
+		if finished {
+			break
+		}
+	}
+	log.Debug(fmt.Sprintf("Finished retention cleanup cycle in %v. Total messages deleted: %d", time.Since(startTime), total))
+}
+
+// cleanMessages 清理过期消息，持续约 cleanPassDuration 仍未清理完时 finished 为 false。
+// 各分区轮流删除一批，避免积压多的分区使其他分区迟迟得不到清理。
+func (c *cleanerTask) cleanMessages(ctx context.Context, log *slog.Logger) (deleted int64, finished bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*cleanPassDuration)
+	defer cancel()
+	start := time.Now()
+	topics, err := c.topicRepo.GetAll(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	// 有消费进度的分区只清理低水位线以下的消息；没有任何消费组的分区仅按时间清理
+	watermarks, err := c.progressRepo.GetLowWatermarks(ctx, topics)
+	if err != nil {
+		return 0, false, err
+	}
+	type target struct {
+		types.PartitionInfo
+		maxSeq    int64
+		retention time.Duration
+	}
+	var targets []target
+	for _, t := range topics {
+		retention := t.Retention(c.cfg.DefaultRetentionAge)
+		for i := range t.PartitionCount {
+			p := types.PartitionInfo{Topic: t.Name, Partition: i}
+			maxSeq, ok := watermarks[p]
+			if !ok {
+				maxSeq = math.MaxInt64
+			}
+			targets = append(targets, target{p, maxSeq, retention})
+		}
+	}
+
+	const batchSize = 1000
+	for len(targets) > 0 && time.Since(start) < cleanPassDuration {
+		targets = slices.DeleteFunc(targets, func(t target) bool {
+			if ctx.Err() != nil {
+				return false
+			}
+			start := time.Now()
+			n, err := c.messageRepo.DeleteExpired(ctx, t.Topic, t.Partition, t.maxSeq, time.Now().Add(-t.retention), batchSize)
+			if err != nil {
+				log.Error("Failed to clean partition", "partition", t.PartitionInfo, "error", err)
+				return true
+			}
+			deleted += n
+			if n > 0 { // 按耗时休息，给正常读写留出余量
+				gt.SleepCtx(ctx, min(2*time.Since(start), 100*time.Millisecond))
+			}
+			return n < batchSize
+		})
+		if ctx.Err() != nil {
+			return deleted, false, ctx.Err()
+		}
+	}
+	return deleted, len(targets) == 0, nil
 }
 
 // cleanHeartbeats 分批清理 mq_consumer_heartbeats 中过期的心跳记录,使用 Limit 防止长时间锁表
@@ -117,37 +148,4 @@ func (c *cleanerTask) cleanHeartbeats(ctx context.Context, log *slog.Logger) {
 	if totalDeleted > 0 {
 		log.Debug(fmt.Sprintf("Finished heartbeat retention cleanup in %v. Total heartbeats deleted: %d", time.Since(startTime), totalDeleted))
 	}
-}
-
-func (c *cleanerTask) delete(ctx context.Context, watermarks map[types.PartitionInfo]int64, p types.PartitionInfo, retentionDate time.Time, cleanupBatchSize int, log *slog.Logger) int64 {
-	var partitionTotalDeleted int64
-
-	// Loop to delete in batches until no more rows are affected
-	for {
-		if ctx.Err() != nil {
-			log.Debug("Cleanup cancelled during batch processing for partition", "partition", p)
-			break
-		}
-
-		// 有消费进度的分区只清理低水位线以下的消息；没有任何消费组的分区仅按时间清理
-		maxSeq := int64(math.MaxInt64)
-		if lowWatermark, ok := watermarks[p]; ok {
-			maxSeq = lowWatermark
-		}
-		deletedCount, err := c.messageRepo.DeleteExpired(ctx, p.Topic, p.Partition, maxSeq, retentionDate, cleanupBatchSize)
-		if err != nil {
-			log.Error("Failed to clean partition", "partition", p, "error", err)
-			break
-		}
-		partitionTotalDeleted += deletedCount
-
-		// If we deleted fewer rows than the batch size, we are done with this partition.
-		if deletedCount < int64(cleanupBatchSize) {
-			break
-		}
-
-		gt.SleepCtx(ctx, 100*time.Millisecond)
-	}
-
-	return partitionTotalDeleted
 }

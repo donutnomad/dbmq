@@ -171,12 +171,12 @@ internal/query/
 - 编号以批次为单位：一次写入中同一分区的连续消息对应 `mq_message_batches` 一行（`first_id`、`last_id`、`last_seq`），与消息在同一事务写入；批次内消息的 `seq = last_seq - (last_id - id)`。`mq_messages` 写入后不再修改
 - 写入时 `last_seq` 为 NULL；提交后由编号器（`coordinator_sequencer.go` → `message.Repo.AssignSeqs`）统一编号，编号后才对消费者可见
 - **必须通过 `message.Repo.CreateBatch` 写入消息**：直接 INSERT `mq_messages` 而没有批次行的消息不会被消费，也不会被清理
-- 每个 Coordinator 实例都运行编号器，由 `mq_message_sequence` 计数行的行锁保证正确，与 Leader 无关；编号由单条自动提交的语句完成，**不能改为普通的多语句事务**：持锁期间主机断电会使所有实例无法编号，直到 `wait_timeout`（默认 8 小时）。唯一的例外是 `assignPurgeLagging`，它必须在扫描期间持有计数行的锁，因此用 `interfaces.Guarded`。**没有 Coordinator 运行时，新消息不可消费**
+- 每个 Coordinator 实例都运行编号器，由 `mq_message_sequence` 计数行的行锁保证正确，与 Leader 无关；编号由单条自动提交的语句完成，**不能改为普通的多语句事务**：持锁期间主机断电会使所有实例无法编号，直到 `wait_timeout`（默认 8 小时）。唯一的例外是 `lagCandidates`，它必须在扫描期间持有计数行的锁，因此用 `interfaces.Guarded`。**没有 Coordinator 运行时，新消息不可消费**
 - Leader 每 `SequenceInterval` 检查一次，其他实例每 500ms 检查一次；Leader 失联到重新选出期间，消息最多晚约 500ms 编号，消费者最多晚约 1.5 秒收到
 - 批次的 `size_bytes` 记录消息体总字节数。**统计只查批次表，不要对 `mq_messages` 聚合 `payload`**：需读出全部消息体，会拖慢整个数据库。统计所用的列都在 `idx_consume` 中，**不要在其中聚合 `created_at`**：需要回表，耗时约为 3 倍；分区首末消息时间用 `loadPartitionTimes` 从索引首尾读取
 - 每行进度查一条消息的场景（如 `GetStaleProgress`）用常量条件逐个查询、`UNION ALL` 合并，不要写成关联子查询：优化器不会利用索引顺序，每行都会扫描整个分区
 - `seq` 不小于编号时的数据库时间（Unix 微秒），使异步复制故障切换后计数器回退时，新消息的 `seq` 仍大于运行中消费者的位置
-- 备份、长报表等长事务会阻止 purge，使 `last_seq IS NULL` 的索引查询随写入量变慢，编号器检测到后改用 `assignPurgeLagging`。**不要改为只查最近一段 ID**：先提交的消息可能晚于后发的消息编号，造成同一生产者乱序
+- 备份、长报表等长事务会阻止 purge，使 `last_seq IS NULL` 的索引查询随写入量变慢，编号器检测到后改用 `assignPurgeLagging`。**不要改为只查最近一段 ID**，也**不要用 `SKIP LOCKED` 判断批次是否已提交**（逐行加锁，不是同一时刻的快照）：先发送的消息可能晚于后发送的编号，造成同一事务或同一生产者的消息乱序
 - `seq` 全局递增、允许空洞；拉取、提交、清理、lag 统计都使用 `seq`
 - `ConsumerMessage.ID`/`SendResult.Offset` 是消息 ID，`ConsumerMessage.Seq` 才是消费位置
 
@@ -192,6 +192,7 @@ internal/query/
 - 写入事务对 Topic 行持有共享锁，防止写入已删除的 Topic。生产者主机断电会遗留该锁，此时直接 UPDATE 会一直等待，并使该 Topic 的发送排在它后面：先执行 `SET SESSION innodb_lock_wait_timeout = 1`，失败时用 `information_schema.INNODB_TRX` 找出遗留的事务并 `KILL`
 
 **数据库连接**（`internal/interfaces/session.go`）
+- 在使用方的事务中写入须用 `messagerepo.atomically`，不要用 gorm 的嵌套事务：ctx 到期后它不会回滚到保存点，也不报错，会留下没有批次的消息
 - 所有入口（Producer、Consumer、Coordinator、AdminClient、API）都用 `interfaces.Plain` 处理使用方的 DB，屏蔽其 `PrepareStmt`（语句缓存随发送量增长）、`CreateBatchSize`（破坏批内 ID 的推算）、`DisableNestedTransaction`（重试前无法撤销失败的写入）配置
 - 会被其他实例等待的多语句事务用 `interfaces.Guarded` 开启，主机失联时锁在 15 秒后释放；能写成单条语句的优先写成单条
 
@@ -301,7 +302,8 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 ### 消息清理机制
 - 双重条件：消费低水位线（在线且订阅了该 Topic 的消费组中最低的位置，尚无进度的按未消费计）+ 时间保留策略（Topic 的 `retention_ms` 优先于 `retention_hours`，均未配置或为 0 时用 `DefaultRetentionAge`，负数为永久保留）
 - 以批次为单位，消息与批次在同一事务删除
-- 批量删除避免长时间表锁
+- 每批约 1000 条，各分区轮流删除，每批之后按耗时休息；每轮持续到清理完为止，每分钟重新读取保留策略和低水位线
+- 按主键删除须用 `deleteByIDs`，不能用 `DELETE ... WHERE id IN (...)`：表较小时会退化为全表扫描，被任意未提交的发送阻塞，并进而阻塞编号
 - 仅在Leader Coordinator中执行
 
 ### 心跳记录清理机制

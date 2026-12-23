@@ -21,6 +21,8 @@ type BatchPO struct {
 	CreatedAt time.Time `gorm:"type:timestamp(3);column:created_at;not null;default:CURRENT_TIMESTAMP(3)"` // 用于按保留时间清理
 }
 
+const batchTable = "mq_message_batches"
+
 func (BatchPO) TableName() string {
-	return "mq_message_batches"
+	return batchTable
 }
