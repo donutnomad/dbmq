@@ -170,7 +170,9 @@ func (c *Consumer) CommitMessage(ctx context.Context, msg ConsumerMessage) error
 	}
 
 	// 先 Acknowledge，然后 CommitSync
-	c.actor.Acknowledge(msg)
+	if err := c.actor.acknowledge(ctx, msg); err != nil {
+		return err
+	}
 	return c.actor.CommitSync(ctx)
 }
 

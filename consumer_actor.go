@@ -681,7 +681,7 @@ const (
 // resetMerge 重置通知合并状态，返回是否成功。
 //
 // Redis 不可用时不能拖慢消费：go-redis 默认不理会 ctx 的期限，因此在独立的 goroutine 中执行；
-// 失败后一段时间内不再尝试，期间新消息最迟在轮询超时后被发现。
+// 失败后一段时间内不再尝试，期间到达的新消息最迟在这段时间结束后被发现。
 func (a *ConsumerActor) resetMerge(ctx context.Context, n mergedNotifier, partitions []types.PartitionInfo) bool {
 	if time.Now().Before(a.resetAfter) {
 		return false
@@ -701,7 +701,7 @@ func (a *ConsumerActor) resetMerge(ctx context.Context, n mergedNotifier, partit
 	}
 	if !errors.Is(err, context.Canceled) { // 调用方取消不代表 Redis 不可用
 		a.resetAfter = time.Now().Add(resetMergeCooldown)
-		a.logger().Warn("重置通知合并状态失败，新消息可能延迟到轮询超时才被发现", "error", err, "consumer-id", a.id)
+		a.logger().Warn("重置通知合并状态失败，新消息可能延迟数秒才被发现", "error", err, "consumer-id", a.id)
 	}
 	return false
 }
@@ -1218,6 +1218,10 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 					maxWait = max(since, 10*time.Millisecond)
 				}
 			}
+			// 重置失败后，后续通知可能一直被生产者合并掉，暂停期结束时须醒来重新重置，不能等满 timeout
+			if cooldown := time.Until(a.resetAfter); cooldown > 0 {
+				maxWait = min(maxWait, cooldown)
+			}
 		}
 
 		// 在调用者 goroutine 中等待（a.waiter 构造后不可变、a.stopCh 仅 close，线程安全）。
@@ -1269,7 +1273,7 @@ func (a *ConsumerActor) CommitSync(ctx context.Context) error {
 
 // State 返回消费者当前的状态
 func (a *ConsumerActor) State() ConsumerState {
-	cmd := NewGetStateCmd()
+	cmd := NewGetStateCmd(context.Background())
 	result, err := sendCmd(a, cmd, cmd.ResultChan())
 	if err != nil {
 		return StateStopped
@@ -1284,7 +1288,11 @@ func (a *ConsumerActor) ID() string {
 
 // IsReady 如果消费者处于 Ready 状态且有分配的分区，返回 true
 func (a *ConsumerActor) IsReady() bool {
-	cmd := NewGetStateCmd()
+	return a.isReady(context.Background())
+}
+
+func (a *ConsumerActor) isReady(ctx context.Context) bool {
+	cmd := NewGetStateCmd(ctx)
 	result, err := sendCmd(a, cmd, cmd.ResultChan())
 	if err != nil {
 		return false
@@ -1299,8 +1307,12 @@ func (a *ConsumerActor) IsReady() bool {
 // Acknowledge 确认一批消息已经成功处理
 // 这会将这批消息中最大的偏移量标记为准备提交
 func (a *ConsumerActor) Acknowledge(messages ...ConsumerMessage) {
+	_ = a.acknowledge(context.Background(), messages...)
+}
+
+func (a *ConsumerActor) acknowledge(ctx context.Context, messages ...ConsumerMessage) error {
 	if len(messages) == 0 {
-		return
+		return nil
 	}
 
 	// 按分区分组消息
@@ -1315,11 +1327,12 @@ func (a *ConsumerActor) Acknowledge(messages ...ConsumerMessage) {
 		offsets[p] = max(msg.Seq, offsets[p])
 	}
 	if len(offsets) == 0 {
-		return
+		return nil
 	}
 
-	cmd := NewUpdateOffsetsCmd(offsets)
-	_, _ = sendCmd(a, cmd, cmd.ResultChan())
+	cmd := NewUpdateOffsetsCmd(ctx, offsets)
+	_, err := sendCmd(a, cmd, cmd.ResultChan())
+	return err
 }
 
 func (a *ConsumerActor) logger() *slog.Logger {

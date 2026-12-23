@@ -2073,6 +2073,61 @@ func TestConsumer_PollLoop_RebalanceFetchesWithoutLongWait(t *testing.T) {
 	}
 }
 
+// timeout 为 0 且没有消息时，PollLoop 不得不停地查询数据库。
+func TestConsumer_PollLoop_ZeroTimeoutDoesNotSpin(t *testing.T) {
+	mocks := newMockConsumerRepos()
+	actor := startReadyActorWithWaiter(t, mocks, NewFakeClock(time.Now()), nil)
+	defer actor.Stop()
+	mocks.message.fetchBatchFn = func(context.Context, []message.FetchRequest) ([]*message.Message, error) {
+		return []*message.Message{}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second) // 首次 Poll 在 1 秒后
+	defer cancel()
+	err := (&Consumer{config: actor.config, actor: actor}).PollLoop(ctx, 0, func([]ConsumerMessage) {})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	mocks.message.mu.Lock()
+	defer mocks.message.mu.Unlock()
+	assert.NotEmpty(t, mocks.message.fetchBatchCalls)
+	assert.LessOrEqual(t, len(mocks.message.fetchBatchCalls), 12)
+}
+
+// 数据库不响应时，主循环被心跳占用，CommitMessage 与 PollLoop 仍须在 ctx 到期时返回。
+func TestConsumer_ContextHonoredWhileActorBusy(t *testing.T) {
+	mocks := newMockConsumerRepos()
+	fakeClock := NewFakeClock(time.Now())
+	actor := startReadyActorWithWaiter(t, mocks, fakeClock, nil)
+	defer actor.Stop()
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	var once sync.Once
+	mocks.heartbeat.mu.Lock()
+	mocks.heartbeat.upsertFn = func(context.Context, string, string, []string) error {
+		once.Do(func() { close(entered) })
+		<-release
+		return nil
+	}
+	mocks.heartbeat.mu.Unlock()
+	require.Eventually(t, func() bool {
+		fakeClock.Advance(2 * time.Second)
+		select {
+		case <-entered:
+			return true
+		default:
+			return false
+		}
+	}, 2*time.Second, 10*time.Millisecond)
+
+	consumer := &Consumer{config: actor.config, actor: actor}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond) // PollLoop 首次检查在 1 秒后
+	defer cancel()
+	loop := make(chan error, 1)
+	go func() { loop <- consumer.PollLoop(ctx, time.Second, func([]ConsumerMessage) {}) }()
+	assert.ErrorIs(t, consumer.CommitMessage(ctx, ConsumerMessage{Topic: "test-topic", ID: 1, Seq: 1}), context.DeadlineExceeded)
+	assert.ErrorIs(t, <-loop, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 2*time.Second)
+}
+
 func TestConsumer_PollLoop_StopsWhenConsumerClosesDuringTimer(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	fakeClock := NewFakeClock(time.Now())
@@ -2330,7 +2385,7 @@ func TestConsumerActor_Poll_UnsequencedMessagesDoNotFloodDB(t *testing.T) {
 // getActorState 通过命令通道线程安全地读取 actor 状态
 func getActorState(t *testing.T, actor *ConsumerActor) GetStateResult {
 	t.Helper()
-	cmd := NewGetStateCmd()
+	cmd := NewGetStateCmd(context.Background())
 	result, err := sendCmd(actor, cmd, cmd.ResultChan())
 	require.NoError(t, err)
 	return result

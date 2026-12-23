@@ -11,6 +11,8 @@ import (
 const (
 	fetchRetryBaseDelay = time.Second
 	fetchRetryMaxDelay  = 30 * time.Second
+
+	idlePollInterval = 100 * time.Millisecond // timeout 为 0 且没有消息时，两次 Poll 的间隔
 )
 
 func defaultFetchRetryDelay(attempt int) time.Duration {
@@ -70,13 +72,17 @@ func (c *Consumer) PollLoopTimeout(ctx context.Context, fn func(c *Consumer, las
 			return context.Canceled
 		case <-timeA.C:
 		}
-		if !c.IsReady() {
+		if !c.actor.isReady(ctx) {
 			c.logger().Debug(fmt.Sprintf("[CONSUMER-%s] PollLoop: not ready", c.config.GroupID))
 			timeA.Reset(1 * time.Second)
 			continue
 		}
 
 		pollTimeout := fn(c, lastMessageCount)
+		idleDelay := time.Duration(0)
+		if pollTimeout <= 0 { // Poll 不等待，没有消息时须由循环等待，否则会不停地查询数据库
+			idleDelay = idlePollInterval
+		}
 		if pollImmediately {
 			pollTimeout = 0
 			pollImmediately = false
@@ -130,10 +136,12 @@ func (c *Consumer) PollLoopTimeout(ctx context.Context, fn func(c *Consumer, las
 				timeA.Reset(500 * time.Millisecond)
 				continue
 			}
-			if len(messages) > 0 {
-				if !c.actor.deliver(messages, onMessage) {
-					return context.Canceled
-				}
+			if len(messages) == 0 {
+				timeA.Reset(idleDelay)
+				continue
+			}
+			if !c.actor.deliver(messages, onMessage) {
+				return context.Canceled
 			}
 		}
 		timeA.Reset(0)

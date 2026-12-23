@@ -5,9 +5,11 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/types"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
@@ -92,4 +94,39 @@ func TestConsumerActor_Poll_RedisHung(t *testing.T) {
 		assert.Less(t, poll(), 500*time.Millisecond, "失败后应暂停重置")
 	}
 	assert.Equal(t, 1, n.count())
+}
+
+// flakyNotifier 首次重置失败，之后恢复正常
+type flakyNotifier struct {
+	*FakeNotifier
+	resets atomic.Int32
+}
+
+func (n *flakyNotifier) ResetMerge(context.Context, []types.PartitionInfo) error {
+	if n.resets.Add(1) == 1 {
+		return errors.New("redis unavailable")
+	}
+	return nil
+}
+
+// 重置合并状态失败后，生产者的通知会一直被合并掉。暂停期结束时须醒来检查，不能等满 timeout。
+func TestConsumerActor_Poll_WakesAfterResetCooldown(t *testing.T) {
+	t.Parallel()
+	mocks := newMockConsumerRepos()
+	actor := startReadyActorWithWaiter(t, mocks, NewFakeClock(time.Now()), nil)
+	defer actor.Stop()
+	n := &flakyNotifier{FakeNotifier: NewFakeNotifier()}
+	actor.notifier, actor.waiter, actor.customWaiter = n, n, false
+
+	time.AfterFunc(200*time.Millisecond, func() { // 开始等待之后到达的消息，没有通知
+		mocks.message.mu.Lock()
+		defer mocks.message.mu.Unlock()
+		mocks.message.hasNew = true
+		mocks.message.fetchedMessages = []*message.Message{{ID: 1, Seq: 1, Topic: "test-topic", Partition: 0}}
+	})
+	start := time.Now()
+	messages, err := actor.Poll(context.Background(), time.Minute)
+	require.NoError(t, err)
+	assert.Len(t, messages, 1)
+	assert.Less(t, time.Since(start), resetMergeCooldown+time.Second)
 }

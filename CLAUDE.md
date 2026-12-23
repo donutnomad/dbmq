@@ -172,7 +172,7 @@ internal/query/
 - 写入时 `last_seq` 为 NULL；提交后由编号器（`coordinator_sequencer.go` → `message.Repo.AssignSeqs`）统一编号，编号后才对消费者可见
 - **必须通过 `message.Repo.CreateBatch` 写入消息**：直接 INSERT `mq_messages` 而没有批次行的消息不会被消费，也不会被清理
 - 每个 Coordinator 实例都运行编号器，由 `mq_message_sequence` 计数行的行锁保证正确，与 Leader 无关；编号由单条自动提交的语句完成，**不能改为普通的多语句事务**：持锁期间主机断电会使所有实例无法编号，直到 `wait_timeout`（默认 8 小时）。唯一的例外是 `assignPurgeLagging`，它必须在扫描期间持有计数行的锁，因此用 `interfaces.Guarded`。**没有 Coordinator 运行时，新消息不可消费**
-- Leader 每 `SequenceInterval` 检查一次，其他实例每 500ms 检查一次；Leader 失联到重新选出期间，消息最多晚约 500ms 可消费
+- Leader 每 `SequenceInterval` 检查一次，其他实例每 500ms 检查一次；Leader 失联到重新选出期间，消息最多晚约 500ms 编号，消费者最多晚约 1.5 秒收到
 - 批次的 `size_bytes` 记录消息体总字节数。**统计只查批次表，不要对 `mq_messages` 聚合 `payload`**：需读出全部消息体，会拖慢整个数据库。统计所用的列都在 `idx_consume` 中，**不要在其中聚合 `created_at`**：需要回表，耗时约为 3 倍；分区首末消息时间用 `loadPartitionTimes` 从索引首尾读取
 - 每行进度查一条消息的场景（如 `GetStaleProgress`）用常量条件逐个查询、`UNION ALL` 合并，不要写成关联子查询：优化器不会利用索引顺序，每行都会扫描整个分区
 - `seq` 不小于编号时的数据库时间（Unix 微秒），使异步复制故障切换后计数器回退时，新消息的 `seq` 仍大于运行中消费者的位置
@@ -277,7 +277,7 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 
 通知使用普通的 `PUBLISH`/`SUBSCRIBE`，单机、Sentinel、Cluster 行为一致。**不要改用 `SPUBLISH`/`SSUBSCRIBE`**：一个消费者的多个分区位于不同 slot，而一条连接只能订阅同一节点上的分片频道。
 
-消费者没有积压时，在空闲等待前重置合并状态（`ResetMerge`），之后必须再检查一次是否有新消息（`message.Repo.HasNew`），否则重置前后到达的消息会漏掉唤醒。有积压时不访问 Redis；重置失败后暂停 5 秒，避免 Redis 失联拖慢消费。
+消费者没有积压时，在空闲等待前重置合并状态（`ResetMerge`），之后必须再检查一次是否有新消息（`message.Repo.HasNew`），否则重置前后到达的消息会漏掉唤醒。有积压时不访问 Redis；重置失败后暂停 5 秒，避免 Redis 失联拖慢消费，暂停期结束时必须醒来重新重置：在此之前通知可能一直被合并掉。
 
 ### Poll 的等待
 - 等待前先查有没有尚未投递过的新消息，有就立即拉取，与是否启用通知无关；`timeout` 只在没有新消息时生效（自定义 Waiter 除外）

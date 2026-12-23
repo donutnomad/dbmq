@@ -181,7 +181,7 @@ func (r *mysqlRepo) checkIsolation(ctx context.Context) error {
 }
 
 // 一次拉取的消息体总字节数上限。没有上限的话，积压大消息时每次都在 PollFetchTimeout 内传输不完，会永远无法消费。
-// 网络或磁盘更慢时，超时后减半，成功后逐步恢复；至少拉取一条，因此总能前进
+// 网络或磁盘更慢时，超时后减半，成功后逐步恢复（见 nextFetchBytes）；至少拉取一条，因此总能前进
 const (
 	maxFetchBytes = 8 << 20
 	minFetchBytes = 1 << 10
@@ -191,15 +191,15 @@ func (r *mysqlRepo) FetchBatch(ctx context.Context, requests []message.FetchRequ
 	if err := r.checkIsolation(ctx); err != nil {
 		return nil, err
 	}
-	limit := r.fetchBytes.Load()
+	limit, start := r.fetchBytes.Load(), time.Now()
+	budget := limit
 	defer func() {
-		if err == nil {
-			r.fetchBytes.Store(min(limit+limit/4, maxFetchBytes))
-		} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if err == nil && budget <= limit/2 { // 实际拉取的数据量远小于上限时，不能说明上限可以提高
+			r.fetchBytes.Store(nextFetchBytes(ctx, limit, start))
+		} else if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			r.fetchBytes.Store(max(limit/2, minFetchBytes))
 		}
 	}()
-	budget := limit
 	for len(requests) > 0 {
 		pages, err := r.nextRefs(ctx, requests)
 		if err != nil {
@@ -248,6 +248,16 @@ func (r *mysqlRepo) FetchBatch(ctx context.Context, requests []message.FetchRequ
 		requests = retry
 	}
 	return ret, nil
+}
+
+// nextFetchBytes 返回以 limit 为上限拉取成功后的新上限。
+// 耗时远小于期限时加倍，否则缓慢提高：慢速网络下提高过快会频繁超时，白白重传
+func nextFetchBytes(ctx context.Context, limit int64, start time.Time) int64 {
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Since(start) < deadline.Sub(start)/4 {
+		return min(limit*2, maxFetchBytes)
+	}
+	return min(limit+limit/16, maxFetchBytes)
 }
 
 // takeWithin 返回各分区本次拉取的消息数，使总字节数大致不超过 budget；budget 大于 0 时至少拉取一条。

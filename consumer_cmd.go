@@ -76,8 +76,8 @@ type GetStateResult struct {
 }
 type GetStateCmd struct{ BaseCmd[GetStateResult] }
 
-func NewGetStateCmd() GetStateCmd {
-	return GetStateCmd{BaseCmd: NewBaseCmd[GetStateResult](context.Background())}
+func NewGetStateCmd(ctx context.Context) GetStateCmd {
+	return GetStateCmd{BaseCmd: NewBaseCmd[GetStateResult](ctx)}
 }
 
 type SubscribeResult struct {
@@ -103,8 +103,8 @@ type UpdateOffsetsCmd struct {
 	Offsets map[types.PartitionInfo]int64
 }
 
-func NewUpdateOffsetsCmd(offsets map[types.PartitionInfo]int64) UpdateOffsetsCmd {
-	return UpdateOffsetsCmd{BaseCmd: NewBaseCmd[struct{}](context.Background()), Offsets: offsets}
+func NewUpdateOffsetsCmd(ctx context.Context, offsets map[types.PartitionInfo]int64) UpdateOffsetsCmd {
+	return UpdateOffsetsCmd{BaseCmd: NewBaseCmd[struct{}](ctx), Offsets: offsets}
 }
 
 // ========== 命令发送 ==========
