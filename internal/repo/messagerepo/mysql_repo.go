@@ -81,6 +81,9 @@ func (r *mysqlRepo) CreateBatch(ctx context.Context, messages []*message.Message
 	}
 
 	err := atomically(ctx, r.db, func(tx *gorm.DB) error {
+		for _, po := range pos {
+			po.ID = 0 // 重试时由数据库重新分配
+		}
 		for chunk := range slices.Chunk(pos, insertChunkSize) {
 			if err := tx.Create(chunk).Error; err != nil {
 				return err
@@ -113,13 +116,14 @@ func (r *mysqlRepo) CreateBatch(ctx context.Context, messages []*message.Message
 }
 
 // atomically 在事务中执行 write，失败时撤销其全部写入；db 已在使用方的事务中时使用保存点。
+// 与删除 Topic 加锁顺序不同，可能死锁，因此 write 可能执行多次；在使用方的事务中时不重试：死锁已使整个事务回滚。
 //
 // 不用 gorm 的嵌套事务：它用同一个 ctx 回滚到保存点，ctx 已到期时语句不会发出，且不报错。
 // 使用方随后提交的话，会留下没有批次的消息，永远不会被消费和清理。
 func atomically(ctx context.Context, db interfaces.DB, write func(tx *gorm.DB) error) (err error) {
 	tx := db.WithContext(ctx)
 	if _, inTx := tx.Statement.ConnPool.(gorm.TxCommitter); !inTx {
-		return tx.Transaction(write)
+		return interfaces.RetryDeadlock(func() error { return tx.Transaction(write) })
 	}
 	const savepoint = "dbmq_send"
 	if err := tx.SavePoint(savepoint).Error; err != nil {
@@ -746,7 +750,8 @@ func (r *mysqlRepo) lagCandidates(ctx context.Context, size int) (ids []int64, m
 		}
 		roundTrip = min(roundTrip, time.Since(start)) // 取两次中较短的，避免偶尔的网络延迟使 slow 误判为 false
 		start = time.Now()
-		if err := tx.Raw("SELECT `id`"+pending+" ORDER BY `id` DESC LIMIT ?", size+1).Scan(&ids).Error; err != nil {
+		// 不能用参数：默认的 DSN 下带参数的语句需要两次往返，网络延迟会被当作 purge 滞后
+		if err := tx.Raw("SELECT `id`" + pending + " ORDER BY `id` DESC LIMIT " + strconv.Itoa(size+1)).Scan(&ids).Error; err != nil {
 			return err
 		}
 		slow = time.Since(start)-roundTrip >= purgeLagConfirmed
@@ -775,7 +780,8 @@ func (r *mysqlRepo) assignCommitted(ctx context.Context, ids []int64, limit int)
 		NextSeq int64 `gorm:"column:next_seq"`
 		NowUs   int64 `gorm:"column:now_us"`
 	}
-	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	// 主机断电遗留的快照会使整个数据库停止 purge，因此须用 Guarded
+	err = interfaces.Guarded(r.db).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 事务内的查询共用首条查询建立的快照
 		if err := tx.Raw("SELECT `next_seq`, " + nowUs + " AS now_us FROM " + SequencePO{}.TableName() + " WHERE `id` = 1").Scan(&state).Error; err != nil {
 			return err

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
+	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
 	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/domain/topic"
 	"github.com/donutnomad/dbmq/internal/types"
@@ -58,8 +59,9 @@ func TestCleaner_ResumesAfterReload(t *testing.T) {
 	topics := &cleanerTopicRepo{topics: []*topic.Topic{{Name: "hot", PartitionCount: 1}, {Name: "idle", PartitionCount: idle}, {Name: "last", PartitionCount: 1}}}
 	progress := &cleanerProgressRepo{}
 	hot, last := types.PartitionInfo{Topic: "hot"}, types.PartitionInfo{Topic: "last"}
+	cfg := &CoordinatorConfig{DefaultRetentionAge: time.Hour, RetentionCheckInterval: time.Hour}
 	messages := &cleanerMessageRepo{remaining: map[types.PartitionInfo]int64{hot: 5500, last: 10}}
-	task := newCleanerTask(&CoordinatorConfig{DefaultRetentionAge: time.Hour}, repos{topicRepo: topics, progressRepo: progress, messageRepo: messages})
+	task := newCleanerTask(cfg, repos{topicRepo: topics, progressRepo: progress, messageRepo: messages, heartbeatRepo: &cleanerHeartbeatRepo{}})
 	task.reloadInterval = 0 // 每次删除前都重新读取
 
 	deleted, err := task.cleanMessages(context.Background(), task.logger())
@@ -79,7 +81,8 @@ func TestCleaner_ResumesAfterReload(t *testing.T) {
 func TestCleaner_TopicDeletedAndStop(t *testing.T) {
 	topics := &cleanerTopicRepo{topics: []*topic.Topic{{Name: "hot", PartitionCount: 1}}}
 	messages := &cleanerMessageRepo{remaining: map[types.PartitionInfo]int64{{Topic: "hot"}: 1 << 40}}
-	task := newCleanerTask(&CoordinatorConfig{DefaultRetentionAge: time.Hour}, repos{topicRepo: topics, progressRepo: &cleanerProgressRepo{}, messageRepo: messages})
+	cfg := &CoordinatorConfig{DefaultRetentionAge: time.Hour, RetentionCheckInterval: time.Hour}
+	task := newCleanerTask(cfg, repos{topicRepo: topics, progressRepo: &cleanerProgressRepo{}, messageRepo: messages, heartbeatRepo: &cleanerHeartbeatRepo{}})
 	task.reloadInterval = 0
 	messages.onDelete = func() { topics.topics = nil }
 	deleted, err := task.cleanMessages(context.Background(), task.logger())
@@ -91,4 +94,61 @@ func TestCleaner_TopicDeletedAndStop(t *testing.T) {
 	messages.onDelete = cancel
 	_, err = task.cleanMessages(ctx, task.logger())
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// 某个分区长时间清理不完时，其他分区新过期的消息、新建的 Topic 和过期的心跳也须得到清理。
+func TestCleaner_OthersNotStarvedByBacklog(t *testing.T) {
+	topics := &cleanerTopicRepo{topics: []*topic.Topic{{Name: "hot", PartitionCount: 1}, {Name: "small", PartitionCount: 1}}}
+	hot, small, added := types.PartitionInfo{Topic: "hot"}, types.PartitionInfo{Topic: "small"}, types.PartitionInfo{Topic: "added"}
+	messages := &cleanerMessageRepo{remaining: map[types.PartitionInfo]int64{hot: 1 << 40, small: 1}}
+	heartbeats := &cleanerHeartbeatRepo{}
+	cfg := &CoordinatorConfig{DefaultRetentionAge: time.Hour, RetentionCheckInterval: 50 * time.Millisecond}
+	task := newCleanerTask(cfg, repos{topicRepo: topics, progressRepo: &cleanerProgressRepo{}, messageRepo: messages, heartbeatRepo: heartbeats})
+	task.reloadInterval = 10 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rounds := 0
+	messages.onDelete = func() {
+		time.Sleep(time.Millisecond)
+		switch {
+		case messages.remaining[small]+messages.remaining[added] > 0:
+		case rounds < 3: // 又有消息过期
+			rounds++
+			messages.remaining[small] = 1
+			if rounds == 2 {
+				topics.topics = append(topics.topics, &topic.Topic{Name: "added", PartitionCount: 1})
+				messages.remaining[added] = 1
+			}
+		default:
+			cancel()
+		}
+	}
+	_, err := task.cleanMessages(ctx, task.logger())
+	require.ErrorIs(t, err, context.Canceled, "有分区一直未清理")
+	assert.NotEmpty(t, heartbeats.deadlines)
+}
+
+type cleanerHeartbeatRepo struct {
+	heartbeat.Repo
+	deadlines []time.Duration
+}
+
+func (r *cleanerHeartbeatRepo) DeleteExpired(ctx context.Context, _ time.Duration, limit int) (int64, error) {
+	deadline, _ := ctx.Deadline()
+	r.deadlines = append(r.deadlines, time.Until(deadline))
+	if len(r.deadlines) == 1 {
+		return int64(limit), nil
+	}
+	return 0, nil
+}
+
+// 清理心跳的每次操作都须有时限，否则连接静默时消息清理也随之停止。
+func TestCleaner_HeartbeatStepTimeout(t *testing.T) {
+	heartbeats := &cleanerHeartbeatRepo{}
+	task := newCleanerTask(&CoordinatorConfig{HeartbeatRetentionAge: time.Hour}, repos{heartbeatRepo: heartbeats})
+	task.cleanHeartbeats(context.Background(), task.logger())
+	require.Len(t, heartbeats.deadlines, 2)
+	for _, remaining := range heartbeats.deadlines {
+		assert.InDelta(t, cleanStepTimeout, remaining, float64(5*time.Second))
+	}
 }

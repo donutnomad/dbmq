@@ -4,16 +4,21 @@ package regression
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/donutnomad/dbmq"
 	"github.com/donutnomad/dbmq/internal/domain/message"
+	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -288,6 +293,75 @@ func TestAdmin_DeleteTopicWhileSending(t *testing.T) {
 			senders.Wait()
 		})
 	}
+}
+
+// 到数据库的网络往返较长时，不得误判为 purge 滞后而一直使用往返次数多得多的编号方式。
+func TestSequencer_NetworkLatencyIsNotPurgeLag(t *testing.T) {
+	t.Parallel()
+	const roundTrip = 40 * time.Millisecond
+	db := newDB(t)
+	repo := messagerepo.New(interfaces.Plain(openSlow(t, db, roundTrip/2, 100<<20)))
+	fastest := time.Hour
+	for range 10 {
+		start := time.Now()
+		_, err := repo.AssignSeqs(bg, 100)
+		require.NoError(t, err)
+		fastest = min(fastest, time.Since(start))
+	}
+	assert.Less(t, fastest, 3*roundTrip, "空闲时应只需一次往返")
+}
+
+// 删除 Topic 期间向它发送，应得知 Topic 不存在，而不是数据库的死锁错误；多个管理员以不同顺序同时删除时也不得死锁。
+func TestAdmin_DeleteTopicNoDeadlockErrors(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	topics := []string{"a", "b", "c", "d"}
+	isDeadlock := func(err error) bool {
+		var mysqlErr *mysqldriver.MySQLError
+		return errors.As(err, &mysqlErr) && mysqlErr.Number == 1213
+	}
+	var deadlocks, sent atomic.Int64
+	ctx, stop := context.WithCancel(bg)
+	var senders sync.WaitGroup
+	p := newProducer(t, db)
+	for i := range 16 {
+		senders.Go(func() {
+			for ctx.Err() == nil {
+				_, err := p.Send(bg, dbmq.ProducerMessage{Topic: topics[i%len(topics)], Value: []byte("1")})
+				if err == nil {
+					sent.Add(1)
+				} else if isDeadlock(err) {
+					deadlocks.Add(1)
+				}
+			}
+		})
+	}
+	for range 10 {
+		for _, topic := range topics {
+			createTopic(t, db, topic, 1, nil)
+		}
+		time.Sleep(50 * time.Millisecond)
+		var admins sync.WaitGroup
+		for i := range 4 {
+			names := slices.Clone(topics)
+			if i%2 == 1 {
+				slices.Reverse(names)
+			}
+			admins.Go(func() {
+				if isDeadlock(dbmq.NewAdminClient(db).DeleteTopics(bg, names)) {
+					t.Error("删除 Topic 时死锁")
+				}
+			})
+		}
+		admins.Wait()
+		for _, topic := range topics {
+			assert.Zero(t, messagesIn(t, db, topic, 0))
+		}
+	}
+	stop()
+	senders.Wait()
+	assert.Positive(t, sent.Load())
+	assert.Zero(t, deadlocks.Load(), "发送返回了死锁错误")
 }
 
 // 备份等长事务期间删除 Topic 不得锁住其他 Topic 的行：刚删除的行尚未被 purge 时，优化器会倾向于全表扫描。

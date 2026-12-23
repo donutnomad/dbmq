@@ -5,6 +5,7 @@ package regression
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/domain/manualassignment"
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/query"
+	"github.com/donutnomad/dbmq/internal/repo/consumergrouprepo"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/repo/manualassignmentrepo"
@@ -43,10 +45,17 @@ func dbName(t *testing.T, db *gorm.DB) string {
 // 等价于客户端主机断电：服务器收不到断开信号。返回代理地址和冻结信号
 func freezingProxy(t *testing.T, server, trigger string) (string, <-chan struct{}) {
 	t.Helper()
+	return faultyProxy(t, server, trigger, true)
+}
+
+// faultyProxy 同 freezingProxy；all 为 false 时只有发出 trigger 的那条连接静默，其他连接与新连接正常，
+// 等价于防火墙丢弃了该会话
+func faultyProxy(t *testing.T, server, trigger string, all bool) (string, <-chan struct{}) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	var (
-		frozen atomic.Bool
+		fired  atomic.Bool
 		signal = make(chan struct{})
 		mu     sync.Mutex
 		conns  []net.Conn
@@ -64,11 +73,11 @@ func freezingProxy(t *testing.T, server, trigger string) (string, <-chan struct{
 			c.Close()
 		}
 	})
-	pipe := func(dst, src net.Conn, fromClient bool) {
+	pipe := func(dst, src net.Conn, silent *atomic.Bool, fromClient bool) {
 		buf := make([]byte, 64<<10)
 		for {
 			n, err := src.Read(buf)
-			if frozen.Load() {
+			if silent.Load() || all && fired.Load() {
 				return // 连接保持打开
 			}
 			if err != nil {
@@ -78,7 +87,8 @@ func freezingProxy(t *testing.T, server, trigger string) (string, <-chan struct{
 			if _, err := dst.Write(buf[:n]); err != nil {
 				return
 			}
-			if fromClient && bytes.Contains(buf[:n], []byte(trigger)) && frozen.CompareAndSwap(false, true) {
+			if fromClient && bytes.Contains(buf[:n], []byte(trigger)) && fired.CompareAndSwap(false, true) {
+				silent.Store(true)
 				close(signal)
 			}
 		}
@@ -90,7 +100,7 @@ func freezingProxy(t *testing.T, server, trigger string) (string, <-chan struct{
 				return
 			}
 			track(c)
-			if frozen.Load() {
+			if all && fired.Load() {
 				continue
 			}
 			s, err := net.Dial("tcp", server)
@@ -99,8 +109,9 @@ func freezingProxy(t *testing.T, server, trigger string) (string, <-chan struct{
 				continue
 			}
 			track(s)
-			go pipe(s, c, true)
-			go pipe(c, s, false)
+			silent := new(atomic.Bool)
+			go pipe(s, c, silent, true)
+			go pipe(c, s, silent, false)
 		}
 	}()
 	return ln.Addr().String(), signal
@@ -170,13 +181,7 @@ func TestSingleWrite_HostLostLeavesNoLock(t *testing.T) {
 			heartbeats := heartbeatrepo.New(db)
 			require.NoError(t, heartbeats.Upsert(bg, "g", "c", []string{"t"}))
 			require.NoError(t, consumerprogressrepo.New(db).CommitOffset(bg, "g", 1, partition, 1))
-			cfg, err := mysqldriver.ParseDSN(os.Getenv(envMySQLDSN))
-			require.NoError(t, err)
-			addr, frozen := freezingProxy(t, cfg.Addr, c.trigger)
-			cfg.Addr, cfg.DBName, cfg.ParseTime = addr, dbName(t, db), true
-			cfg.InterpolateParams = true // 使语句随 trigger 一次发出
-			lost, err := gorm.Open(mysql.Open(cfg.FormatDSN()), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-			require.NoError(t, err)
+			lost, frozen := openFaulty(t, db, c.trigger, true)
 
 			ctx, cancel := context.WithCancel(bg)
 			defer cancel()
@@ -187,14 +192,133 @@ func TestSingleWrite_HostLostLeavesNoLock(t *testing.T) {
 				t.Fatal("未执行到该语句")
 			}
 			time.Sleep(time.Second) // 等待服务器执行完该语句
-			var open int64
-			require.NoError(t, db.Raw("SELECT COUNT(*) FROM information_schema.INNODB_TRX t JOIN information_schema.PROCESSLIST p ON p.ID = t.trx_mysql_thread_id WHERE p.DB = DATABASE()").Scan(&open).Error)
-			assert.Zero(t, open, "遗留了未结束的事务")
+			assert.Zero(t, openTransactions(t, db), "遗留了未结束的事务")
 			ctx, cancelUpsert := context.WithTimeout(bg, 5*time.Second)
 			defer cancelUpsert()
 			assert.NoError(t, heartbeats.Upsert(ctx, "g", "c", []string{"t"}), "心跳无法写入")
 		})
 	}
+}
+
+// openFaulty 返回经由 faultyProxy 的连接池
+func openFaulty(t *testing.T, db *gorm.DB, trigger string, all bool) (*gorm.DB, <-chan struct{}) {
+	t.Helper()
+	cfg, err := mysqldriver.ParseDSN(os.Getenv(envMySQLDSN))
+	require.NoError(t, err)
+	addr, fired := faultyProxy(t, cfg.Addr, trigger, all)
+	cfg.Addr, cfg.DBName, cfg.ParseTime = addr, dbName(t, db), true
+	cfg.InterpolateParams = true // 使语句随 trigger 一次发出
+	faulty, err := gorm.Open(mysql.Open(cfg.FormatDSN()), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	return faulty, fired
+}
+
+// 数据库主机断电、网络中断时，已发出的语句不会再有应答，连接也不会断开。
+// 所有操作都须按 ctx 的期限返回，包括正在提交的事务，此后同一连接池须能继续使用。
+func TestContext_HonoredWhenConnectionSilent(t *testing.T) {
+	t.Parallel()
+	const commit = "\x03COMMIT" // 0x03 为 COM_QUERY，避免匹配到 READ UNCOMMITTED
+	for name, c := range map[string]struct {
+		trigger string
+		op      func(ctx context.Context, db *gorm.DB) error
+	}{
+		"发送": {commit, func(ctx context.Context, db *gorm.DB) error {
+			p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db})
+			if err == nil {
+				_, err = p.Send(ctx, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
+			}
+			return err
+		}},
+		"重新均衡": {commit, func(ctx context.Context, db *gorm.DB) error {
+			_, err := consumergrouprepo.New(interfaces.Plain(db)).IncrementAndUpdateAssignments(ctx, "g", nil)
+			return err
+		}},
+		"编号": {commit, func(ctx context.Context, db *gorm.DB) error {
+			_, err := messagerepo.New(interfaces.Plain(db)).AssignSeqs(ctx, 100)
+			return err
+		}},
+		"回滚": {"ROLLBACK", func(ctx context.Context, db *gorm.DB) error {
+			return interfaces.Plain(db).WithContext(ctx).Transaction(func(tx *gorm.DB) error { return errors.New("rollback") })
+		}},
+		"创建 Topic": {"count(*)", func(ctx context.Context, db *gorm.DB) error {
+			return dbmq.NewAdminClient(db).CreateTopic(ctx, dbmq.NewTopicRequest{Name: "new", NumPartitions: 1})
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", 1, nil)
+			send(t, newProducer(t, db), "t", 1)
+			faulty, fired := openFaulty(t, db, c.trigger, false)
+			run := func() error {
+				ctx, cancel := context.WithTimeout(bg, 2*time.Second)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- c.op(ctx, faulty) }()
+				select {
+				case err := <-done:
+					return err
+				case <-time.After(10 * time.Second):
+					t.Fatal("ctx 到期后仍未返回")
+					return nil
+				}
+			}
+			require.Error(t, run())
+			select {
+			case <-fired:
+			default:
+				t.Fatal("未执行到该语句")
+			}
+			if name == "回滚" {
+				require.EqualError(t, run(), "rollback")
+			} else {
+				require.NoError(t, run(), "静默的连接不得留在连接池中")
+			}
+		})
+	}
+}
+
+// 只读快照中途主机断电时，遗留的快照会使整个数据库停止 purge，须很快释放。
+func TestSnapshot_HostLostReleased(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		trigger string
+		op      func(ctx context.Context, db *gorm.DB) error
+	}{
+		"编号": {"AS now_us FROM mq_message_sequence", func(ctx context.Context, db *gorm.DB) error {
+			_, err := messagerepo.New(interfaces.Plain(db)).AssignSeqs(ctx, 100)
+			return err
+		}},
+		"统计": {"mq_consumer_group_progress", func(ctx context.Context, db *gorm.DB) error {
+			_, err := query.NewConsumerQuery(interfaces.Plain(db)).GetStaleProgress(ctx, 5)
+			return err
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", 1, nil)
+			send(t, newProducer(t, db), "t", 1)
+			lost, fired := openFaulty(t, db, c.trigger, true)
+			ctx, cancel := context.WithCancel(bg)
+			defer cancel()
+			go func() { _ = c.op(ctx, lost) }()
+			select {
+			case <-fired:
+			case <-time.After(10 * time.Second):
+				t.Fatal("未执行到该语句")
+			}
+			time.Sleep(time.Second) // 等待服务器执行完该语句
+			assert.Eventually(t, func() bool { return openTransactions(t, db) == 0 }, 25*time.Second, 500*time.Millisecond, "遗留了快照")
+		})
+	}
+}
+
+// openTransactions 返回当前库中未结束的事务数
+func openTransactions(t *testing.T, db *gorm.DB) (n int64) {
+	t.Helper()
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM information_schema.INNODB_TRX t JOIN information_schema.PROCESSLIST p ON p.ID = t.trx_mysql_thread_id WHERE p.DB = DATABASE()").Scan(&n).Error)
+	return n
 }
 
 // 会被其他实例等待的事务空闲过久时，MySQL 必须断开它并释放行锁；正常结束的事务不得改变连接的会话设置。

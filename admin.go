@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/db/migration"
@@ -83,7 +84,7 @@ func (ac *AdminClient) CreateTopics(ctx context.Context, requests []NewTopicRequ
 		result.Results[i] = TopicResult{Name: req.Name}
 
 		// 验证请求参数
-		if err := ac.validateTopicRequest(req); err != nil {
+		if err := ac.validateTopicRequest(ctx, req); err != nil {
 			result.Results[i].Error = err
 			continue
 		}
@@ -175,6 +176,8 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 		}
 	}
 
+	// 按固定顺序加锁，避免同时删除同一批 Topic 时死锁
+	topicNames = slices.Sorted(slices.Values(topicNames))
 	deleteAll := func(tx *gorm.DB) error {
 		// 先锁住 Topic，等待正在写入它的事务结束，并阻止新的写入，否则删除之后仍会有消息提交
 		for _, topicName := range topicNames {
@@ -205,7 +208,7 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 		}
 		return nil
 	}
-	// 与正在写入或编号的事务加锁顺序不同，可能死锁
+	// 与正在写入的事务加锁顺序不同，可能死锁
 	return interfaces.RetryDeadlock(func() error {
 		return interfaces.Guarded(ac.db).WithContext(ctx).Transaction(deleteAll)
 	})
@@ -220,7 +223,7 @@ type TopicDescription struct {
 }
 
 // validateTopicRequest 验证Topic创建请求
-func (ac *AdminClient) validateTopicRequest(req NewTopicRequest) error {
+func (ac *AdminClient) validateTopicRequest(ctx context.Context, req NewTopicRequest) error {
 	if req.Name == "" {
 		return &ErrInvalidTopic{"topic name cannot be empty"}
 	}
@@ -240,7 +243,7 @@ func (ac *AdminClient) validateTopicRequest(req NewTopicRequest) error {
 
 	// 检查Topic是否已存在
 	var count int64
-	err := ac.db.Model(&topicrepo.TopicPO{}).Where("topic_name = ?", req.Name).Count(&count).Error
+	err := ac.db.WithContext(ctx).Model(&topicrepo.TopicPO{}).Where("topic_name = ?", req.Name).Count(&count).Error
 	if err != nil {
 		return fmt.Errorf("failed to check topic existence: %w", err)
 	}

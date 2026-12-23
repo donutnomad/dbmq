@@ -10,13 +10,14 @@ import (
 	"github.com/donutnomad/dbmq/internal/types"
 	"github.com/donutnomad/dbmq/logger"
 	"github.com/donutnomad/gt"
+	"github.com/samber/lo"
 )
 
 // 清理过期消息
 type cleanerTask struct {
 	cfg *CoordinatorConfig
 	repos
-	// 每隔多久重新读取保留策略和消费低水位线：清理可能持续很久，期间可能有新的消费组上线
+	// 每隔多久重新读取保留策略和消费低水位线：清理可能持续很久，期间可能有新的消费组上线，其他分区也会有消息过期
 	reloadInterval time.Duration
 }
 
@@ -58,15 +59,26 @@ func (c *cleanerTask) cleanMessages(ctx context.Context, log *slog.Logger) (dele
 	const batchSize = 1000
 	limits, queue, err := c.cleanLimits(ctx)
 	loaded := time.Now()
+	checked := make(map[types.PartitionInfo]time.Time) // 各分区上次检查的时间
 	for err == nil && len(queue) > 0 {
 		if time.Since(loaded) > c.reloadInterval {
-			if limits, _, err = c.cleanLimits(ctx); err != nil {
+			c.cleanHeartbeats(ctx, log)
+			var all []types.PartitionInfo
+			if limits, all, err = c.cleanLimits(ctx); err != nil {
 				break
 			}
 			loaded = time.Now()
+			// 重新加入新增的分区，以及距上次检查已超过检查间隔的分区
+			queued := lo.Keyify(queue)
+			for _, p := range all {
+				if _, ok := queued[p]; !ok && time.Since(checked[p]) >= c.cfg.RetentionCheckInterval {
+					queue = append(queue, p)
+				}
+			}
 		}
 		p := queue[0]
 		queue = queue[1:]
+		checked[p] = time.Now()
 		limit, ok := limits[p]
 		if !ok { // Topic 已删除
 			continue
@@ -141,7 +153,9 @@ func (c *cleanerTask) cleanHeartbeats(ctx context.Context, log *slog.Logger) {
 			break
 		}
 
-		deletedCount, err := c.heartbeatRepo.DeleteExpired(ctx, c.cfg.HeartbeatRetentionAge, cleanupBatchSize)
+		stepCtx, cancel := context.WithTimeout(ctx, cleanStepTimeout)
+		deletedCount, err := c.heartbeatRepo.DeleteExpired(stepCtx, c.cfg.HeartbeatRetentionAge, cleanupBatchSize)
+		cancel()
 		if err != nil {
 			log.Error("Failed to clean expired heartbeats", "error", err)
 			break

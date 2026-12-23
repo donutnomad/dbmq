@@ -71,7 +71,11 @@ func (q *clusterQueryMySQL) GetMessageTableStats(ctx context.Context) (*TableSta
 		if err := conn.Exec("SET @dbmq_stats_expiry = @@SESSION.information_schema_stats_expiry, SESSION information_schema_stats_expiry = 0").Error; err != nil {
 			return err
 		}
-		defer conn.WithContext(context.WithoutCancel(ctx)).Exec("SET SESSION information_schema_stats_expiry = @dbmq_stats_expiry")
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			conn.WithContext(ctx).Exec("SET SESSION information_schema_stats_expiry = @dbmq_stats_expiry")
+		}()
 		return conn.Raw(`
 			SELECT
 				COALESCE(TABLE_ROWS, 0) AS estimated_rows,

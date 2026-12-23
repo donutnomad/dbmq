@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"gorm.io/gorm"
@@ -16,6 +16,8 @@ import (
 //   - DisableNestedTransaction：在使用方的事务中写入时，需要用保存点撤销失败的写入再重试
 //   - SkipDefaultTransaction：gorm 默认把单条写入包在事务中，执行后、提交前主机断电会遗留行锁直到 wait_timeout；
 //     例如 Leader 清理心跳时断电，会使某个消费者的心跳无法写入，其消费组再也无法重新均衡
+//
+// 用返回的连接开启事务时，提交与回滚也受 ctx 限制，见 txPool
 func Plain(db DB) DB {
 	switch d := db.(type) {
 	case nil:
@@ -48,6 +50,9 @@ func plainSession(db *gorm.DB) *gorm.DB {
 	case *gorm.PreparedStmtTX:
 		setPool(db, pool.Tx)
 	}
+	if pool, ok := db.Statement.ConnPool.(*sql.DB); ok {
+		setPool(db, txPool{DB: pool})
+	}
 	return db
 }
 
@@ -72,57 +77,86 @@ type guardedDB struct{ base }
 
 func (d guardedDB) WithContext(ctx context.Context) *gorm.DB {
 	db := plainSession(d.base.WithContext(ctx))
-	if pool, ok := db.Statement.ConnPool.(*sql.DB); ok {
-		setPool(db, guardedPool{pool})
+	if pool, ok := db.Statement.ConnPool.(txPool); ok {
+		pool.guarded = true
+		setPool(db, pool)
 	}
 	return db
 }
 
-type guardedPool struct{ *sql.DB }
+// txPool 开启的事务，其提交与回滚也受 ctx 限制。
+//
+// sql.Tx 的 Commit 和 Rollback 不受 ctx 限制：数据库主机断电、网络中断或防火墙丢弃会话时，会一直等到 TCP 放弃（数分钟以上）。
+// 期间 Send 不返回；Leader 的续约走其他连接，仍然有效，但它不再处理任何消费组，也没有实例接管。
+// 因 ctx 到期而返回错误时，事务可能已经提交
+type txPool struct {
+	*sql.DB
+	guarded bool // 见 Guarded
+}
 
-func (p guardedPool) GetDBConn() (*sql.DB, error) { return p.DB, nil }
+func (p txPool) GetDBConn() (*sql.DB, error) { return p.DB, nil }
 
 // BeginTx 实现 gorm.ConnPoolBeginner
-func (p guardedPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+func (p txPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	var stmts []string
+	if p.guarded {
+		stmts = append(stmts, "SET @dbmq_wait_timeout = @@SESSION.wait_timeout, SESSION wait_timeout = "+orphanTxTimeout)
+	}
+	begin := "START TRANSACTION"
+	if opts != nil {
+		if opts.Isolation != sql.LevelDefault {
+			stmts = append(stmts, "SET TRANSACTION ISOLATION LEVEL "+opts.Isolation.String())
+		}
+		if opts.ReadOnly {
+			begin += " READ ONLY"
+		}
+	}
 	conn, err := p.DB.Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	tx := &guardedTx{conn: conn}
-	if _, err = conn.ExecContext(ctx, "SET @dbmq_wait_timeout = @@SESSION.wait_timeout, SESSION wait_timeout = "+orphanTxTimeout); err == nil {
-		tx.Tx, err = conn.BeginTx(ctx, opts)
-	}
-	if err != nil {
-		tx.release()
-		return nil, err
+	tx := &connTx{Conn: conn, ctx: ctx, guarded: p.guarded}
+	for _, stmt := range append(stmts, begin) {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			tx.release(true)
+			return nil, err
+		}
 	}
 	return tx, nil
 }
 
-type guardedTx struct {
-	*sql.Tx
-	conn *sql.Conn
-	once sync.Once
+type connTx struct {
+	*sql.Conn // 固定在同一条连接上，断开后不会自动重连
+	ctx       context.Context
+	guarded   bool
+	done      atomic.Bool
 }
 
-func (t *guardedTx) Commit() error {
-	defer t.release()
-	return t.Tx.Commit()
+func (t *connTx) Commit() error   { return t.end("COMMIT") }
+func (t *connTx) Rollback() error { return t.end("ROLLBACK") }
+
+func (t *connTx) end(stmt string) error {
+	if !t.done.CompareAndSwap(false, true) {
+		return sql.ErrTxDone
+	}
+	err := t.ctx.Err()
+	if err == nil {
+		_, err = t.Conn.ExecContext(t.ctx, stmt)
+	}
+	t.release(err != nil)
+	return err
 }
 
-func (t *guardedTx) Rollback() error {
-	defer t.release()
-	return t.Tx.Rollback()
-}
-
-// release 恢复会话设置并归还连接；无法恢复时丢弃连接，避免影响使用方
-func (t *guardedTx) release() {
-	t.once.Do(func() {
+// release 归还连接。事务未正常结束或无法恢复会话设置时断开连接：未提交的写入随之回滚，也不会影响之后的使用者
+func (t *connTx) release(discard bool) {
+	if t.guarded && !discard {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if _, err := t.conn.ExecContext(ctx, "SET SESSION wait_timeout = @dbmq_wait_timeout"); err != nil {
-			_ = t.conn.Raw(func(any) error { return driver.ErrBadConn })
-		}
-		_ = t.conn.Close()
-	})
+		_, err := t.Conn.ExecContext(ctx, "SET SESSION wait_timeout = @dbmq_wait_timeout")
+		discard = err != nil
+	}
+	if discard {
+		_ = t.Conn.Raw(func(any) error { return driver.ErrBadConn })
+	}
+	_ = t.Conn.Close()
 }
