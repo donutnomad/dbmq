@@ -256,6 +256,23 @@ func TestPoll_CommitWakesWaitingPoll(t *testing.T) {
 	})
 }
 
+// 使用方传入切片后可能复用它，例如在循环中创建多个消费者，不得影响已有的订阅。
+func TestSubscribe_CallerReusesSlice(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "a", 1, nil)
+	createTopic(t, db, "b", 1, nil)
+	topics := []string{"a"}
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g", ClientID: "c"}, topics...)
+	topics[0] = "b"
+	startCoordinator(t, db)
+	waitReady(t, c)
+	time.Sleep(time.Second) // 至少一次心跳
+	var subscribed string
+	require.NoError(t, db.Raw("SELECT subscribed_topics FROM mq_consumer_heartbeats").Scan(&subscribed).Error)
+	assert.JSONEq(t, `["a"]`, subscribed)
+}
+
 // 编号推迟时（Leader 切换、磁盘卡顿），Poll 应在编号完成后很快返回，而非等满 timeout。
 func TestPoll_LateNumbering(t *testing.T) {
 	t.Parallel()

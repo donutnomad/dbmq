@@ -281,6 +281,7 @@ func corsMiddleware() gin.HandlerFunc {
 
 ### 智能通知合并
 Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避免高吞吐场景下的惊群效应。每个分区同时只有一个 goroutine 在发送通知，避免 Redis 挂起时堆积。
+通知在后台发送：发送后立即退出的进程（命令行工具、定时任务）须在退出前调用 `Producer.Flush`，否则空闲的消费者要等满 Poll 的 `timeout` 才能收到。
 
 在使用方的事务中发送时，通知早于提交，因此改发内容为 `uncommitted` 的通知，不参与合并；消费者收到后会在 5 秒内反复检查，提交更晚的消息要等到 `timeout`。
 

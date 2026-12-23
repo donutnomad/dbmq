@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
@@ -107,7 +108,7 @@ func NewConsumer(config ConsumerConfig, opts ...ConsumerOption) (*Consumer, erro
 // SubscribeTopics 注册消费者要监听的Topic列表
 // 必须在第一次调用Poll之前调用, 同时触发消费者加入消费组并开始心跳
 func (c *Consumer) SubscribeTopics(topics ...string) {
-	c.actor.SubscribeTopics(topics...)
+	c.actor.SubscribeTopics(slices.Clone(topics)...) // 调用方可能复用传入的切片
 }
 
 // Close 优雅关闭消费者，停止所有循环并最后提交一次偏移量。

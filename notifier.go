@@ -141,7 +141,9 @@ func (n *RedisNotifier) run() {
 		var retry <-chan time.Time
 		if len(channels) > 0 {
 			n.receive(channels, changed)
-			n.healthy.Store(false)
+			if n.healthy.Swap(false) {
+				n.wake() // 此后收不到通知，等待者须改为定期检查，见 ConsumerActor 中 ResetMerge 失败后的处理
+			}
 			retry = time.After(pubsubRetry)
 		}
 		select {

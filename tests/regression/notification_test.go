@@ -3,6 +3,7 @@
 package regression
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -229,6 +230,76 @@ func TestNotification_FrozenConnection(t *testing.T) {
 		recovered = recovered || wokenByNotification(t, c, p, topic)
 	}
 	require.True(t, recovered, "连接失效后通知未恢复")
+}
+
+// Redis 宕机后，已在空闲等待的 Poll 不会再收到通知，须改为定期检查，而不是等满 timeout。
+func TestNotification_RedisDownWhileIdle(t *testing.T) {
+	t.Parallel()
+	addr := os.Getenv(envRedisAddr)
+	if addr == "" {
+		t.Skipf("%s 未设置", envRedisAddr)
+	}
+	proxy, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	freeze := forward(t, proxy, addr)
+	db := newDB(t)
+	topic := fmt.Sprintf("regression-idle-%d", time.Now().UnixNano())
+	createTopic(t, db, topic, 1, nil)
+	c, _ := startNotified(t, db, redis.NewClient(&redis.Options{Addr: proxy.Addr().String()}), topic)
+	waitReady(t, c)
+	received := make(chan int, 1)
+	go func() {
+		ms, _ := c.Poll(bg, time.Minute)
+		received <- len(ms)
+	}()
+	time.Sleep(22 * time.Second) // 订阅生效后会主动检查 20 秒
+	require.NoError(t, proxy.Close())
+	freeze()
+	time.Sleep(7 * time.Second) // 等待消费者发现连接失效
+	send(t, newProducer(t, db), topic, 1)
+	select {
+	case n := <-received:
+		assert.Equal(t, 1, n)
+	case <-time.After(8 * time.Second):
+		t.Fatal("Redis 宕机后，空闲的 Poll 一直没有检查新消息")
+	}
+}
+
+// 发送后立即退出的进程可以用 Flush 等待通知发出。Redis 无应答时须按 ctx 的期限返回。
+func TestProducer_Flush(t *testing.T) {
+	t.Parallel()
+	addr := os.Getenv(envRedisAddr)
+	if addr == "" {
+		t.Skipf("%s 未设置", envRedisAddr)
+	}
+	proxy, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	freeze := forward(t, proxy, addr)
+	rdb := redis.NewClient(&redis.Options{Addr: proxy.Addr().String()})
+	defer rdb.Close()
+	direct := redis.NewClient(&redis.Options{Addr: addr})
+	defer direct.Close()
+	db := newDB(t)
+	topic := fmt.Sprintf("regression-flush-%d", time.Now().UnixNano())
+	createTopic(t, db, topic, 20, nil)
+	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: true})
+	require.NoError(t, err)
+	require.NoError(t, p.Flush(bg), "尚未发送时立即返回")
+
+	send(t, p, topic, 20)
+	require.NoError(t, p.Flush(bg))
+	notified, err := direct.Keys(bg, "*"+topic+"*").Result()
+	require.NoError(t, err)
+	assert.Len(t, notified, 20, "返回时各分区的通知都须已发出")
+
+	freeze()
+	require.NoError(t, direct.Del(bg, notified...).Err())
+	send(t, p, topic, 1)
+	ctx, cancel := context.WithTimeout(bg, 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	assert.ErrorIs(t, p.Flush(ctx), context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 2*time.Second)
 }
 
 // 在使用方的事务中发送：通知先于提交到达，提交后仍须及时收到，而不是等满 timeout。

@@ -301,6 +301,27 @@ func (p *Producer) sendBatchNotifications(ctx context.Context, targets []notifyT
 	}
 }
 
+// Flush 等待后台的通知发送完毕，用于发送后立即退出的进程（命令行工具、定时任务）。
+// 消息在 Send 返回时已经写入，不调用 Flush 也不会丢失；但通知可能来不及发出，空闲的消费者要等满 Poll 的 timeout 才能收到。
+// 须在停止发送之后调用。通知发送失败时只记录日志，不返回错误
+func (p *Producer) Flush(ctx context.Context) error {
+	for {
+		pending := false
+		p.notifying.Range(func(_, requested any) bool {
+			pending = requested.(*atomic.Int64).Load() > 0
+			return !pending
+		})
+		if !pending {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
 // sendNotification 发送智能通知到Redis
 // 使用Lua脚本确保原子性，实现"智能通知合并"逻辑
 func (p *Producer) sendNotification(ctx context.Context, target notifyTarget) {
