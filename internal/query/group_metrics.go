@@ -233,8 +233,12 @@ func loadHeartbeats(tx *gorm.DB, groupIDs []string) (map[string][]heartbeatrepo.
 
 // onlineHeartbeats 筛选未下线且心跳未超时的消费者。心跳由数据库写入时间，因此也以数据库时间判断
 func onlineHeartbeats(tx *gorm.DB) *gorm.DB {
+	return heartbeatsWithin(tx, consumerHeartbeatTimeout)
+}
+
+func heartbeatsWithin(tx *gorm.DB, timeout time.Duration) *gorm.DB {
 	return tx.Model(&heartbeatrepo.HeartbeatPO{}).
-		Where("offline = FALSE AND last_heartbeat > NOW(3) - INTERVAL ? SECOND", int(consumerHeartbeatTimeout.Seconds()))
+		Where("offline = FALSE AND last_heartbeat > NOW(3) - INTERVAL ? SECOND", int(timeout.Seconds()))
 }
 
 // newGroupMetrics 根据在线成员的心跳生成消费组的成员与状态。topic 非空时，成员只列出该 Topic 的分区

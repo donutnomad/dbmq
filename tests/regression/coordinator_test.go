@@ -4,6 +4,7 @@ package regression
 
 import (
 	"context"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -84,7 +85,45 @@ func TestCoordinator_GroupNameCase(t *testing.T) {
 // 表结构已完整时，InitDB 不得执行 DDL：运行服务的账号可能没有建表权限。
 func TestInitDB_NoDDLWhenComplete(t *testing.T) {
 	t.Parallel()
-	db := newDB(t)
+	script, err := os.ReadFile("../../internal/migrations/create_tables.sql")
+	require.NoError(t, err)
+	columns := func(db *gorm.DB) (v []string) { // 不比较注释与 ON UPDATE：更新时间总由程序写入
+		require.NoError(t, db.Raw("SELECT CONCAT_WS(' ', table_name, column_name, column_type, is_nullable, column_default, REPLACE(extra, ' on update CURRENT_TIMESTAMP(3)', '')) FROM information_schema.columns"+
+			" WHERE table_schema = DATABASE() ORDER BY 1").Scan(&v).Error)
+		return v
+	}
+	initialized := newDB(t)
+	for name, prepare := range map[string]func(db *gorm.DB){
+		"init-db": func(db *gorm.DB) { require.NoError(t, dbmq.NewAdminClient(db).InitDB()) },
+		"script":  func(db *gorm.DB) { execScript(t, db, string(script)) },
+		"script-old-index-name": func(db *gorm.DB) {
+			execScript(t, db, strings.ReplaceAll(string(script), "`idx_unique_assignment`", "`uk_assignment`"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := newEmptyDB(t)
+			prepare(db)
+			assert.Equal(t, columns(initialized), columns(db))
+			assertNoDDL(t, db)
+		})
+	}
+	t.Run("migrated", func(t *testing.T) {
+		db := newLegacyDB(t, 10, 5)
+		require.NoError(t, dbmq.NewAdminClient(db).MigrateToSeq(bg, true))
+		assertNoDDL(t, db)
+	})
+	t.Run("adds-missing", func(t *testing.T) {
+		db := newDB(t)
+		require.NoError(t, db.Exec("ALTER TABLE mq_consumer_heartbeats DROP COLUMN offline_at, DROP INDEX idx_last_heartbeat").Error)
+		require.NoError(t, db.Exec("DROP TABLE mq_manual_partition_assignments").Error)
+		require.NoError(t, dbmq.NewAdminClient(db).InitDB())
+		assert.Equal(t, columns(initialized), columns(db))
+		assert.Equal(t, indexes(t, initialized, "mq_consumer_heartbeats"), indexes(t, db, "mq_consumer_heartbeats"))
+	})
+}
+
+func assertNoDDL(t *testing.T, db *gorm.DB) {
+	t.Helper()
 	recorder := &ddlRecorder{Interface: db.Logger}
 	require.NoError(t, dbmq.NewAdminClient(db.Session(&gorm.Session{Logger: recorder})).InitDB())
 	assert.Empty(t, recorder.ddl)

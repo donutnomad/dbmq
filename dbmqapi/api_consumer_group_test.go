@@ -91,7 +91,7 @@ func TestDeleteProgressRejectsActiveGroup(t *testing.T) {
 			detached: []query.DetachedProgressDTO{{GroupID: "g1", Topic: "t1"}},
 		},
 		ProgressRepo:  repo,
-		HeartbeatRepo: stubHeartbeatRepo{active: []*heartbeat.Heartbeat{{}}},
+		HeartbeatRepo: stubHeartbeatRepo{active: []*heartbeat.Heartbeat{{SubscribedTopics: []string{"T1"}}}},
 	}}
 
 	_, err := api.DeleteStaleProgress(context.Background(), "g1", DeleteStaleProgressReq{Topic: "t1"})

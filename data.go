@@ -115,7 +115,7 @@ type ConsumerConfig struct {
 	NotificationEnabled       bool                  // 是否启用Redis实时通知优化
 	HeartbeatInterval         time.Duration         // 心跳间隔，用于向协调器报告存活状态
 	HeartbeatOperationTimeout time.Duration         // 单次心跳数据库操作的超时时间
-	Topics                    []string              // 要订阅的Topic列表
+	Topics                    []string              // 不会自动订阅，须调用 SubscribeTopics
 	PollFetchLimit            int                   // 每次Poll操作从单个分区最多拉取的消息数，一次拉取的总字节数另有上限（见 message.Repo.FetchBatch）
 	PollFetchTimeout          time.Duration         // Poll操作中数据库查询的超时时间，默认5秒；须足以传输最大的单条消息
 	ConsumeStrategy           ConsumeStrategy       // 消费策略，决定消费者首次注册时从哪里开始消费

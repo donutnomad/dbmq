@@ -102,7 +102,7 @@ CREATE TABLE `mq_manual_partition_assignments` (
     `partition` INT UNSIGNED NOT NULL COMMENT '分区号',
     `created_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '创建时间',
     `updated_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3) COMMENT '最后更新时间',
-    UNIQUE KEY `uk_assignment` (`group_id`, `consumer_id_pattern`, `topic`, `partition`) COMMENT '确保同一分配规则不重复'
+    UNIQUE KEY `idx_unique_assignment` (`group_id`, `consumer_id_pattern`, `topic`, `partition`) COMMENT '确保同一分配规则不重复'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='手动分区分配配置表';
 
 -- 协调器 Leader 选举锁表（基于 CAS 方式，由 dbleader 库管理）

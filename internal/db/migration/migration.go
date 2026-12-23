@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo/consumergrouprepo"
@@ -78,6 +80,62 @@ func ApplySchemas(db interfaces.DB) error {
 	return exclusive(context.Background(), db, initLockWait, applySchemas)
 }
 
+// ensureTables 创建缺少的表、列和索引，不修改已有的列。
+//
+// 不用 gorm 的 AutoMigrate：列注释不同它也会执行 ALTER，而 create_tables.sql 与迁移工具建的列带有注释，
+// 没有建表权限的服务账号因此无法启动。
+func ensureTables(db *gorm.DB, models ...any) error {
+	for _, model := range models {
+		stmt := &gorm.Statement{DB: db}
+		if err := stmt.Parse(model); err != nil {
+			return err
+		}
+		exists, err := hasTable(db, stmt.Schema.Table)
+		if err != nil {
+			return err
+		}
+		migrator := db.Migrator()
+		if !exists {
+			if err := migrator.CreateTable(model); err != nil {
+				return err
+			}
+			continue
+		}
+		columns, err := migrator.ColumnTypes(model)
+		if err != nil {
+			return err
+		}
+		for _, name := range stmt.Schema.DBNames {
+			if slices.ContainsFunc(columns, func(c gorm.ColumnType) bool { return strings.EqualFold(c.Name(), name) }) {
+				continue
+			}
+			if err := migrator.AddColumn(model, name); err != nil {
+				return err
+			}
+		}
+		indexes, err := migrator.GetIndexes(model)
+		if err != nil {
+			return err
+		}
+		for _, want := range stmt.Schema.ParseIndexes() {
+			var fields []string
+			for _, f := range want.Fields {
+				fields = append(fields, f.DBName)
+			}
+			if slices.ContainsFunc(indexes, func(have gorm.Index) bool { // 旧版 create_tables.sql 中的唯一索引名称不同
+				unique, _ := have.Unique()
+				return have.Name() == want.Name || slices.Equal(have.Columns(), fields) && unique == (want.Class == "UNIQUE")
+			}) {
+				continue
+			}
+			if err := migrator.CreateIndex(model, want.Name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func applySchemas(db *gorm.DB) error {
 	legacy, err := hasTable(db, legacyProgressTable)
 	if err != nil {
@@ -89,7 +147,7 @@ func applySchemas(db *gorm.DB) error {
 	if err := checkMessageTable(db); err != nil {
 		return err
 	}
-	if err := db.AutoMigrate(
+	if err := ensureTables(db,
 		topicrepo.TopicPO{},
 		messagerepo.MessagePO{},
 		messagerepo.BatchPO{},

@@ -2,8 +2,11 @@ package dbmqapi
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"time"
 
+	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
 	"github.com/donutnomad/dbmq/internal/query"
 )
 
@@ -149,11 +152,16 @@ func (a *consumerGroupAPI) TriggerRebalance(ctx context.Context, groupId string)
 }
 
 // checkInactive 消费组在线时报错。在线消费组的进度被删除后，下次重新均衡会按消费策略重新确定位置：
-// latest 会跳过全部积压，earliest 会从头重新投递
-func (a *consumerGroupAPI) checkInactive(ctx context.Context, groupId string) error {
-	members, err := a.deps.HeartbeatRepo.FindActive(ctx, groupId, defaultHeartbeatTimeout)
+// latest 会跳过全部积压，earliest 会从头重新投递。topic 非空时只检查订阅了它的成员：已不再订阅的，其进度可以删除
+func (a *consumerGroupAPI) checkInactive(ctx context.Context, groupId, topic string) error {
+	members, err := a.deps.HeartbeatRepo.FindActive(ctx, groupId, query.PossiblyOnlineTimeout)
 	if err != nil {
 		return err
+	}
+	if topic != "" {
+		members = slices.DeleteFunc(members, func(m *heartbeat.Heartbeat) bool {
+			return !slices.ContainsFunc(m.SubscribedTopics, func(name string) bool { return strings.EqualFold(name, topic) })
+		})
 	}
 	if len(members) > 0 {
 		return conflict("consumer group %s has %d active consumers, stop them first", groupId, len(members))
@@ -162,7 +170,7 @@ func (a *consumerGroupAPI) checkInactive(ctx context.Context, groupId string) er
 }
 
 func (a *consumerGroupAPI) Delete(ctx context.Context, groupId string) (MessageResp, error) {
-	if err := a.checkInactive(ctx, groupId); err != nil {
+	if err := a.checkInactive(ctx, groupId, ""); err != nil {
 		return MessageResp{}, err
 	}
 
@@ -229,7 +237,7 @@ func (a *consumerGroupAPI) DeleteStaleProgress(ctx context.Context, groupId stri
 		staleDays = defaultStaleDays
 	}
 
-	if err := a.checkInactive(ctx, groupId); err != nil {
+	if err := a.checkInactive(ctx, groupId, req.Topic); err != nil {
 		return MessageResp{}, err
 	}
 
@@ -258,7 +266,7 @@ func (a *consumerGroupAPI) DeleteStaleProgress(ctx context.Context, groupId stri
 }
 
 func (a *consumerGroupAPI) DeleteDetachedProgress(ctx context.Context, groupId string, req DeleteDetachedProgressReq) (MessageResp, error) {
-	if err := a.checkInactive(ctx, groupId); err != nil {
+	if err := a.checkInactive(ctx, groupId, req.Topic); err != nil {
 		return MessageResp{}, err
 	}
 

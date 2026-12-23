@@ -207,9 +207,43 @@ func TestAPI_DeleteProgressOnline(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, call("DELETE", "/consumer-groups/G/stale-progress", body, nil))
 	assert.EqualValues(t, 1, countRows(t, db, "mq_consumer_group_progress"))
 
+	require.NoError(t, db.Exec("UPDATE mq_consumer_heartbeats SET last_heartbeat = NOW(3) - INTERVAL 40 SECOND").Error)
+	assert.Equal(t, http.StatusConflict, call("DELETE", "/consumer-groups/g/stale-progress", body, nil), "心跳间隔可能超过 30 秒")
+	assert.Equal(t, http.StatusConflict, call("DELETE", "/consumer-groups/g", "", nil), "心跳间隔可能超过 30 秒")
+
 	require.NoError(t, db.Exec("UPDATE mq_consumer_heartbeats SET last_heartbeat = NOW(3) - INTERVAL 5 MINUTE").Error)
 	assert.Equal(t, http.StatusOK, call("DELETE", "/consumer-groups/g/stale-progress", body, nil), "离线后可以删除")
 	assert.EqualValues(t, 0, countRows(t, db, "mq_consumer_group_progress"))
+}
+
+// 在线消费组已不再订阅的 Topic 可以下线，不必停止消费组，也不影响它的其他进度。
+func TestAPI_RetireTopicOfOnlineGroup(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	call := newAPI(t, db)
+	p := newProducer(t, db)
+	for _, topic := range []string{"orders", "legacy", "legacy2"} {
+		createTopic(t, db, topic, 1, nil)
+		send(t, p, topic, 1)
+	}
+	assignAll(t, db)
+	backdate(t, db, 30)
+	for _, topic := range []string{"orders", "legacy", "legacy2"} {
+		send(t, p, topic, 1)
+		require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_progress (group_id, topic, `partition`, last_consumed_seq, generation_id) VALUES ('g', ?, 0, ?, 1)", topic, seqsOf(t, db, topic, 0)[0]).Error)
+	}
+	assignAll(t, db)
+	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_generations (group_id, generation_id) VALUES ('g', 1)").Error)
+
+	assert.Equal(t, http.StatusConflict, call("DELETE", "/topics/legacy", "", nil), "消费组停机时无法得知是否仍订阅")
+	require.NoError(t, heartbeatrepo.New(db).Upsert(bg, "G", "c", []string{"Orders"}))
+	assert.Equal(t, http.StatusConflict, call("DELETE", "/topics/orders", "", nil))
+	assert.Equal(t, http.StatusConflict, call("DELETE", "/consumer-groups/g/stale-progress", `{"topic":"orders","partition":0}`, nil))
+	assert.Equal(t, http.StatusOK, call("DELETE", "/topics/legacy", "", nil))
+	assert.Equal(t, http.StatusOK, call("DELETE", "/consumer-groups/g/stale-progress", `{"topic":"legacy2","partition":0}`, nil))
+	var left []string
+	require.NoError(t, db.Raw("SELECT topic FROM mq_consumer_group_progress").Scan(&left).Error)
+	assert.Equal(t, []string{"orders"}, left)
 }
 
 // 同一 Topic、消费组在各表中的大小写可能不同，统计须合并。

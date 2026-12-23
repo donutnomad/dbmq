@@ -159,7 +159,7 @@ func (a *topicAPI) Delete(ctx context.Context, topicName string) (MessageResp, e
 		return MessageResp{}, err
 	}
 	if len(groups) > 0 {
-		return MessageResp{}, conflict("topic %s is subscribed by consumer group %s", topicName, strings.Join(groups, ", "))
+		return MessageResp{}, conflict("topic %s is used by consumer group %s (subscribed by online members, or offline with saved progress)", topicName, strings.Join(groups, ", "))
 	}
 
 	if err := a.deps.AdminClient.DeleteTopics(ctx, []string{topicName}); err != nil {

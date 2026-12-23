@@ -35,7 +35,7 @@ type ConsumerQuery interface {
 	GetAllConsumerGroupsSummary(ctx context.Context) ([]ConsumerGroupMetrics, error)
 	// GetConsumerGroupsByTopic 获取消费指定 Topic 的消费组信息
 	GetConsumerGroupsByTopic(ctx context.Context, topic string) ([]ConsumerGroupMetrics, error)
-	// GetTopicSubscribers 返回订阅了 Topic 的消费组：有消费进度的，以及在线但尚无进度的
+	// GetTopicSubscribers 返回订阅了 Topic 的消费组：有在线成员订阅的，以及没有在线成员但有消费进度的
 	GetTopicSubscribers(ctx context.Context, topic string) ([]string, error)
 	// GetStaleProgress 列出消费严重滞后的进度。
 	// staleDays 表示进度上次消费的消息时间与该 partition 最新消息时间相差至少多少天才视为 stale。
@@ -71,6 +71,10 @@ ORDER BY detached_days DESC
 
 const consumerHeartbeatTimeout = 30 * time.Second
 
+// PossiblyOnlineTimeout 删除进度等不可恢复的操作以此判断消费者是否在线。
+// 比展示用的 consumerHeartbeatTimeout 更长，因为心跳间隔可以配置为 30 秒以上；正常停止的消费者会标记下线，不受影响
+const PossiblyOnlineTimeout = 2 * time.Minute
+
 // NewConsumerQuery 创建消费组查询实例
 func NewConsumerQuery(db interfaces.DB) ConsumerQuery {
 	return &consumerQueryMySQL{db: db}
@@ -98,19 +102,28 @@ func (q *consumerQueryMySQL) GetSubscribedTopics(ctx context.Context, groupID st
 }
 
 func (q *consumerQueryMySQL) GetTopicSubscribers(ctx context.Context, topic string) ([]string, error) {
+	var members []heartbeatrepo.HeartbeatPO
+	if err := heartbeatsWithin(q.db.WithContext(ctx), PossiblyOnlineTimeout).Select("group_id", "subscribed_topics").Find(&members).Error; err != nil {
+		return nil, err
+	}
 	var groups []string
+	online := map[string]bool{} // 以小写为键：数据库比较消费组时不区分大小写
+	for _, m := range members {
+		online[strings.ToLower(m.GroupID)] = true
+		if lo.SomeBy(m.SubscribedTopics, func(name string) bool { return strings.EqualFold(name, topic) }) {
+			groups = append(groups, m.GroupID)
+		}
+	}
+	// 没有在线成员的消费组，无法得知恢复后是否仍订阅，有进度即视为订阅
+	var saved []string
 	if err := q.db.WithContext(ctx).Model(&consumerprogressrepo.ProgressPO{}).Distinct("group_id").
 		Where("topic = ? AND group_id IN (SELECT group_id FROM mq_consumer_group_generations)", topic).
-		Pluck("group_id", &groups).Error; err != nil {
+		Pluck("group_id", &saved).Error; err != nil {
 		return nil, err
 	}
-	var online []heartbeatrepo.HeartbeatPO
-	if err := onlineHeartbeats(q.db.WithContext(ctx)).Select("group_id", "subscribed_topics").Find(&online).Error; err != nil {
-		return nil, err
-	}
-	for _, hb := range online {
-		if lo.SomeBy(hb.SubscribedTopics, func(name string) bool { return strings.EqualFold(name, topic) }) {
-			groups = append(groups, hb.GroupID)
+	for _, g := range saved {
+		if !online[strings.ToLower(g)] {
+			groups = append(groups, g)
 		}
 	}
 	return lo.Uniq(groups), nil
