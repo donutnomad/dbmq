@@ -359,6 +359,7 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 - 隔离级别为 READ COMMITTED 或 REPEATABLE READ；READ UNCOMMITTED 会漏读消息，消费者与编号器会拒绝工作
 - `binlog_format` 为 ROW 或 MIXED；会话的 `autocommit` 不能关闭
 - 所有服务 DSN 的 `loc` 必须一致，并与会话 `time_zone` 相符：不一致时，刚发送的消息可能被当作过期清理，监控页显示的时间也不正确
+- 会话 `time_zone`（包括取自主机的 SYSTEM）使用 UTC 或没有夏令时的时区：夏令时结束、时钟回拨的那一小时内，心跳与选主锁的过期判断最多晚 1 小时，已崩溃的消费者仍会分到分区，崩溃的 Leader 无人接管
 - 使用方必须设置连接池的 `SetMaxIdleConns`，建议与 `SetMaxOpenConns` 相同。Go 默认只保留 2 个空闲连接，并发高时会不断新建连接，耗尽本机端口后报 `can't assign requested address`，发送与消费随之停顿
 - 需要调优`innodb_buffer_pool_size`等参数
 - 建议启用慢查询日志监控
@@ -369,7 +370,9 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 
 ### 协调器部署
 - 应部署多个实例形成高可用集群
-- 通过MySQL全局锁自动选举Leader
+- 通过MySQL全局锁自动选举Leader；正常停止时释放锁，其他实例约 5 秒内接管，崩溃时约 15 秒
+- 锁的归属只按 `leader_ip` 判断，因此 `NodeAddr` 会附加随机后缀，**不要去掉**：两个实例的标识相同时都会成为 Leader，不停地互相触发重新均衡
+- 表结构已完整时，`InitDB` 不执行 DDL，运行服务的账号不需要建表权限
 - `InitDB` 创建默认锁表 `mq_coordinator_leader_lock` 及其成员表；`LockTable` 使用其他表名时，先调用 `AdminClient.InitLeaderLock`
 - 轻量级，主要消耗CPU和数据库连接
 

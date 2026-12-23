@@ -49,9 +49,16 @@ CREATE TABLE IF NOT EXISTS %s_members (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
 )
 
-// CreateLeaderLockTables 创建选主锁表及其成员表，已存在时不做任何事
+// CreateLeaderLockTables 创建选主锁表及其成员表，已存在时不做任何事。
+// 先检查再创建：运行服务的账号可能没有建表权限，而 CREATE TABLE IF NOT EXISTS 在表已存在时也需要该权限
 func CreateLeaderLockTables(db interfaces.DB, lockTable string) error {
-	for _, ddl := range []string{createLeaderLockTable, createLeaderLockMembersTable} {
+	for table, ddl := range map[string]string{lockTable: createLeaderLockTable, lockTable + "_members": createLeaderLockMembersTable} {
+		if exists, err := hasTable(db, table); err != nil || exists {
+			if err != nil {
+				return err
+			}
+			continue
+		}
 		if err := db.Exec(fmt.Sprintf(ddl, lockTable)).Error; err != nil {
 			return err
 		}

@@ -18,13 +18,14 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/manualassignmentrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
+	"github.com/google/uuid"
 )
 
 const leaderLockName = "dbmq:coordinator"
 
 type CoordinatorConfig struct {
 	LockTable              string        // dbleader所在的表名（必填）。InitDB 只创建 mq_coordinator_leader_lock，使用其他表名时先调用 AdminClient.InitLeaderLock
-	NodeAddr               string        // 节点地址标识，用于 leader 选举（必填）
+	NodeAddr               string        // 节点地址标识（必填），用于在锁表中辨认 Leader。会附加随机后缀，各实例相同也能正确选主
 	DB                     interfaces.DB // 数据库连接
 	HeartbeatTimeout       time.Duration // 消费者心跳超时时间，超过此时间认为消费者已死亡
 	RebalanceInterval      time.Duration // 重新均衡检查间隔
@@ -80,7 +81,7 @@ func NewCoordinator(config CoordinatorConfig) *Coordinator {
 	config.DB = interfaces.Plain(config.DB)
 
 	repos := newRepos(config.DB)
-	manager := leader.NewManager(leader.NewMysqlLockStore(interfaces.Guarded(config.DB), config.LockTable), leaderLockName, config.NodeAddr, []leader.LeaderTask{
+	manager := leader.NewManager(leader.NewMysqlLockStore(interfaces.Guarded(config.DB), config.LockTable), leaderLockName, instanceAddr(config.NodeAddr), []leader.LeaderTask{
 		newCoordinatorTask(&config, repos),
 		newCleanerTask(&config, repos),
 	})
@@ -92,13 +93,22 @@ func NewCoordinator(config CoordinatorConfig) *Coordinator {
 	}
 }
 
+// instanceAddr 返回本实例在锁表中的标识。锁的归属只按它判断：两个实例相同时都会成为 Leader，不停地互相触发重新均衡。
+// 过长的地址会被截断，否则写不进锁表的 leader_ip VARCHAR(64)，永远选不出 Leader
+func instanceAddr(nodeAddr string) string {
+	addr := []rune(nodeAddr)
+	return string(addr[:min(len(addr), 55)]) + "#" + uuid.NewString()[:8]
+}
+
 func (c *Coordinator) Start() {
+	c.manager.Online() // Stop 会使其下线
 	c.manager.Start()
 	c.sequencer.start()
 }
 
 func (c *Coordinator) Stop() {
 	c.manager.Stop()
+	c.manager.Offline() // 任务已全部退出，释放锁，其他实例无需等锁过期即可接管
 	c.sequencer.stop()
 }
 

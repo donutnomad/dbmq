@@ -599,7 +599,7 @@ func TestSchema_LeaderMembers(t *testing.T) {
 	require.Eventually(t, coord.IsLeader, readyTimeout, 50*time.Millisecond)
 	require.Eventually(t, func() bool {
 		var n int64
-		return db.Table("custom_lock_members").Where("node_ip = 'n'").Count(&n).Error == nil && n == 1
+		return db.Table("custom_lock_members").Where("node_ip LIKE 'n#%'").Count(&n).Error == nil && n == 1
 	}, readyTimeout, 50*time.Millisecond)
 }
 
