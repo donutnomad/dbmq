@@ -330,7 +330,7 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 ### MySQL要求
 - 必须连接主库，不能使用会把查询分发到从库的读写分离：从库延迟会使消费者越过尚未同步的消息
 - 异步复制下主库故障切换可能丢失最近的事务，包括消费序号计数器的推进；不能接受时使用半同步复制，并设置 `innodb_flush_log_at_trx_commit=1`、`sync_binlog=1`
-- 版本 >= 5.7
+- 版本 >= 8.0
 - 使用方必须设置连接池的 `SetMaxIdleConns`，建议与 `SetMaxOpenConns` 相同。Go 默认只保留 2 个空闲连接，并发高时会不断新建连接，耗尽本机端口后报 `can't assign requested address`，发送与消费随之停顿
 - 需要调优`innodb_buffer_pool_size`等参数
 - 建议启用慢查询日志监控
