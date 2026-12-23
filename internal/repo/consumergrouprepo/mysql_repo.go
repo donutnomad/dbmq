@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/domain/consumergroup"
@@ -12,6 +14,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/repo/manualassignmentrepo"
 	"github.com/donutnomad/dbmq/internal/types"
+	"github.com/samber/lo"
 
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
@@ -75,6 +78,8 @@ func (r *mysqlRepo) incrementGenerationID(ctx context.Context, db interfaces.DB,
 	return generationID, nil
 }
 
+const assignmentChunkSize = 200 // 单条语句更新的成员数
+
 func (r *mysqlRepo) IncrementAndUpdateAssignments(ctx context.Context, groupID string, assignments map[string][]types.PartitionInfo) (uint, error) {
 	var newGenerationID uint
 	err := interfaces.Guarded(r.db).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -85,31 +90,28 @@ func (r *mysqlRepo) IncrementAndUpdateAssignments(ctx context.Context, groupID s
 			return err
 		}
 
-		// Step 2: 在同一事务内更新所有消费者的分区分配
-		activeIDs := make([]string, 0, len(assignments))
-		for consumerID, partitions := range assignments {
-			activeIDs = append(activeIDs, consumerID)
-			hbPartitions := make([]heartbeatrepo.PartitionInfo, len(partitions))
-			for i, p := range partitions {
-				hbPartitions[i] = heartbeatrepo.PartitionInfo{
-					Topic:     p.Topic,
-					Partition: p.Partition,
-				}
+		// Step 2: 在同一事务内更新所有消费者的分区分配。
+		// 多个成员合并为一条语句：期间只要有成员正常下线就须放弃本次分配，逐个更新耗时长，
+		// 滚动发布成员很多的消费组时会一再失败，分区长时间无人消费
+		activeIDs := lo.Keys(assignments)
+		for ids := range slices.Chunk(activeIDs, assignmentChunkSize) {
+			var cases strings.Builder
+			args := []any{newGenerationID}
+			for _, consumerID := range ids {
+				partitions := lo.Map(assignments[consumerID], func(p types.PartitionInfo, _ int) heartbeatrepo.PartitionInfo {
+					return heartbeatrepo.PartitionInfo{Topic: p.Topic, Partition: p.Partition}
+				})
+				cases.WriteString(" WHEN ? THEN ?")
+				args = append(args, consumerID, datatypes.NewJSONSlice(partitions))
 			}
-			updates := map[string]any{
-				"generation_id":       newGenerationID,
-				"assigned_partitions": datatypes.NewJSONSlice(hbPartitions),
-			}
-			result := tx.Model(&heartbeatrepo.HeartbeatPO{}).
-				Where("`group_id` = ?", groupID).
-				Where("`consumer_id` = ?", consumerID).
-				Where("`offline` = FALSE"). // 读取成员之后可能已正常下线，此时放弃本次分配，由下一轮重新计算
-				Updates(updates)
+			result := tx.Exec("UPDATE "+heartbeatrepo.HeartbeatPO{}.TableName()+" SET `generation_id` = ?, `assigned_partitions` = CASE `consumer_id`"+cases.String()+" END"+
+				" WHERE `group_id` = ? AND `consumer_id` IN ? AND `offline` = FALSE", append(args, groupID, ids)...)
 			if result.Error != nil {
-				return fmt.Errorf("failed to update assignment for consumer %s: %w", consumerID, result.Error)
+				return fmt.Errorf("failed to update assignments of group %s: %w", groupID, result.Error)
 			}
-			if result.RowsAffected == 0 {
-				return fmt.Errorf("consumer %s of group %s is offline or not found", consumerID, groupID)
+			if result.RowsAffected != int64(len(ids)) {
+				// 读取成员之后可能已正常下线，此时放弃本次分配，由下一轮重新计算
+				return fmt.Errorf("%d of %d consumers of group %s are offline or not found", int64(len(ids))-result.RowsAffected, len(ids), groupID)
 			}
 		}
 

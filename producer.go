@@ -225,7 +225,7 @@ func (p *Producer) SendBatch(ctx context.Context, messages ...ProducerMessage) (
 
 	return lo.Map(domainMessages, func(domainMsg *message.Message, index int) SendResult {
 		return SendResult{
-			Topic:     domainMsg.Topic,
+			Topic:     messages[index].Topic,
 			Partition: domainMsg.Partition,
 			Offset:    domainMsg.ID, // 使用数据库自动生成的ID作为offset
 		}
@@ -251,7 +251,8 @@ func (p *Producer) routeMessages(ctx context.Context, messages []ProducerMessage
 	propagator := propagation.TraceContext{} // 用于注入追踪上下文
 
 	for _, msg := range messages {
-		partitionCount := topicMetadataMap[msg.Topic].PartitionCount
+		topicMeta := topicMetadataMap[msg.Topic]
+		partitionCount := topicMeta.PartitionCount
 		var partition uint
 		if len(msg.Key) > 0 {
 			partition = hashPartition(msg.Key, partitionCount)
@@ -265,7 +266,7 @@ func (p *Producer) routeMessages(ctx context.Context, messages []ProducerMessage
 		propagator.Inject(ctx, propagation.MapCarrier(headers))
 
 		domainMessages = append(domainMessages, &message.Message{
-			Topic:      msg.Topic,
+			Topic:      topicMeta.Name, // 数据库匹配 Topic 时不区分大小写，但通知的频道名区分，须与消费者一致
 			Partition:  partition,
 			MessageKey: msg.Key,
 			Headers:    headers,

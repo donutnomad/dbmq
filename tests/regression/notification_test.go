@@ -59,6 +59,26 @@ func wokenByNotification(t *testing.T, c *dbmq.Consumer, p *dbmq.Producer, topic
 	return r.at.Sub(sentAt) < timeout/3
 }
 
+// 数据库匹配 Topic 时不区分大小写，生产者、消费者的写法与创建时不同也须能实时唤醒；发送结果保留调用方的写法。
+func TestNotification_TopicCase(t *testing.T) {
+	t.Parallel()
+	redisVariants(t, func(t *testing.T, db *gorm.DB, topic string, rdb redis.UniversalClient) {
+		if rdb == nil {
+			t.Skip("只测试通知")
+		}
+		createTopic(t, db, topic, 1, nil)
+		c, p := startNotified(t, db, rdb, strings.ToUpper(topic))
+		waitReady(t, c)
+		time.Sleep(time.Second) // 等待订阅生效
+		mixed := strings.ToUpper(topic[:1]) + topic[1:]
+		require.NotEqual(t, topic, mixed)
+		assertWoken(t, c, p, mixed, 3)
+		result, err := p.Send(bg, dbmq.ProducerMessage{Topic: mixed, Value: []byte("1")})
+		require.NoError(t, err)
+		assert.Equal(t, mixed, result.Topic)
+	})
+}
+
 // Redis Cluster 下，一个消费者的多个分区位于不同 slot，每个分区的新消息都须能唤醒它。
 func TestNotification_Cluster(t *testing.T) {
 	t.Parallel()

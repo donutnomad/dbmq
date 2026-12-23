@@ -4,6 +4,8 @@ package regression
 
 import (
 	"context"
+	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -12,6 +14,9 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq"
+	"github.com/donutnomad/dbmq/internal/repo/consumergrouprepo"
+	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
+	"github.com/donutnomad/dbmq/internal/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -139,4 +144,62 @@ func (r *ddlRecorder) Trace(_ context.Context, _ time.Time, fc func() (string, i
 	if word, _, _ := strings.Cut(strings.TrimSpace(sql), " "); slices.Contains([]string{"CREATE", "ALTER", "DROP"}, strings.ToUpper(word)) {
 		r.ddl = append(r.ddl, sql)
 	}
+}
+
+// 成员很多时分配须以少量语句完成：期间只要有成员下线就须放弃，逐个更新耗时长，滚动发布时会一再失败。
+func TestCoordinator_AssignManyMembers(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1) // 会话状态变量只统计当前连接
+	heartbeats, groups := heartbeatrepo.New(db), consumergrouprepo.New(db)
+	const members = 450
+	assignments := map[string][]types.PartitionInfo{}
+	for i := range members {
+		id := fmt.Sprintf(`成员'"\%d%%?`, i)
+		require.NoError(t, heartbeats.Upsert(bg, "g", id, []string{"t"}))
+		if i%10 != 0 { // 部分成员没有分到分区
+			assignments[id] = []types.PartitionInfo{{Topic: `主题'"\?`, Partition: uint(2 * i)}, {Topic: "t", Partition: uint(2*i + 1)}}
+		} else {
+			assignments[id] = []types.PartitionInfo{}
+		}
+	}
+	require.NoError(t, heartbeats.Upsert(bg, "g", "gone", []string{"t"}))
+	require.NoError(t, heartbeats.Upsert(bg, "other", "c", []string{"t"}))
+	require.NoError(t, db.Exec(`UPDATE mq_consumer_heartbeats SET assigned_partitions = '[{"Topic":"t","Partition":1}]', generation_id = 7 WHERE consumer_id IN ('gone', 'c')`).Error)
+	statements := func() (n int64) {
+		require.NoError(t, db.Raw("SELECT VARIABLE_VALUE FROM performance_schema.session_status WHERE VARIABLE_NAME = 'Questions'").Scan(&n).Error)
+		return n
+	}
+
+	before := statements()
+	generation, err := groups.IncrementAndUpdateAssignments(bg, "g", assignments)
+	require.NoError(t, err)
+	assert.Less(t, statements()-before, int64(40))
+	check := func() {
+		all, err := heartbeats.FindAll(bg, "g", time.Hour)
+		require.NoError(t, err)
+		require.Len(t, all, members+1)
+		for _, hb := range all {
+			assert.Equal(t, generation, hb.GenerationID, hb.ConsumerID)
+			assert.ElementsMatch(t, assignments[hb.ConsumerID], hb.AssignedPartitions, hb.ConsumerID)
+		}
+		other, err := heartbeats.Get(bg, "other", "c")
+		require.NoError(t, err)
+		assert.EqualValues(t, 7, other.GenerationID, "不得影响其他消费组")
+		assert.Len(t, other.AssignedPartitions, 1)
+	}
+	check()
+
+	// 有成员已下线时放弃整次分配，保持原状
+	next := maps.Clone(assignments)
+	for id := range next {
+		next[id] = nil
+	}
+	next["gone"] = nil
+	require.NoError(t, heartbeats.MarkOffline(bg, "g", "gone"))
+	_, err = groups.IncrementAndUpdateAssignments(bg, "g", next)
+	require.Error(t, err)
+	check()
 }

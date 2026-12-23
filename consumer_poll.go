@@ -10,7 +10,7 @@ import (
 
 const (
 	fetchRetryBaseDelay = time.Second
-	fetchRetryMaxDelay  = 30 * time.Second
+	fetchRetryMaxDelay  = 5 * time.Second
 
 	idlePollInterval = 100 * time.Millisecond // timeout 为 0 且没有消息时，两次 Poll 的间隔
 )

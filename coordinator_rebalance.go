@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
 	"github.com/donutnomad/dbmq/internal/types"
@@ -48,15 +47,15 @@ func (t *coordinatorTask) Start(ctx context.Context) error {
 	})
 }
 
-// tryRebalanceGroups 扫描并触发所有消费组的重新均衡
-func (t *coordinatorTask) tryRebalanceGroups(parentCtx context.Context) {
+// tryRebalanceGroups 扫描并触发所有消费组的重新均衡。
+// 时限只针对单个消费组：若限制整轮的时间，消费组很多且网络延迟高时，排在后面的消费组永远得不到分配
+func (t *coordinatorTask) tryRebalanceGroups(ctx context.Context) {
 	log := t.logger()
 
-	ctx, cancel := context.WithTimeout(parentCtx, 1*time.Minute)
-	defer cancel()
-
 	// 找到活跃的消费组IDs
-	activeGroupIds, err := t.groupRepo.FindAllActiveGroups(ctx, t.cfg.HeartbeatTimeout)
+	findCtx, cancel := context.WithTimeout(ctx, t.cfg.RebalanceTimeout)
+	activeGroupIds, err := t.groupRepo.FindAllActiveGroups(findCtx, t.cfg.HeartbeatTimeout)
+	cancel()
 	if err != nil {
 		log.Error("[LEADER] Failed to scan for active groups", "error", err)
 		return
@@ -67,6 +66,9 @@ func (t *coordinatorTask) tryRebalanceGroups(parentCtx context.Context) {
 	log.Debug(fmt.Sprintf("[LEADER] [scanAndRebalanceAllGroups] Found active consumer groups: %v", activeGroupIds))
 
 	for _, groupID := range activeGroupIds {
+		if ctx.Err() != nil {
+			return
+		}
 		if err := t.tryRebalance(ctx, groupID); err != nil {
 			log.Error("[LEADER] Rebalance failed for group", "group", groupID, "error", err)
 		}

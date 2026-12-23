@@ -15,6 +15,7 @@ const (
 	sequenceBatchSize    = 2000             // 单个编号事务处理的最大批次数
 	sequenceTimeout      = 30 * time.Second // 单个编号事务的超时时间
 	sequenceErrorBackoff = time.Second      // 编号失败后的重试间隔
+	sequenceSlowBackoff  = time.Second      // 查询变慢时，两次编号的最大间隔
 
 	// 非 Leader 实例的空闲检查间隔，避免实例越多空查询越多。
 	// 也是 Leader 失联到重新选出期间，消息从提交到可消费的最大附加延迟
@@ -74,7 +75,8 @@ func (s *sequencer) run(ctx context.Context) {
 			s.logger().Error("分配消息序号失败，新消息暂不可消费", "error", err)
 			gt.SleepCtx(ctx, sequenceErrorBackoff)
 		case n < sequenceBatchSize: // 没有积压
-			gt.SleepCtx(ctx, max(s.idleInterval(), time.Since(start))) // 查询变慢时降低频率，避免占满数据库
+			// 查询变慢时降低频率，避免占满数据库。须设上限：数据库卡顿期间编号被阻塞，恢复后不应再等待同样长的时间
+			gt.SleepCtx(ctx, max(s.idleInterval(), min(time.Since(start), sequenceSlowBackoff)))
 		}
 	}
 }

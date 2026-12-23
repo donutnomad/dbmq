@@ -222,6 +222,7 @@ func (r *mysqlRepo) checkIsolation(ctx context.Context) error {
 const (
 	maxFetchBytes = 8 << 20
 	minFetchBytes = 1 << 10
+	rowOverhead   = 256 // 每条消息除消息体外的估计字节数。不计入的话，空消息体不受上限约束
 )
 
 func (r *mysqlRepo) FetchBatch(ctx context.Context, requests []message.FetchRequest) (ret []*message.Message, err error) {
@@ -266,7 +267,7 @@ func (r *mysqlRepo) FetchBatch(ctx context.Context, requests []message.FetchRequ
 					// 数据库按不区分大小写匹配 Topic；统一为请求的名称，保证确认时能对应到已分配的分区
 					m.Topic = req.Topic
 					ret = append(ret, m)
-					budget -= int64(len(m.Body))
+					budget -= int64(len(m.Body)) + rowOverhead
 					n++
 				}
 			}
@@ -359,7 +360,7 @@ func refsAfter(batches []BatchPO, req message.FetchRequest) []messageRef {
 	var refs []messageRef
 	for _, b := range batches {
 		firstSeq := *b.LastSeq - (b.LastID - b.FirstID)
-		size := b.SizeBytes / (b.LastID - b.FirstID + 1) // 批次只记录总大小，取平均值
+		size := b.SizeBytes/(b.LastID-b.FirstID+1) + rowOverhead // 批次只记录总大小，取平均值
 		for seq := max(firstSeq, req.AfterSeq+1); seq <= *b.LastSeq; seq++ {
 			if len(refs) == req.Limit {
 				return refs
