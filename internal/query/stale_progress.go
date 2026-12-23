@@ -50,7 +50,7 @@ func (q *consumerQueryMySQL) GetStaleProgress(ctx context.Context, staleDays uin
 				continue
 			}
 			days := int(last.MaxAt.Sub(consumed) / (24 * time.Hour))
-			if days < int(staleDays) {
+			if days < 0 || uint(days) < staleDays {
 				continue
 			}
 			result = append(result, StaleProgressDTO{

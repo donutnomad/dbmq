@@ -8,12 +8,12 @@ import (
 	"github.com/donutnomad/dbmq/internal/types"
 )
 
-// ErrTopicChanged 表示写入时 Topic 已不存在或分区号超出其分区数，消息没有写入
-var ErrTopicChanged = errors.New("topic no longer exists or has fewer partitions")
+// ErrTopicChanged 表示写入时 Topic 已不存在或分区数已改变，消息没有写入
+var ErrTopicChanged = errors.New("topic no longer exists or its partition count has changed")
 
 // Repo 消息仓储接口
 type Repo interface {
-	// CreateBatch 批量创建消息。Topic 不存在或分区号无效时返回 ErrTopicChanged
+	// CreateBatch 批量创建消息。Topic 不存在或分区数已改变时返回 ErrTopicChanged
 	CreateBatch(ctx context.Context, messages []*Message) error
 	// Fetch 获取单分区消息
 	Fetch(ctx context.Context, topic string, partition uint, afterSeq int64, limit int) ([]*Message, error)

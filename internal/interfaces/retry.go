@@ -7,9 +7,13 @@ import (
 	"gorm.io/gorm"
 )
 
-// RetryDeadlock 执行可以整体重做的写入，被数据库选为死锁的牺牲者时立即重试
-func RetryDeadlock(fn func() error) error {
-	const attempts = 5
+// RetryDeadlock 执行可以整体重做的写入，被数据库选为死锁的牺牲者时立即重试。
+// db 在使用方的事务中时不重试：死锁已使整个事务回滚，此后的语句不再属于任何事务，会各自提交
+func RetryDeadlock(db *gorm.DB, fn func() error) error {
+	attempts := 5
+	if InTransaction(db) {
+		attempts = 1
+	}
 	for i := 1; ; i++ {
 		err := fn()
 		var mysqlErr *mysql.MySQLError

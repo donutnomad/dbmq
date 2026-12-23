@@ -121,6 +121,24 @@ func TestAdmin_CreateTopicWithStaleSnapshot(t *testing.T) {
 	assert.EqualValues(t, 1, countRows(t, db, "mq_message_batches"))
 }
 
+// 事务的快照建立后，Topic 才创建或以其他分区数重建：在该事务中发送须成功，并使用当前的分区数。
+func TestProducer_StaleSnapshot(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "rebuilt", 1, nil)
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		require.EqualValues(t, 1, countRows(t, tx, "mq_topics")) // 建立快照
+		require.NoError(t, dbmq.NewAdminClient(db).DeleteTopics(bg, []string{"rebuilt"}))
+		createTopic(t, db, "rebuilt", 8, nil)
+		createTopic(t, db, "new", 1, nil)
+		p := newProducer(t, tx)
+		send(t, p, "new", 1)
+		send(t, p, "rebuilt", 8)
+		return nil
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}))
+	assert.EqualValues(t, 1, messagesIn(t, db, "rebuilt", 7))
+}
+
 // 删除占大部分行的消费组时，不得等待或锁住其他消费组的心跳、进度与规则。
 func TestDeleteGroup_LocksOnlyItsGroup(t *testing.T) {
 	t.Parallel()

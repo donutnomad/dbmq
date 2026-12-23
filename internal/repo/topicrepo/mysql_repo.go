@@ -8,6 +8,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/interfaces"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type mysqlRepo struct {
@@ -47,7 +48,11 @@ func (r *mysqlRepo) FindByNames(ctx context.Context, topicNames []string) ([]*to
 		return nil, nil
 	}
 	var topics []TopicPO
-	err := r.db.WithContext(ctx).
+	db := r.db.WithContext(ctx)
+	if interfaces.InTransaction(db) {
+		db = db.Clauses(clause.Locking{Strength: "SHARE"}) // 使用方事务的快照可能较旧，读不到此后创建或重建的 Topic
+	}
+	err := db.
 		Model(&TopicPO{}).
 		Where("`topic_name` IN (?)", topicNames).
 		Find(&topics).Error

@@ -332,9 +332,6 @@ func TestCommit_InUserTransaction(t *testing.T) {
 		rollback bool
 	}{"提交": {bg, false}, "回滚": {bg, true}, "提交进度失败后回滚": {expired, true}} {
 		for _, auto := range []bool{false, true} {
-			if auto && c.rollback {
-				continue // 自动提交模式下，确认后不会再次投递
-			}
 			t.Run(fmt.Sprintf("%s/自动提交=%v", name, auto), func(t *testing.T) {
 				t.Parallel()
 				db := newDB(t)
@@ -377,6 +374,78 @@ func TestCommit_InUserTransaction(t *testing.T) {
 			})
 		}
 	}
+}
+
+// 工作协程在各自的事务中提交进度，另一个协程不停拉取：事务提交后须很快投递下一批，不能每批都等上几秒。
+func TestCommit_InUserTransactionConcurrently(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g", PollFetchLimit: 10}, "t")
+	waitReady(t, c)
+	ids := send(t, newProducer(t, db), "t", 100)
+	require.Eventually(t, func() bool { return len(seqsOf(t, db, "t", 0)) == len(ids) }, readyTimeout, 10*time.Millisecond)
+
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	batches := make(chan []dbmq.ConsumerMessage, 1) // 使处理期间也在拉取
+	go func() {
+		defer close(batches)
+		for ctx.Err() == nil {
+			if ms, err := c.Poll(ctx, 30*time.Second); err == nil {
+				select {
+				case batches <- ms:
+				case <-ctx.Done():
+				}
+			}
+		}
+	}()
+	start := time.Now()
+	var got []int64
+	for ms := range batches {
+		for _, m := range ms {
+			if len(got) > 0 && m.ID <= got[len(got)-1] {
+				continue
+			}
+			got = append(got, m.ID)
+			require.NoError(t, db.Transaction(func(tx *gorm.DB) error { return c.CommitMessage(context.WithValue(bg, txKey{}, tx), m) }))
+		}
+		if len(got) >= len(ids) {
+			cancel()
+		}
+	}
+	assert.Equal(t, ids, got)
+	assert.Less(t, time.Since(start), 10*time.Second)
+}
+
+// 进度行的锁由使用方的事务持有到结束，另一个事务提交同一分区时须等待；其间消费者的主循环不得停顿，否则会耽误心跳。
+func TestCommit_InUserTransactionBlocked(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+	waitReady(t, c)
+	send(t, newProducer(t, db), "t", 2)
+	ms := pollBatch(t, c, 2)
+
+	first := db.Begin()
+	require.NoError(t, first.Error)
+	defer first.Rollback()
+	require.NoError(t, c.CommitMessage(context.WithValue(bg, txKey{}, first), ms[0]))
+	second := make(chan error, 1)
+	go func() {
+		second <- db.Transaction(func(tx *gorm.DB) error { return c.CommitMessage(context.WithValue(bg, txKey{}, tx), ms[1]) })
+	}()
+	time.Sleep(500 * time.Millisecond)
+	start := time.Now()
+	assert.Equal(t, dbmq.StateReady, c.State())
+	assert.Less(t, time.Since(start), 2*time.Second)
+	assert.Empty(t, second, "应仍在等待第一个事务")
+	require.NoError(t, first.Commit().Error)
+	require.NoError(t, <-second)
+	assert.Equal(t, ms[1].Seq, committed(t, db, "g", "t", 0))
 }
 
 // pollFor 在 d 内反复拉取，返回收到的全部消息

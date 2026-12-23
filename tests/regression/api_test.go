@@ -3,8 +3,10 @@
 package regression
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -341,6 +343,7 @@ func TestAPI_DeleteTopicSlow(t *testing.T) {
 	port := freePort(t)
 	server, err := dbmqapi.NewServer(dbmqapi.ServerConfig{DB: db, Host: "127.0.0.1", Port: port})
 	require.NoError(t, err)
+	server.RegisterAPIs() // 重复注册无效
 	go func() { _ = server.Start() }()
 	t.Cleanup(func() { _ = server.Stop(bg) })
 	base := fmt.Sprintf("http://127.0.0.1:%d/dbmq/api/v1", port)
@@ -401,4 +404,37 @@ func TestAPI_DashboardPages(t *testing.T) {
 	}
 	assert.Equal(t, http.StatusOK, get("/console/dbmq/api/topics"), "前端推导出的地址")
 	assert.Equal(t, http.StatusOK, get("/dbmq/api/v1/topics"))
+}
+
+// 使用方为每个请求开启事务时，各接口须能正常使用：一个事务只有一个连接，不能并发查询。
+func TestAPI_RequestInTransaction(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 3, nil)
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) {
+		tx := db.Begin()
+		defer tx.Rollback()
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), txKey{}, tx))
+		c.Next()
+	})
+	dbmqapi.RegisterAPIs(engine, uiPath, "/console/dbmq/api", "", dbOrTx{db})
+	for range 20 {
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, httptest.NewRequest("GET", "/console/dbmq/api/dashboard/data", nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	}
+}
+
+// staleDays 超出整数范围时，不得把所有进度都视为严重滞后。
+func TestAPI_StaleDaysOverflow(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	send(t, newProducer(t, db), "t", 1)
+	assignAll(t, db)
+	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_progress (group_id, topic, `partition`, last_consumed_seq, generation_id) VALUES ('g', 't', 0, ?, 1)", seqsOf(t, db, "t", 0)[0]).Error)
+	stale, err := query.NewConsumerQuery(db).GetStaleProgress(bg, math.MaxUint)
+	require.NoError(t, err)
+	assert.Empty(t, stale)
 }

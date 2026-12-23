@@ -43,8 +43,13 @@ func (r *mysqlRepo) GetGeneration(ctx context.Context, groupID string) (*consume
 	return ToDomain(&gen), nil
 }
 
-func (r *mysqlRepo) IncrementGenerationID(ctx context.Context, groupID string) (uint, error) {
-	return r.incrementGenerationID(ctx, r.db, groupID)
+func (r *mysqlRepo) IncrementGenerationID(ctx context.Context, groupID string) (generationID uint, err error) {
+	// 与删除消费组可能死锁
+	err = interfaces.RetryDeadlock(r.db.WithContext(ctx), func() (err error) {
+		generationID, err = r.incrementGenerationID(ctx, r.db, groupID)
+		return err
+	})
+	return generationID, err
 }
 
 func (r *mysqlRepo) incrementGenerationID(ctx context.Context, db interfaces.DB, groupID string) (uint, error) {
@@ -173,7 +178,8 @@ func (r *mysqlRepo) Delete(ctx context.Context, groupID string) error {
 		return manualassignmentrepo.New(tx).DeleteByGroup(ctx, groupID)
 	}
 	// 与提交进度、清理心跳等仍可能死锁
-	return interfaces.RetryDeadlock(func() error { return r.db.WithContext(ctx).Transaction(deleteAll) })
+	db := r.db.WithContext(ctx)
+	return interfaces.RetryDeadlock(db, func() error { return db.Transaction(deleteAll) })
 }
 
 // 编译时接口实现检查

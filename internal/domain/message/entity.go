@@ -16,6 +16,8 @@ type Message struct {
 	Headers    map[string]string // 消息头
 	Body       []byte            // 消息体，原样保存与返回
 	CreatedAt  time.Time         // 创建时间
+
+	PartitionCount uint // 写入时：选择分区所依据的 Topic 分区数，与实际不符时不写入；0 表示只校验分区号有效
 }
 
 // PartitionInfo 返回分区信息

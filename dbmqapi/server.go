@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/donutnomad/dbmq"
@@ -41,6 +42,8 @@ type Server struct {
 	engine    gin.IRouter
 	server    *http.Server
 	startTime time.Time
+
+	registerOnce sync.Once
 }
 
 func newDeps(db interfaces.DB) *Deps {
@@ -95,7 +98,12 @@ func NewServer(config ServerConfig) (*Server, error) {
 }
 
 // RegisterAPIs 注册接口与前端。接口同时挂载到 /dbmq/api/v1 与前端推导出的地址（DashboardPath 父路径下的 api）
+// 不自行启动服务、只使用 Engine 时调用；Start 会自动调用，重复调用无效
 func (s *Server) RegisterAPIs() {
+	s.registerOnce.Do(s.registerAPIs)
+}
+
+func (s *Server) registerAPIs() {
 	apiPaths := []string{"/dbmq/api/v1/", path.Join(path.Dir(s.config.DashboardPath), "api")}
 	registerAPIs(s.engine, s.config.DashboardPath, apiPaths, s.config.AccessToken, s.deps, s.config.APIHandler...)
 }

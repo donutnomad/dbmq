@@ -7,6 +7,7 @@ import (
 
 	"github.com/donutnomad/dbmq"
 	"github.com/donutnomad/dbmq/internal/domain/manualassignment"
+	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/query"
 	"golang.org/x/sync/errgroup"
 )
@@ -125,6 +126,9 @@ func (a *dashboardAPI) GetDashboardData(ctx context.Context) (DashboardDataResp,
 	)
 
 	g, gCtx := errgroup.WithContext(ctx)
+	if interfaces.InTransaction(a.deps.DB.WithContext(ctx)) {
+		g.SetLimit(1) // 一个事务只有一个连接，不能并发使用
+	}
 	g.Go(func() error {
 		var err error
 		topics, err = a.deps.TopicQuery.GetAllTopicsMetrics(gCtx)

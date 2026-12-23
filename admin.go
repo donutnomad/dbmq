@@ -238,9 +238,8 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 		return nil
 	}
 	// 与正在写入的事务加锁顺序不同，可能死锁
-	return interfaces.RetryDeadlock(func() error {
-		return ac.db.WithContext(ctx).Transaction(deleteAll)
-	})
+	db := ac.db.WithContext(ctx)
+	return interfaces.RetryDeadlock(db, func() error { return db.Transaction(deleteAll) })
 }
 
 // TopicDescription Topic描述信息
@@ -329,7 +328,7 @@ func (ac *AdminClient) createTopicInDB(ctx context.Context, req NewTopicRequest)
 		}
 		return db.Create(topic).Error
 	}
-	if err := lo.Ternary(interfaces.InTransaction(db), create, func() error { return interfaces.RetryDeadlock(create) })(); err != nil {
+	if err := interfaces.RetryDeadlock(db, create); err != nil {
 		// 存在性检查之后，可能已有其他实例抢先创建
 		if interfaces.IsDuplicateKey(err) {
 			return &ErrTopicAlreadyExists{TopicName: req.Name}

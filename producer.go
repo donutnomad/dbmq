@@ -272,6 +272,8 @@ func (p *Producer) routeMessages(ctx context.Context, messages []ProducerMessage
 			Headers:    headers,
 			Body:       msg.Value,
 			CreatedAt:  currentTime,
+
+			PartitionCount: partitionCount,
 		})
 	}
 	return domainMessages, nil

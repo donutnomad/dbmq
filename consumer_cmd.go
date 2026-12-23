@@ -2,6 +2,7 @@ package dbmq
 
 import (
 	"context"
+	"time"
 
 	"github.com/donutnomad/dbmq/internal/types"
 )
@@ -42,6 +43,10 @@ type PollSnapshotResult struct {
 	GenerationID uint
 	Assignment   []types.PartitionInfo
 	Offsets      map[types.PartitionInfo]int64
+
+	// 在使用方的事务中提交、尚不知该事务是否回滚的位置，及最近一次提交的时间
+	Unconfirmed   map[types.PartitionInfo]int64
+	UnconfirmedAt time.Time
 }
 type PollSnapshotCmd struct{ BaseCmd[PollSnapshotResult] }
 
@@ -90,6 +95,21 @@ type SubscribeCmd struct {
 
 func NewSubscribeCmd(topics []string) SubscribeCmd {
 	return SubscribeCmd{BaseCmd: NewBaseCmd[SubscribeResult](context.Background()), Topics: topics}
+}
+
+// PrepareTxCommitCmd 为在使用方的事务中提交做准备，见 ConsumerActor.commitInTx
+type PrepareTxCommitCmd struct {
+	BaseCmd[TxCommit]
+	Offsets map[types.PartitionInfo]int64 // 为 nil 时提交此前确认的全部位置
+}
+
+type TxCommit struct {
+	GenerationID uint
+	Offsets      map[types.PartitionInfo]int64 // 需要写入的位置
+}
+
+func NewPrepareTxCommitCmd(ctx context.Context, offsets map[types.PartitionInfo]int64) PrepareTxCommitCmd {
+	return PrepareTxCommitCmd{BaseCmd: NewBaseCmd[TxCommit](ctx), Offsets: offsets}
 }
 
 type CommitCmd struct {

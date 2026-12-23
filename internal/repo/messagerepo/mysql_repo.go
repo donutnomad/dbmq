@@ -81,6 +81,7 @@ func (r *mysqlRepo) CreateBatch(ctx context.Context, messages []*message.Message
 	slices.SortStableFunc(ordered, func(a, b *message.Message) int {
 		return cmp.Or(cmp.Compare(a.Topic, b.Topic), cmp.Compare(a.Partition, b.Partition))
 	})
+	condition := topicsUnchanged(ordered)
 	pos := ToPOSlice(ordered)
 	for _, po := range pos {
 		po.Fix()
@@ -96,7 +97,7 @@ func (r *mysqlRepo) CreateBatch(ctx context.Context, messages []*message.Message
 			}
 		}
 		increment := r.idIncrement.Load()
-		if ok, err := insertBatches(tx, pos, increment); ok || err != nil {
+		if ok, err := insertBatches(tx, pos, condition, increment); ok || err != nil {
 			return err
 		}
 		// 不能回滚后重新写入消息，见 atomically
@@ -106,7 +107,7 @@ func (r *mysqlRepo) CreateBatch(ctx context.Context, messages []*message.Message
 		}
 		if current != increment {
 			r.idIncrement.Store(current)
-			if ok, err := insertBatches(tx, pos, current); ok || err != nil {
+			if ok, err := insertBatches(tx, pos, condition, current); ok || err != nil {
 				return err
 			}
 		}
@@ -138,7 +139,7 @@ func (r *mysqlRepo) CreateBatch(ctx context.Context, messages []*message.Message
 func atomically(ctx context.Context, db interfaces.DB, write func(tx *gorm.DB) error) (err error) {
 	tx := db.WithContext(ctx)
 	if !interfaces.InTransaction(tx) {
-		return interfaces.RetryDeadlock(func() error { return tx.Transaction(write) })
+		return interfaces.RetryDeadlock(tx, func() error { return tx.Transaction(write) })
 	}
 	const savepoint = "dbmq_send"
 	if err := tx.SavePoint(savepoint).Error; err != nil {
@@ -182,8 +183,8 @@ func insertChunks(pos []*MessagePO) iter.Seq[[]*MessagePO] {
 	}
 }
 
-// insertBatches 按自增步长推算已写入消息的 ID 并写入批次。步长不符或 Topic 无效时返回 false，此时没有写入任何批次
-func insertBatches(tx *gorm.DB, pos []*MessagePO, increment int64) (bool, error) {
+// insertBatches 按自增步长推算已写入消息的 ID 并写入批次。步长不符或不满足 condition 时返回 false，此时没有写入任何批次
+func insertBatches(tx *gorm.DB, pos []*MessagePO, condition string, increment int64) (bool, error) {
 	var batches []BatchPO
 	for chunk := range insertChunks(pos) {
 		firstID := chunk[0].ID
@@ -200,7 +201,6 @@ func insertBatches(tx *gorm.DB, pos []*MessagePO, increment int64) (bool, error)
 			batches = append(batches, BatchPO{Topic: po.Topic, Partition: po.Partition, FirstID: po.ID, LastID: po.ID, SizeBytes: int64(len(po.Body))})
 		}
 	}
-	condition := topicsExist(batches) // 只需在第一条语句中校验，Topic 行的锁会持有到事务结束
 	for start := 0; start < len(batches); start += batchChunkSize {
 		chunk := batches[start:min(start+batchChunkSize, len(batches))]
 		result := tx.Exec(insertBatchesSQL(chunk, increment) + condition)
@@ -213,7 +213,7 @@ func insertBatches(tx *gorm.DB, pos []*MessagePO, increment int64) (bool, error)
 			}
 			return false, nil
 		}
-		condition = ""
+		condition = "" // 只需在第一条语句中校验，Topic 行的锁会持有到事务结束
 	}
 	return true, nil
 }
@@ -237,15 +237,21 @@ func insertBatchesSQL(batches []BatchPO, increment int64) string {
 		" WHERE `id` IN (%s) AND @@auto_increment_increment = %d", firstIDs.String(), sizes.String(), lastIDs.String(), increment)
 }
 
-// topicsExist 返回校验各批次的 Topic 与分区有效并锁住 Topic 行的条件。batches 已按 Topic、分区排序
-func topicsExist(batches []BatchPO) string {
+// topicsUnchanged 返回校验各 Topic 存在、分区数未变并锁住 Topic 行的条件。messages 已按 Topic 排序。
+// 分区数改变时即使分区号仍有效也不能写入：同一个 Key 会与其他生产者发往不同的分区
+func topicsUnchanged(messages []*message.Message) string {
 	// 以字面量比较，避免两表排序规则不同时报错或无法使用索引。
 	// READ COMMITTED 下须用 FOR SHARE 才会锁住 Topic 行，否则 Topic 可能在本事务提交前被删除
 	var condition strings.Builder
-	for i, b := range batches {
-		if i+1 == len(batches) || batches[i+1].Topic != b.Topic { // 该 Topic 的末个批次，分区号最大
-			fmt.Fprintf(&condition, " AND EXISTS (SELECT 1 FROM "+topicrepo.TopicPO{}.TableName()+" WHERE `topic_name` = _utf8mb4 X'%x' AND `partition_count` > %d FOR SHARE)", b.Topic, b.Partition)
+	for i, m := range messages {
+		if i+1 < len(messages) && messages[i+1].Topic == m.Topic && messages[i+1].PartitionCount == m.PartitionCount {
+			continue
 		}
+		valid := fmt.Sprintf("= %d", m.PartitionCount)
+		if m.PartitionCount == 0 {
+			valid = fmt.Sprintf("> %d", m.Partition) // 已按分区排序，此为最大的分区号
+		}
+		fmt.Fprintf(&condition, " AND EXISTS (SELECT 1 FROM "+topicrepo.TopicPO{}.TableName()+" WHERE `topic_name` = _utf8mb4 X'%x' AND `partition_count` %s FOR SHARE)", m.Topic, valid)
 	}
 	return condition.String()
 }
@@ -727,9 +733,8 @@ func deleteBatches(ctx context.Context, db interfaces.DB, batches []BatchPO, own
 		}
 		return nil
 	}
-	return interfaces.RetryDeadlock(func() error {
-		return db.WithContext(ctx).Transaction(deleteAll)
-	})
+	tx := db.WithContext(ctx)
+	return interfaces.RetryDeadlock(tx, func() error { return tx.Transaction(deleteAll) })
 }
 
 // deleteByIDs 按主键删除符合条件 where 的行。不用 DELETE ... WHERE id IN (...)：删除的行占全表比例较大时，
@@ -763,7 +768,7 @@ func (r *mysqlRepo) AssignSeqs(ctx context.Context, limit int) (n int, err error
 	if !r.purgeLagging {
 		start := time.Now()
 		var elapsed time.Duration
-		err = interfaces.RetryDeadlock(func() (err error) {
+		err = interfaces.RetryDeadlock(r.db.WithContext(ctx), func() (err error) {
 			n, elapsed, err = r.assignPending(ctx, limit)
 			return err
 		})
@@ -775,7 +780,7 @@ func (r *mysqlRepo) AssignSeqs(ctx context.Context, limit int) (n int, err error
 			return n, err
 		}
 	}
-	err = interfaces.RetryDeadlock(func() error {
+	err = interfaces.RetryDeadlock(r.db.WithContext(ctx), func() error {
 		assigned, err := r.assignPurgeLagging(ctx, limit)
 		n += assigned
 		return err

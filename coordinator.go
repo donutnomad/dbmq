@@ -123,10 +123,9 @@ func (c *Coordinator) IsLeader() bool {
 	return c.manager.IsLeader()
 }
 
-// CleanupExpiredMessages 删除过期的消息
+// CleanupExpiredMessages 删除过期的消息与心跳记录，直到全部清理完
 func (c *Coordinator) CleanupExpiredMessages(ctx context.Context) error {
-	newCleanerTask(&c.config, c.repos).clean(ctx)
-	return nil
+	return newCleanerTask(&c.config, c.repos).clean(ctx)
 }
 
 type repos struct {

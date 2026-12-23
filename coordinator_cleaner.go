@@ -1,6 +1,7 @@
 package dbmq
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -34,35 +35,37 @@ func (c *cleanerTask) Name() string { return "coordinator cleaner" }
 func (c *cleanerTask) Start(ctx context.Context) error {
 	return gt.TickRun(ctx, gt.CRON_NOW, c.cfg.RetentionCheckInterval, 0, 0, func(ctx context.Context) *gt.TickOptions {
 		c.logger().Debug("[LEADER] Starting message cleanup...")
-		c.clean(ctx)
+		_ = c.clean(ctx) // 已记录日志
 		return nil
 	})
 }
 
-func (c *cleanerTask) clean(ctx context.Context) {
+func (c *cleanerTask) clean(ctx context.Context) error {
 	log := c.logger()
 	startTime := time.Now()
-	c.cleanHeartbeats(ctx, log)
+	heartbeatErr := c.cleanHeartbeats(ctx, log)
 	total, err := c.cleanMessages(ctx, log)
 	if err != nil && ctx.Err() == nil {
 		log.Error("Failed to clean expired messages", "error", err)
 	}
 	log.Debug(fmt.Sprintf("Finished retention cleanup cycle in %v. Total messages deleted: %d", time.Since(startTime), total))
+	return cmp.Or(err, heartbeatErr)
 }
 
 // cleanStepTimeout 清理中单次数据库操作的时限。整个清理没有时限：积压很多时可能持续数小时
 const cleanStepTimeout = time.Minute
 
 // cleanMessages 清理过期消息，直到全部清理完。
-// 各分区轮流删除一批，避免积压多的分区使其他分区迟迟得不到清理。
+// 各分区轮流删除一批，避免积压多的分区使其他分区迟迟得不到清理。某个分区失败时继续清理其他分区，最后返回首个错误。
 func (c *cleanerTask) cleanMessages(ctx context.Context, log *slog.Logger) (deleted int64, err error) {
 	const batchSize = 1000
 	limits, queue, err := c.cleanLimits(ctx)
 	loaded := time.Now()
 	checked := make(map[types.PartitionInfo]time.Time) // 各分区上次检查的时间
+	var failed error
 	for err == nil && len(queue) > 0 {
 		if time.Since(loaded) > c.reloadInterval {
-			c.cleanHeartbeats(ctx, log)
+			_ = c.cleanHeartbeats(ctx, log)
 			var all []types.PartitionInfo
 			if limits, all, err = c.cleanLimits(ctx); err != nil {
 				break
@@ -92,6 +95,7 @@ func (c *cleanerTask) cleanMessages(ctx context.Context, log *slog.Logger) (dele
 		}
 		if stepErr != nil {
 			log.Error("Failed to clean partition", "partition", p, "error", stepErr)
+			failed = cmp.Or(failed, fmt.Errorf("clean partition %s-%d: %w", p.Topic, p.Partition, stepErr))
 			continue
 		}
 		deleted += n
@@ -100,7 +104,7 @@ func (c *cleanerTask) cleanMessages(ctx context.Context, log *slog.Logger) (dele
 		}
 		gt.SleepCtx(ctx, min(2*time.Since(start), 100*time.Millisecond)) // 按耗时休息，给正常读写留出余量
 	}
-	return deleted, err
+	return deleted, cmp.Or(err, failed)
 }
 
 type cleanLimit struct {
@@ -143,7 +147,7 @@ func (c *cleanerTask) cleanLimits(ctx context.Context) (map[types.PartitionInfo]
 }
 
 // cleanHeartbeats 分批清理 mq_consumer_heartbeats 中过期的心跳记录,使用 Limit 防止长时间锁表
-func (c *cleanerTask) cleanHeartbeats(ctx context.Context, log *slog.Logger) {
+func (c *cleanerTask) cleanHeartbeats(ctx context.Context, log *slog.Logger) (err error) {
 	const cleanupBatchSize = 500
 
 	startTime := time.Now()
@@ -156,7 +160,8 @@ func (c *cleanerTask) cleanHeartbeats(ctx context.Context, log *slog.Logger) {
 		}
 
 		stepCtx, cancel := context.WithTimeout(ctx, cleanStepTimeout)
-		deletedCount, err := c.heartbeatRepo.DeleteExpired(stepCtx, c.cfg.HeartbeatRetentionAge, cleanupBatchSize)
+		var deletedCount int64
+		deletedCount, err = c.heartbeatRepo.DeleteExpired(stepCtx, c.cfg.HeartbeatRetentionAge, cleanupBatchSize)
 		cancel()
 		if err != nil {
 			log.Error("Failed to clean expired heartbeats", "error", err)
@@ -174,4 +179,5 @@ func (c *cleanerTask) cleanHeartbeats(ctx context.Context, log *slog.Logger) {
 	if totalDeleted > 0 {
 		log.Debug(fmt.Sprintf("Finished heartbeat retention cleanup in %v. Total heartbeats deleted: %d", time.Since(startTime), totalDeleted))
 	}
+	return err
 }

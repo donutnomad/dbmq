@@ -592,3 +592,24 @@ func TestAdmin_DeleteTopicDuringLongTransaction(t *testing.T) {
 		})
 	}
 }
+
+// 以其他分区数重建 Topic 后，元数据缓存未过期的生产者须立即按新的分区数选择分区，否则同一个 Key 会与其他生产者发往不同的分区。
+func TestProducer_RecreatedTopicKeepsKeyOrder(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 2, nil)
+	old := newProducer(t, db)
+	send(t, old, "t", 1)
+	require.NoError(t, dbmq.NewAdminClient(db).DeleteTopics(bg, []string{"t"}))
+	createTopic(t, db, "t", 8, nil)
+	fresh := newProducer(t, db)
+	for i := range 20 {
+		var partitions []uint
+		for _, p := range []*dbmq.Producer{old, fresh} {
+			r, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Key: fmt.Sprint(i), Value: []byte("1")})
+			require.NoError(t, err)
+			partitions = append(partitions, r.Partition)
+		}
+		assert.Equal(t, partitions[0], partitions[1], "Key %d", i)
+	}
+}

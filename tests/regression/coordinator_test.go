@@ -211,3 +211,22 @@ func TestCoordinator_AssignManyMembers(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, gen)
 }
+
+// 手动触发清理时，失败须返回错误，不能误报为成功。
+func TestCleanup_ReturnsError(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	send(t, newProducer(t, db), "t", 1)
+	assignAll(t, db)
+	backdate(t, db, 30)
+	c := newCoordinator(db)
+	canceled, cancel := context.WithCancel(bg)
+	cancel()
+	require.ErrorIs(t, c.CleanupExpiredMessages(canceled), context.Canceled)
+	require.NoError(t, db.Exec("RENAME TABLE mq_message_batches TO x").Error)
+	require.Error(t, c.CleanupExpiredMessages(bg))
+	require.NoError(t, db.Exec("RENAME TABLE x TO mq_message_batches").Error)
+	require.NoError(t, c.CleanupExpiredMessages(bg))
+	assert.Zero(t, countRows(t, db, "mq_messages"))
+}
