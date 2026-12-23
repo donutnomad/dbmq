@@ -562,6 +562,16 @@ func DeleteTopicMessages(ctx context.Context, db interfaces.DB, topic string) er
 	}
 }
 
+// DeleteTopicRemainder 在事务 tx 中删除 DeleteTopicMessages 之后剩余的少量消息。
+// 须指定索引：有长事务时，刚删除的行尚未被 purge，仍计入优化器的估算，优化器会改为全表扫描，
+// 锁住其他 Topic 的行，使它们的发送停顿
+func DeleteTopicRemainder(tx *gorm.DB, topic string) error {
+	if err := tx.Exec("DELETE m FROM "+MessagePO{}.TableName()+" m FORCE INDEX (`idx_topic_created`) WHERE m.`topic` = ?", topic).Error; err != nil {
+		return err
+	}
+	return tx.Exec("DELETE b FROM "+batchTable+" b FORCE INDEX (`idx_consume`) WHERE b.`topic` = ?", topic).Error
+}
+
 // deleteBatches 在同一事务中删除批次及其消息
 func deleteBatches(ctx context.Context, db interfaces.DB, batches []BatchPO) error {
 	if len(batches) == 0 {

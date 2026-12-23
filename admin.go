@@ -185,12 +185,8 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 		}
 		for _, topicName := range topicNames {
 			// 1. 删除上一步之后新写入的消息
-			if err := tx.Where("topic = ?", topicName).Delete(&messagerepo.MessagePO{}).Error; err != nil {
+			if err := messagerepo.DeleteTopicRemainder(tx, topicName); err != nil {
 				return fmt.Errorf("failed to delete messages for topic %s: %w", topicName, err)
-			}
-
-			if err := tx.Where("topic = ?", topicName).Delete(&messagerepo.BatchPO{}).Error; err != nil {
-				return fmt.Errorf("failed to delete message batches for topic %s: %w", topicName, err)
 			}
 
 			// 2. 删除消费组偏移量

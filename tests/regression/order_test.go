@@ -289,3 +289,48 @@ func TestAdmin_DeleteTopicWhileSending(t *testing.T) {
 		})
 	}
 }
+
+// 备份等长事务期间删除 Topic 不得锁住其他 Topic 的行：刚删除的行尚未被 purge 时，优化器会倾向于全表扫描。
+func TestAdmin_DeleteTopicDuringLongTransaction(t *testing.T) {
+	t.Parallel()
+	for _, table := range []string{"mq_messages", "mq_message_batches"} {
+		t.Run(table, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "big", 1, nil)
+			createTopic(t, db, "other", 1, nil)
+			require.NoError(t, db.Exec("CREATE TABLE digits (i INT PRIMARY KEY)").Error)
+			require.NoError(t, db.Exec("INSERT INTO digits VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)").Error)
+			const rows = 5000
+			if table == "mq_messages" {
+				values := make([]*message.Message, rows)
+				for i := range values {
+					values[i] = &message.Message{Topic: "big", Body: []byte("1")}
+				}
+				require.NoError(t, messagerepo.New(db).CreateBatch(bg, values))
+			} else {
+				for _, topic := range []string{"other", "big"} {
+					require.NoError(t, db.Exec("INSERT INTO mq_message_batches (topic, `partition`, first_id, last_id)"+
+						" SELECT ?, 0, 1, 0 FROM digits a, digits b, digits c, digits d LIMIT ?", topic, rows).Error)
+				}
+			}
+			send(t, newProducer(t, db), "other", 20)
+			require.NoError(t, db.Exec("ANALYZE TABLE mq_messages, mq_message_batches").Error)
+
+			snapshot := db.Begin()
+			require.NoError(t, snapshot.Error)
+			defer snapshot.Rollback()
+			countRows(t, snapshot, "mq_topics")
+			open := db.Begin()
+			require.NoError(t, open.Error)
+			defer open.Rollback()
+			require.NoError(t, open.Exec("SELECT * FROM "+table+" WHERE topic = 'other' ORDER BY id DESC LIMIT 1 FOR UPDATE").Error)
+
+			ctx, cancel := context.WithTimeout(bg, 10*time.Second)
+			defer cancel()
+			require.NoError(t, dbmq.NewAdminClient(db).DeleteTopics(ctx, []string{"big"}))
+			assert.EqualValues(t, 20, messagesIn(t, db, "other", 0))
+			assert.Zero(t, messagesIn(t, db, "big", 0))
+		})
+	}
+}
