@@ -880,7 +880,7 @@ func TestMigration_Guards(t *testing.T) {
 				if err == nil {
 					succeeded.Add(1)
 				} else {
-					assert.ErrorContains(t, err, "另一个迁移或回滚仍在执行")
+					assert.ErrorContains(t, err, "另一个迁移、回滚或初始化仍在执行")
 				}
 			})
 		}

@@ -398,3 +398,56 @@ func TestMessageList_StablePaging(t *testing.T) {
 	}
 	assert.Len(t, seen, 60)
 }
+
+// 多个实例同时首次初始化同一个库，都必须成功。
+func TestInitDB_Concurrent(t *testing.T) {
+	t.Parallel()
+	db := newEmptyDB(t)
+	var wg sync.WaitGroup
+	errs := make([]error, 6)
+	for i := range errs {
+		wg.Go(func() { errs[i] = dbmq.NewAdminClient(db).InitDB() })
+	}
+	wg.Wait()
+	for _, err := range errs {
+		assert.NoError(t, err)
+	}
+	createTopic(t, db, "t", 1, nil)
+	send(t, newProducer(t, db), "t", 1)
+	assignAll(t, db)
+	assert.Len(t, seqsOf(t, db, "t", 0), 1)
+}
+
+// 生产者缓存了元数据后，Topic 被删除或以更少的分区重建，不得写入永远不会被消费的消息。
+func TestProducer_TopicDeletedOrRecreated(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	admin := dbmq.NewAdminClient(db)
+	createTopic(t, db, "t", 8, nil)
+	createTopic(t, db, "other", 1, nil)
+	p := newProducer(t, db)
+	send(t, p, "t", 8)
+	send(t, p, "other", 1)
+	count := func(topic string) (n int64) {
+		require.NoError(t, db.Model(&messagerepo.MessagePO{}).Where("topic = ?", topic).Count(&n).Error)
+		return n
+	}
+
+	require.NoError(t, admin.DeleteTopics(bg, []string{"t"}))
+	_, err := p.SendBatch(bg, dbmq.ProducerMessage{Topic: "other", Value: []byte("1")}, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
+	var unknown *dbmq.ErrUnknownTopicOrPartition
+	require.ErrorAs(t, err, &unknown)
+	assert.Equal(t, "t", unknown.Topic)
+	assert.Zero(t, count("t"))
+	assert.EqualValues(t, 1, count("other"), "整批须回滚")
+
+	createTopic(t, db, "t", 8, nil)
+	send(t, p, "t", 8)
+	require.NoError(t, admin.DeleteTopics(bg, []string{"t"}))
+	createTopic(t, db, "t", 2, nil)
+	send(t, p, "t", 8)
+	var bad int64
+	require.NoError(t, db.Model(&messagerepo.MessagePO{}).Where("topic = 't' AND `partition` >= 2").Count(&bad).Error)
+	assert.Zero(t, bad)
+	assert.EqualValues(t, 8, count("t"))
+}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -57,7 +58,7 @@ type ConsumerActor struct {
 	deliveredGen uint
 	delivered    map[types.PartitionInfo]deliveredState
 	// 上次拉取到新消息以来，等待前用于重试的累计时间，访问约束同上。
-	// 没有 Coordinator 在编号时重试总是扑空，累计达到 maxNotifiedFetchRetry 后不再重试，避免每次 Poll 都多次空查
+	// 没有 Coordinator 在编号时重试总是扑空，累计达到 maxNotifiedFetchRetry 后改为每 unnumberedRecheck 检查一次
 	retried time.Duration
 	// 此时间之前不再重置通知合并状态，见 resetMerge，访问约束同上
 	resetAfter time.Time
@@ -776,6 +777,10 @@ var notifiedFetchRetryDelays = []time.Duration{
 // maxNotifiedFetchRetry 重试时间上限，不小于上述间隔之和
 const maxNotifiedFetchRetry = 500 * time.Millisecond
 
+// unnumberedRecheck 重试后新消息仍未编号时，再次检查的间隔。
+// 编号因 Leader 切换、磁盘卡顿等推迟时不会再有通知，等满 timeout 会使延迟远大于编号的耗时
+const unnumberedRecheck = time.Second
+
 // waitForNotification 等待通知、超时、rebalance 广播，或 settled 返回 true。
 // settled 在消费位置前进时调用，可为 nil。
 func (a *ConsumerActor) waitForNotification(ctx context.Context, timeout time.Duration, rebalanceCh, progressCh <-chan struct{}, settled func() (bool, error)) error {
@@ -1148,6 +1153,7 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) ([]Cons
 		}
 
 		// 已有可以立即投递的新消息时不等待，直接返回
+		maxWait := time.Duration(math.MaxInt64)
 		if timeout > 0 {
 			pending, err := a.prepareWait(pollCtx, snap)
 			if err != nil {
@@ -1164,6 +1170,7 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) ([]Cons
 					return messages, nil
 				}
 				a.retried += time.Since(fetchStart)
+				maxWait = unnumberedRecheck
 			}
 		}
 
@@ -1172,7 +1179,9 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) ([]Cons
 		if a.customWaiter && a.notifier == nil {
 			progressCh = nil
 		}
-		if err := a.waitForNotification(pollCtx, max(0, time.Until(deadline)), rebalanceCh, progressCh, func() (bool, error) {
+		wait := min(max(0, time.Until(deadline)), maxWait)
+		waitStart := time.Now()
+		if err := a.waitForNotification(pollCtx, wait, rebalanceCh, progressCh, func() (bool, error) {
 			now, err := a.pollSnapshot(pollCtx)
 			return lo.SomeBy(snap.Assignment, func(p types.PartitionInfo) bool {
 				_, before := a.uncommitted(snap, p)
@@ -1182,7 +1191,7 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) ([]Cons
 		}); err != nil {
 			return nil, err
 		}
-		if a.notifier != nil && time.Until(deadline) > 0 {
+		if a.notifier != nil && time.Since(waitStart) < wait {
 			a.retried = 0 // 收到通知说明有新消息，重新计算重试额度
 		}
 	}

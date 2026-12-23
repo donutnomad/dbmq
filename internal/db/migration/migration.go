@@ -1,6 +1,7 @@
 package migration
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/manualassignmentrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
+	"gorm.io/gorm"
 )
 
 // defaultLeaderLockTable 默认的选主锁表名，对应 CoordinatorConfig.LockTable
@@ -61,8 +63,15 @@ func CreateLeaderLockTables(db interfaces.DB, lockTable string) error {
 // 不能自动迁移：旧版消费者仍在运行时切换会破坏消费进度。
 var ErrSeqMigrationRequired = errors.New("旧版消费进度表 " + legacyProgressTable + " 仍存在，请停止所有服务后执行 go run ./cmd/dbmq-migrate up")
 
-// ApplySchemas 应用所有数据库表结构
+// initLockWait 等待其他实例完成初始化的最长时间（秒）
+const initLockWait = 60
+
+// ApplySchemas 应用所有数据库表结构。多个实例可同时调用，会依次执行
 func ApplySchemas(db interfaces.DB) error {
+	return exclusive(context.Background(), db, initLockWait, applySchemas)
+}
+
+func applySchemas(db *gorm.DB) error {
 	legacy, err := hasTable(db, legacyProgressTable)
 	if err != nil {
 		return err

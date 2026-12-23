@@ -33,25 +33,30 @@ func startNotified(t *testing.T, db *gorm.DB, rdb redis.UniversalClient, topic s
 // assertWoken 断言空闲等待中的 Poll 会被新消息立即唤醒，而非等满 timeout
 func assertWoken(t *testing.T, c *dbmq.Consumer, p *dbmq.Producer, topic string, rounds int) {
 	t.Helper()
-	const timeout = 6 * time.Second
 	for i := range rounds {
-		type result struct {
-			ms []dbmq.ConsumerMessage
-			at time.Time
-		}
-		done := make(chan result, 1)
-		go func() {
-			ms, _ := c.Poll(bg, timeout)
-			done <- result{ms, time.Now()}
-		}()
-		time.Sleep(300 * time.Millisecond)
-		sentAt := time.Now()
-		send(t, p, topic, 1) // 轮询分区，依次覆盖不同的 slot
-		r := <-done
-		require.Len(t, r.ms, 1, "第 %d 条消息", i+1)
-		require.NoError(t, c.CommitMessage(bg, r.ms[0]))
-		require.Less(t, r.at.Sub(sentAt), timeout/3, "第 %d 条消息未被实时唤醒", i+1)
+		require.True(t, wokenByNotification(t, c, p, topic), "第 %d 条消息未被实时唤醒", i+1)
 	}
+}
+
+func wokenByNotification(t *testing.T, c *dbmq.Consumer, p *dbmq.Producer, topic string) bool {
+	t.Helper()
+	const timeout = 6 * time.Second
+	type result struct {
+		ms []dbmq.ConsumerMessage
+		at time.Time
+	}
+	done := make(chan result, 1)
+	go func() {
+		ms, _ := c.Poll(bg, timeout)
+		done <- result{ms, time.Now()}
+	}()
+	time.Sleep(300 * time.Millisecond)
+	sentAt := time.Now()
+	send(t, p, topic, 1) // 轮询分区，依次覆盖不同的 slot
+	r := <-done
+	require.Len(t, r.ms, 1)
+	require.NoError(t, c.CommitMessage(bg, r.ms[0]))
+	return r.at.Sub(sentAt) < timeout/3
 }
 
 // Redis Cluster 下，一个消费者的多个分区位于不同 slot，每个分区的新消息都须能唤醒它。
@@ -114,7 +119,13 @@ func TestNotification_RedisDownAtStartup(t *testing.T) {
 			}()
 		}
 	}()
-	time.Sleep(6 * time.Second) // 等待重连，并等过重置合并状态的冷却时间
+	recovered := false
+	for range 5 { // 等待重连，并等过重置合并状态的冷却时间
+		if recovered = wokenByNotification(t, c, p, topic); recovered {
+			break
+		}
+	}
+	require.True(t, recovered, "Redis 恢复后通知未恢复")
 	assertWoken(t, c, p, topic, 4)
 }
 

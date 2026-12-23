@@ -16,6 +16,7 @@ import (
 
 	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/interfaces"
+	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
 	"github.com/donutnomad/dbmq/internal/types"
 	"gorm.io/gorm"
 )
@@ -53,6 +54,7 @@ var errIDIncrementChanged = errors.New("auto_increment_increment changed")
 // 消息按分区排序后写入：同一条 INSERT 分配的自增 ID 等间隔，排序后同分区的 ID 连续，可合并为一个批次。
 // 批内 ID 由首个 ID 按 auto_increment_increment 推算（多主集群中该值不为 1），
 // 推算错误会导致消息丢失，因此写批次时由数据库校验该值，不一致则回滚重试。
+// 同时校验 Topic：调用方按缓存的元数据选择分区，Topic 可能刚被删除或重建，写入的消息将永远不会被消费。
 func (r *mysqlRepo) CreateBatch(ctx context.Context, messages []*message.Message) error {
 	if len(messages) == 0 {
 		return nil
@@ -70,16 +72,10 @@ func (r *mysqlRepo) CreateBatch(ctx context.Context, messages []*message.Message
 		for _, po := range pos {
 			po.Fix()
 		}
-		increment := r.idIncrement.Load()
-		err = db.Transaction(func(tx *gorm.DB) error { return createWithBatches(tx, pos, increment) })
+		err = db.Transaction(func(tx *gorm.DB) error { return r.createWithBatches(tx, pos) })
 		if !errors.Is(err, errIDIncrementChanged) {
 			break
 		}
-		var current int64
-		if err := db.Raw("SELECT @@auto_increment_increment").Scan(&current).Error; err != nil {
-			return err
-		}
-		r.idIncrement.Store(current)
 	}
 	if err != nil {
 		return err
@@ -90,7 +86,8 @@ func (r *mysqlRepo) CreateBatch(ctx context.Context, messages []*message.Message
 	return nil
 }
 
-func createWithBatches(tx *gorm.DB, pos []*MessagePO, increment int64) error {
+func (r *mysqlRepo) createWithBatches(tx *gorm.DB, pos []*MessagePO) error {
+	increment := r.idIncrement.Load()
 	var batches []BatchPO
 	for chunk := range slices.Chunk(pos, insertChunkSize) {
 		if err := tx.Create(chunk).Error; err != nil {
@@ -116,15 +113,23 @@ func createWithBatches(tx *gorm.DB, pos []*MessagePO, increment int64) error {
 			return result.Error
 		}
 		if result.RowsAffected != int64(len(chunk)) {
-			return errIDIncrementChanged
+			var current int64
+			if err := tx.Raw("SELECT @@auto_increment_increment").Scan(&current).Error; err != nil {
+				return err
+			}
+			if current != increment {
+				r.idIncrement.Store(current)
+				return errIDIncrementChanged
+			}
+			return message.ErrTopicChanged
 		}
 	}
 	return nil
 }
 
 // insertBatchesSQL 生成不带占位符的语句，走文本协议，比预处理语句少一次网络往返。
-// 语句中只有整数；topic、created_at 从消息行复制，保证两表的时间采用同一时区约定。
-// 自增步长不符或推算的 ID 不存在时，插入行数会少于批次数。
+// 语句中只有整数和十六进制的 Topic 名；topic、created_at 从消息行复制，保证两表的时间采用同一时区约定。
+// 自增步长不符、推算的 ID 不存在或 Topic 无效时，插入行数会少于批次数。
 func insertBatchesSQL(batches []BatchPO, increment int64) string {
 	var firstIDs, lastIDs, sizes strings.Builder
 	for i, b := range batches {
@@ -135,10 +140,17 @@ func insertBatchesSQL(batches []BatchPO, increment int64) string {
 		fmt.Fprintf(&lastIDs, "%d", b.LastID)
 		fmt.Fprintf(&sizes, " WHEN %d THEN %d", b.LastID, b.SizeBytes)
 	}
+	// 以字面量比较，避免两表排序规则不同时报错或无法使用索引
+	var topics strings.Builder
+	for i, b := range batches {
+		if i+1 == len(batches) || batches[i+1].Topic != b.Topic { // 已按 Topic、分区排序，末个批次的分区号最大
+			fmt.Fprintf(&topics, " AND EXISTS (SELECT 1 FROM "+topicrepo.TopicPO{}.TableName()+" WHERE `topic_name` = _utf8mb4 X'%x' AND `partition_count` > %d)", b.Topic, b.Partition)
+		}
+	}
 	// FORCE INDEX 防止小表时退化为全表扫描而被其他未提交的写入阻塞
 	return fmt.Sprintf("INSERT INTO "+BatchPO{}.TableName()+" (`topic`, `partition`, `first_id`, `last_id`, `size_bytes`, `created_at`)"+
 		" SELECT `topic`, `partition`, CASE `id`%s END, `id`, CASE `id`%s END, `created_at` FROM "+MessagePO{}.TableName()+" FORCE INDEX (PRIMARY)"+
-		" WHERE `id` IN (%s) AND @@auto_increment_increment = %d", firstIDs.String(), sizes.String(), lastIDs.String(), increment)
+		" WHERE `id` IN (%s) AND @@auto_increment_increment = %d%s", firstIDs.String(), sizes.String(), lastIDs.String(), increment, topics.String())
 }
 
 func (r *mysqlRepo) Fetch(ctx context.Context, topic string, partition uint, afterSeq int64, limit int) ([]*message.Message, error) {

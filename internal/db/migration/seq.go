@@ -70,7 +70,7 @@ var (
 // 可重复执行：中途失败后重新运行即可；已完成迁移时直接返回。
 // force 跳过在线消费者检查。
 func MigrateToSeq(ctx context.Context, db interfaces.DB, force bool) error {
-	return exclusive(ctx, db, func(conn *gorm.DB) error { return migrateToSeq(ctx, conn, force) })
+	return exclusive(ctx, db, 0, func(conn *gorm.DB) error { return migrateToSeq(ctx, conn, force) })
 }
 
 func migrateToSeq(ctx context.Context, db interfaces.DB, force bool) error {
@@ -180,7 +180,7 @@ func migrateToSeq(ctx context.Context, db interfaces.DB, force bool) error {
 // 进度换算为“最小未消费消息 ID - 1”：不会跳过未消费的消息，但可能重复投递少量消息。
 // 消息体转回 JSON 列：空消息体变为 null，数字等会被 MySQL 规范化（与旧版写入时相同）。
 func RollbackFromSeq(ctx context.Context, db interfaces.DB, force bool) error {
-	return exclusive(ctx, db, func(conn *gorm.DB) error { return rollbackFromSeq(ctx, conn, force) })
+	return exclusive(ctx, db, 0, func(conn *gorm.DB) error { return rollbackFromSeq(ctx, conn, force) })
 }
 
 func rollbackFromSeq(ctx context.Context, db interfaces.DB, force bool) error {
@@ -288,18 +288,18 @@ func ensureBodiesFitJSON(db *gorm.DB, messages, body string) error {
 	return nil
 }
 
-// exclusive 在独占的连接上执行迁移，并以命名锁防止多个进程同时迁移同一个库。
+// exclusive 在独占的连接上执行迁移或初始化，并以命名锁防止多个进程同时修改同一个库的表结构，最多等待 wait 秒。
 // 连接意外断开时，服务端可能仍在执行上一条 DDL；它结束之前锁不会释放，重跑会得到明确的提示。
-func exclusive(ctx context.Context, db interfaces.DB, fn func(conn *gorm.DB) error) error {
+func exclusive(ctx context.Context, db interfaces.DB, wait int, fn func(conn *gorm.DB) error) error {
 	const name = "CONCAT('dbmq-migrate:', MD5(DATABASE()))" // 命名锁在整个实例内有效
 	return db.WithContext(ctx).Connection(func(conn *gorm.DB) error {
 		conn = conn.Session(&gorm.Session{NewDB: true})
 		var locked int
-		if err := conn.Raw("SELECT COALESCE(GET_LOCK(" + name + ", 0), 0)").Scan(&locked).Error; err != nil {
+		if err := conn.Raw(fmt.Sprintf("SELECT COALESCE(GET_LOCK(%s, %d), 0)", name, wait)).Scan(&locked).Error; err != nil {
 			return err
 		}
 		if locked != 1 {
-			return errors.New("另一个迁移或回滚仍在执行（中断后，服务端可能还在完成最后一条 DDL），请稍后重试")
+			return errors.New("另一个迁移、回滚或初始化仍在执行（中断后，服务端可能还在完成最后一条 DDL），请稍后重试")
 		}
 		defer conn.WithContext(context.Background()).Exec("DO RELEASE_LOCK(" + name + ")")
 		return fn(conn)

@@ -3,6 +3,7 @@ package dbmq
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"log/slog"
@@ -166,57 +167,23 @@ func (p *Producer) SendBatch(ctx context.Context, messages ...ProducerMessage) (
 		}
 	}
 
-	topicMetadataMap := make(map[string]*topic.Topic)
-	for topicName := range lo.GroupBy(messages, func(item ProducerMessage) string {
-		return item.Topic
-	}) {
-		topicMeta, err := p.getTopicMetadata(ctx, topicName)
-		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
-			return nil, fmt.Errorf("failed to get metadata for topic %s: %w", topicName, err)
-		}
-		topicMetadataMap[topicName] = topicMeta
+	domainMessages, err := p.routeMessages(ctx, messages)
+	if err == nil {
+		err = p.messageRepo.CreateBatch(ctx, domainMessages)
 	}
-
-	var domainMessages []*message.Message
-	var notificationPartitions []types.PartitionInfo
-	var currentTime = time.Now()
-
-	// 创建 TraceContext propagator 用于注入追踪上下文
-	propagator := propagation.TraceContext{}
-
-	for _, msg := range messages {
-		partitionCount := topicMetadataMap[msg.Topic].PartitionCount
-		var partition uint
-		if len(msg.Key) > 0 {
-			partition = hashPartition(msg.Key, partitionCount)
-		} else {
-			partition = p.nextRoundRobinPartition(msg.Topic, partitionCount)
+	if errors.Is(err, message.ErrTopicChanged) {
+		// Topic 在缓存期内被删除或重建，按最新的元数据重试；已删除时返回 ErrUnknownTopicOrPartition
+		for _, topicName := range topics {
+			p.topicMetadataCache.Delete(topicName)
 		}
-
-		// 将追踪上下文注入到消息 Headers 的副本中：调用方可能在多个 goroutine 间共享该 map
-		headers := make(map[string]string, len(msg.Headers)+len(propagator.Fields()))
-		maps.Copy(headers, msg.Headers)
-		propagator.Inject(ctx, propagation.MapCarrier(headers))
-
-		domainMsg := &message.Message{
-			Topic:      msg.Topic,
-			Partition:  partition,
-			MessageKey: msg.Key,
-			Headers:    headers,
-			Body:       msg.Value,
-			CreatedAt:  currentTime,
+		if domainMessages, err = p.routeMessages(ctx, messages); err == nil {
+			err = p.messageRepo.CreateBatch(ctx, domainMessages)
 		}
-		domainMessages = append(domainMessages, domainMsg)
-		notificationPartitions = append(notificationPartitions, types.PartitionInfo{Topic: msg.Topic, Partition: partition})
 	}
-
-	// 批量插入消息到数据库
-	if err := p.messageRepo.CreateBatch(ctx, domainMessages); err != nil {
+	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
-		return nil, fmt.Errorf("failed to create messages batch in db: %w", err)
+		return nil, fmt.Errorf("failed to send messages: %w", err)
 	}
 
 	// 如果启用了日志记录，打印消息详情
@@ -232,7 +199,7 @@ func (p *Producer) SendBatch(ctx context.Context, messages ...ProducerMessage) (
 		}
 	}
 
-	p.sendBatchNotifications(context.Background(), notificationPartitions)
+	p.sendBatchNotifications(context.Background(), lo.Map(domainMessages, func(m *message.Message, _ int) types.PartitionInfo { return m.PartitionInfo() }))
 
 	span.SetStatus(codes.Ok, "")
 
@@ -243,6 +210,50 @@ func (p *Producer) SendBatch(ctx context.Context, messages ...ProducerMessage) (
 			Offset:    domainMsg.ID, // 使用数据库自动生成的ID作为offset
 		}
 	}), nil
+}
+
+// routeMessages 为每条消息选择分区并注入追踪上下文
+func (p *Producer) routeMessages(ctx context.Context, messages []ProducerMessage) ([]*message.Message, error) {
+	topicMetadataMap := make(map[string]*topic.Topic)
+	for _, msg := range messages {
+		if _, ok := topicMetadataMap[msg.Topic]; ok {
+			continue
+		}
+		topicMeta, err := p.getTopicMetadata(ctx, msg.Topic)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get metadata for topic %s: %w", msg.Topic, err)
+		}
+		topicMetadataMap[msg.Topic] = topicMeta
+	}
+
+	domainMessages := make([]*message.Message, 0, len(messages))
+	currentTime := time.Now()
+	propagator := propagation.TraceContext{} // 用于注入追踪上下文
+
+	for _, msg := range messages {
+		partitionCount := topicMetadataMap[msg.Topic].PartitionCount
+		var partition uint
+		if len(msg.Key) > 0 {
+			partition = hashPartition(msg.Key, partitionCount)
+		} else {
+			partition = p.nextRoundRobinPartition(msg.Topic, partitionCount)
+		}
+
+		// 将追踪上下文注入到消息 Headers 的副本中：调用方可能在多个 goroutine 间共享该 map
+		headers := make(map[string]string, len(msg.Headers)+len(propagator.Fields()))
+		maps.Copy(headers, msg.Headers)
+		propagator.Inject(ctx, propagation.MapCarrier(headers))
+
+		domainMessages = append(domainMessages, &message.Message{
+			Topic:      msg.Topic,
+			Partition:  partition,
+			MessageKey: msg.Key,
+			Headers:    headers,
+			Body:       msg.Value,
+			CreatedAt:  currentTime,
+		})
+	}
+	return domainMessages, nil
 }
 
 // sendBatchNotifications 批量发送通知，去重相同的topic-partition组合。

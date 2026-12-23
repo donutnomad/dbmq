@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq"
+	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -253,4 +254,29 @@ func TestPoll_CommitWakesWaitingPoll(t *testing.T) {
 			c.Close()
 		}
 	})
+}
+
+// 编号推迟时（Leader 切换、磁盘卡顿），Poll 应在编号完成后很快返回，而非等满 timeout。
+func TestPoll_LateNumbering(t *testing.T) {
+	t.Parallel()
+	const timeout = 10 * time.Second
+	for _, delay := range []time.Duration{450 * time.Millisecond, 2 * time.Second} {
+		t.Run(delay.String(), func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", 1, nil)
+			co := newCoordinator(db)
+			co.Start()
+			c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g"}, "t")
+			waitReady(t, c)
+			co.Stop()
+			send(t, newProducer(t, db), "t", 1)
+			start := time.Now()
+			time.AfterFunc(delay, func() { _, _ = messagerepo.New(db).AssignSeqs(bg, 100) })
+			ms, err := c.Poll(bg, timeout)
+			require.NoError(t, err)
+			require.Len(t, ms, 1)
+			assert.Less(t, time.Since(start), delay+3*time.Second)
+		})
+	}
 }
