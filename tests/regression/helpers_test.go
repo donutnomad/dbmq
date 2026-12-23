@@ -63,6 +63,7 @@ func openDB(t *testing.T, dbName string, sessionVars ...string) *gorm.DB {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(8) // 控制并行用例的总连接数
+	sqlDB.SetMaxIdleConns(8) // 默认只保留 2 个空闲连接，反复建连会耗尽本机端口
 	return db
 }
 
