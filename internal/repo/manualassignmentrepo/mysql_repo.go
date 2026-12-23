@@ -86,9 +86,7 @@ func (r *mysqlRepo) Delete(ctx context.Context, id int64) error {
 }
 
 func (r *mysqlRepo) DeleteByGroup(ctx context.Context, groupID string) error {
-	return r.db.WithContext(ctx).
-		Where("`group_id` = ?", groupID).
-		Delete(&AssignmentPO{}).Error
+	return interfaces.DeleteUsing(r.db.WithContext(ctx), AssignmentPO{}.TableName(), "idx_unique_assignment", "`group_id` = ?", groupID)
 }
 
 func (r *mysqlRepo) GetMatching(ctx context.Context, groupID string, consumerIDs []string) (map[string][]types.PartitionInfo, error) {

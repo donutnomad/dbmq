@@ -126,14 +126,12 @@ func groupsOf(db *gorm.DB, topicName string, excluded []string) ([]string, error
 
 // DeleteTopic 删除各消费组在该 Topic 的进度，excluded 除外
 func DeleteTopic(db *gorm.DB, topicName string, excluded []string) error {
-	table := ProgressPO{}.TableName()
 	groups, err := groupsOf(db, topicName, excluded)
 	if err != nil {
 		return err
 	}
 	for ids := range slices.Chunk(groups, groupChunkSize) {
-		// 用优化器提示指定索引（需要 8.0.20，更早的版本会忽略）：单表 DELETE 不支持 FORCE INDEX，多表 DELETE 中它不能避免全表扫描
-		if err := db.Exec("DELETE /*+ INDEX("+table+" PRIMARY) */ FROM "+table+" WHERE `group_id` IN ? AND `topic` = ?", ids, topicName).Error; err != nil {
+		if err := interfaces.DeleteUsing(db, ProgressPO{}.TableName(), "PRIMARY", "`group_id` IN ? AND `topic` = ?", ids, topicName); err != nil {
 			return err
 		}
 	}
@@ -253,9 +251,7 @@ func (r *mysqlRepo) GetLowWatermarks(ctx context.Context, topics []*topic.Topic)
 }
 
 func (r *mysqlRepo) DeleteByGroup(ctx context.Context, groupID string) error {
-	return r.db.WithContext(ctx).
-		Where("`group_id` = ?", groupID).
-		Delete(&ProgressPO{}).Error
+	return interfaces.DeleteUsing(r.db.WithContext(ctx), ProgressPO{}.TableName(), "PRIMARY", "`group_id` = ?", groupID)
 }
 
 func (r *mysqlRepo) DeleteByGroupTopicPartition(ctx context.Context, groupID string, topic string, partition uint) error {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -182,8 +183,9 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 	slices.Sort(names)
 	topicNames = slices.Compact(names)
 	// 消息先在多个小事务中删除；中途失败时 Topic 仍存在，可重新执行
-	// 期间可能仍有写入，因此重复几遍，使留给最后一个事务的消息很少：它持有锁，会阻塞这些 Topic 的写入
-	for range 5 {
+	// 期间可能仍有写入，因此重复几遍，使留给最后一个事务的消息很少：它持有锁，会阻塞这些 Topic 的写入。
+	// 写入比删除快时，每遍都比上一遍多，继续重复只会使剩余更多
+	for previous := int64(math.MaxInt64); ; {
 		var deleted int64
 		for _, topicName := range topicNames {
 			n, err := messagerepo.DeleteTopicMessages(ctx, ac.db, topicName)
@@ -192,9 +194,10 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 			}
 			deleted += n
 		}
-		if deleted < 1000 {
+		if deleted < 1000 || deleted >= previous {
 			break
 		}
+		previous = deleted
 	}
 
 	deleteAll := func(tx *gorm.DB) error {

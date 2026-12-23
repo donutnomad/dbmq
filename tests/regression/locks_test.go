@@ -103,6 +103,42 @@ func TestRebalance_LocksOnlyItsGroup(t *testing.T) {
 	}
 }
 
+// 删除占大部分行的消费组时，不得等待或锁住其他消费组的心跳、进度与规则。
+func TestDeleteGroup_LocksOnlyItsGroup(t *testing.T) {
+	t.Parallel()
+	for table, others := range map[string]string{ // 锁住其他消费组的行
+		"mq_consumer_heartbeats":          "UPDATE mq_consumer_heartbeats SET generation_id = 2 WHERE group_id = ? AND consumer_id = 'c000'",
+		"mq_consumer_group_progress":      "UPDATE mq_consumer_group_progress SET generation_id = 2 WHERE group_id = ? AND topic = 't' AND `partition` = 0",
+		"mq_manual_partition_assignments": "UPDATE mq_manual_partition_assignments SET updated_at = NOW(3) WHERE group_id = ? AND consumer_id_pattern = 'x' AND topic = 't' AND `partition` = 0",
+	} {
+		t.Run(table, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			insert := func(group string, i int) {
+				id := fmt.Sprintf("c%03d", i)
+				require.NoError(t, db.Exec("INSERT INTO mq_consumer_heartbeats (group_id, consumer_id, subscribed_topics, assigned_partitions, generation_id, last_heartbeat, offline) VALUES (?, ?, '[]', '[]', 1, NOW(3), TRUE)", group, id).Error)
+				require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_progress (group_id, topic, `partition`, generation_id) VALUES (?, 't', ?, 1)", group, i).Error)
+				require.NoError(t, db.Exec("INSERT INTO mq_manual_partition_assignments (group_id, topic, `partition`, consumer_id_pattern) VALUES (?, 't', ?, 'x')", group, i).Error)
+			}
+			insert("a", 0)
+			for i := range 200 {
+				insert("b", i)
+			}
+			insert("c", 0)
+			require.NoError(t, db.Exec("ANALYZE TABLE "+table).Error)
+			tx := db.Begin()
+			require.NoError(t, tx.Error)
+			defer tx.Rollback()
+			for _, group := range []string{"a", "c"} {
+				require.NoError(t, tx.Exec(others, group).Error)
+			}
+			ctx, cancel := context.WithTimeout(bg, 4*time.Second)
+			defer cancel()
+			assert.NoError(t, consumergrouprepo.New(db).Delete(ctx, "b"), "被其他消费组阻塞")
+		})
+	}
+}
+
 // 会话开启 sql_safe_updates 时不允许全表扫描的写入。多个离线消费组消费过唯一的 Topic 时，删除该 Topic 不得因此报错。
 func TestAdmin_DeleteTopicSafeUpdates(t *testing.T) {
 	t.Parallel()

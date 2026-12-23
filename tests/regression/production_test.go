@@ -169,7 +169,7 @@ func TestSingleWrite_HostLostLeavesNoLock(t *testing.T) {
 		"标记下线": {"UPDATE `mq_consumer_heartbeats`", func(ctx context.Context, db interfaces.DB) error {
 			return heartbeatrepo.New(db).MarkOffline(ctx, "g", "c")
 		}},
-		"删除进度": {"DELETE FROM `mq_consumer_group_progress`", func(ctx context.Context, db interfaces.DB) error {
+		"删除进度": {"FROM mq_consumer_group_progress WHERE", func(ctx context.Context, db interfaces.DB) error {
 			return consumerprogressrepo.New(db).DeleteByGroup(ctx, "g")
 		}},
 		"添加手动规则": {"INSERT INTO `mq_manual_partition_assignments`", func(ctx context.Context, db interfaces.DB) error {

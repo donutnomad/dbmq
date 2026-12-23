@@ -97,9 +97,7 @@ func (r *mysqlRepo) Delete(ctx context.Context, groupID, consumerID string) erro
 }
 
 func (r *mysqlRepo) DeleteByGroup(ctx context.Context, groupID string) error {
-	return r.db.WithContext(ctx).
-		Where("`group_id` = ?", groupID).
-		Delete(&HeartbeatPO{}).Error
+	return interfaces.DeleteUsing(r.db.WithContext(ctx), HeartbeatPO{}.TableName(), "PRIMARY", "`group_id` = ?", groupID)
 }
 
 func (r *mysqlRepo) DeleteExpired(ctx context.Context, age time.Duration, limit int) (int64, error) {

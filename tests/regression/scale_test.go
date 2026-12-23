@@ -125,7 +125,7 @@ func TestAdmin_DeleteTopicWhileWriting(t *testing.T) {
 		switch {
 		case strings.HasPrefix(sql, "SELECT `id`, ") && strings.Contains(sql, "`first_id`") && pages < 3:
 			pages++
-			write(3000 / pages)
+			write(1500 / pages)
 		case strings.Contains(sql, "FOR UPDATE") && !locked:
 			locked = true
 			remaining = countRows(t, db, "mq_messages")
@@ -134,6 +134,29 @@ func TestAdmin_DeleteTopicWhileWriting(t *testing.T) {
 	require.NoError(t, dbmq.NewAdminClient(db.Session(&gorm.Session{Logger: log})).DeleteTopics(bg, []string{"t"}))
 	require.True(t, locked)
 	assert.Less(t, remaining, int64(1000))
+	assert.Zero(t, countRows(t, db, "mq_messages"))
+	assert.Zero(t, countRows(t, db, "mq_message_batches"))
+}
+
+// 写入比删除快时，重复删除只会使剩余更多，须及时停止并完成删除。
+func TestAdmin_DeleteTopicWritesOutpace(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	repo := messagerepo.New(db)
+	write := func() {
+		require.NoError(t, repo.CreateBatch(bg, lo.Times(1500, func(int) *message.Message { return &message.Message{Topic: "t", Body: []byte("1")} })))
+	}
+	write()
+	passes := 0
+	log := &sqlHook{Interface: logger.Default.LogMode(logger.Silent), fn: func(sql string, _ time.Duration) {
+		if strings.HasPrefix(sql, "SELECT COALESCE(MAX(`id`), 0)") { // 每遍开始时
+			passes++
+			write()
+		}
+	}}
+	require.NoError(t, dbmq.NewAdminClient(db.Session(&gorm.Session{Logger: log})).DeleteTopics(bg, []string{"t"}))
+	assert.Equal(t, 2, passes)
 	assert.Zero(t, countRows(t, db, "mq_messages"))
 	assert.Zero(t, countRows(t, db, "mq_message_batches"))
 }
