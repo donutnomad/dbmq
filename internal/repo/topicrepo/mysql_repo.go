@@ -3,10 +3,12 @@ package topicrepo
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/donutnomad/dbmq/internal/domain/topic"
 	"github.com/donutnomad/dbmq/internal/interfaces"
 
+	"github.com/samber/lo"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -47,19 +49,39 @@ func (r *mysqlRepo) FindByNames(ctx context.Context, topicNames []string) ([]*to
 	if len(topicNames) == 0 {
 		return nil, nil
 	}
-	var topics []TopicPO
 	db := r.db.WithContext(ctx)
-	if interfaces.InTransaction(db) {
-		db = db.Clauses(clause.Locking{Strength: "SHARE"}) // 使用方事务的快照可能较旧，读不到此后创建或重建的 Topic
+	topics, err := findByNames(db, topicNames)
+	if err == nil && interfaces.InTransaction(db) {
+		topics, err = findCurrent(ctx, db, topicNames, topics)
 	}
-	err := db.
-		Model(&TopicPO{}).
-		Where("`topic_name` IN (?)", topicNames).
-		Find(&topics).Error
 	if err != nil {
 		return nil, err
 	}
 	return ToDomainSlice(topics), nil
+}
+
+func findByNames(db *gorm.DB, names []string) ([]TopicPO, error) {
+	var topics []TopicPO
+	err := db.Where("`topic_name` IN (?)", names).Find(&topics).Error
+	return topics, err
+}
+
+// findCurrent 在使用方的事务中读取最新的 Topic：事务的快照可能较旧，读不到此后创建或重建的 Topic，须用 FOR SHARE 读取。
+// Topic 不存在时，FOR SHARE 会锁住间隙，在事务结束前其他连接都无法创建 Topic，因此先在事务外确认存在
+func findCurrent(ctx context.Context, db *gorm.DB, names []string, visible []TopicPO) ([]TopicPO, error) {
+	if len(visible) < len(names) {
+		ctx, cancel := context.WithTimeout(ctx, time.Second) // 连接池可能已被使用方的事务占满
+		defer cancel()
+		if pool, ok := interfaces.OutsideTx(ctx, db); ok {
+			if committed, err := findByNames(pool, names); err == nil {
+				names = lo.Map(append(committed, visible...), func(t TopicPO, _ int) string { return t.TopicName })
+			}
+		}
+	}
+	if len(names) == 0 {
+		return nil, nil
+	}
+	return findByNames(db.Clauses(clause.Locking{Strength: "SHARE"}), names)
 }
 
 // 编译时接口实现检查

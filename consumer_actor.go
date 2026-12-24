@@ -83,6 +83,9 @@ type ConsumerActor struct {
 	loopCtx         context.Context // 心跳与自动提交循环的生命周期：关闭时先等进行中的回调结束，期间仍须保持心跳
 	loopCancel      context.CancelFunc
 	pollPermit      chan struct{}
+	commitPermit    chan struct{} // 见 commitAll
+	commitStarted   atomic.Int64  // 已开始的写入次数
+	commitDone      int64         // 最近成功的是第几次写入，仅由持有 commitPermit 的 goroutine 访问
 	rebalanceMu     sync.Mutex
 	rebalanceCh     chan struct{}
 	progressCh      chan struct{} // 消费位置前进时关闭并重建，由 rebalanceMu 保护
@@ -156,6 +159,8 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 	loopCtx, loopCancel := context.WithCancel(context.Background())
 	pollPermit := make(chan struct{}, 1)
 	pollPermit <- struct{}{}
+	commitPermit := make(chan struct{}, 1)
+	commitPermit <- struct{}{}
 
 	// 如果启用了自动提交但没有设置间隔，使用默认值5秒
 	config.AutoCommitInterval = config.GetAutoCommitInterval()
@@ -177,6 +182,7 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 		loopCtx:         loopCtx,
 		loopCancel:      loopCancel,
 		pollPermit:      pollPermit,
+		commitPermit:    commitPermit,
 		rebalanceCh:     make(chan struct{}),
 		progressCh:      make(chan struct{}),
 	}
@@ -286,10 +292,10 @@ func (a *ConsumerActor) handleCommand(cmd Command) {
 		sendResult(c.Result(), a.handleGetState())
 	case SubscribeCmd:
 		sendResult(c.Result(), a.handleSubscribe(c.Topics))
-	case PrepareTxCommitCmd:
-		sendResult(c.Result(), a.handlePrepareTxCommit(c.Offsets))
-	case CommitCmd:
-		sendResult(c.Result(), a.handleCommit(c.context()))
+	case PrepareCommitCmd:
+		sendResult(c.Result(), a.handlePrepareCommit(c.InTx, c.Offsets))
+	case CommittedCmd:
+		sendResult(c.Result(), a.handleCommitted(c.PendingCommit))
 	case UpdateOffsetsCmd:
 		sendResult(c.Result(), a.handleUpdateOffsets(c.Offsets))
 	default:
@@ -342,20 +348,8 @@ func (a *ConsumerActor) autoCommitLoop() {
 	for {
 		select {
 		case <-ticker.C():
-			cmd := NewCommitCmd(a.loopCtx)
-			result, err := sendCmd(a, cmd, cmd.ResultChan())
-			if err != nil {
-				if a.loopCtx.Err() != nil {
-					return
-				}
-				a.logger().Error("自动提交命令失败", "error", err, "consumer-id", a.id)
-			} else if result != nil {
-				a.logger().Error("自动提交失败", "error", result, "consumer-id", a.id)
-			}
-			select {
-			case <-a.loopCtx.Done():
-				return
-			default:
+			if err := a.commitAll(a.loopCtx); err != nil && a.loopCtx.Err() == nil {
+				a.logger().Error("自动提交失败", "error", err, "consumer-id", a.id)
 			}
 		case <-a.loopCtx.Done():
 			// 停止时不需要在这里提交，handleClose 已经负责最终提交
@@ -483,8 +477,7 @@ func (a *ConsumerActor) pollSnapshot(ctx context.Context) (PollSnapshotResult, e
 		if ctx.Err() != nil {
 			return snap, ctx.Err()
 		}
-		a.logger().Warn("读取事务中提交的进度失败", "error", err, "consumer-id", a.id)
-		return snap, nil
+		return snap, &ErrFailedFetchMessage{err}
 	}
 	committed := lo.SliceToMap(progress, func(c *consumerprogress.Progress) (types.PartitionInfo, int64) {
 		return types.PartitionInfo{Topic: c.Topic, Partition: c.Partition}, c.LastConsumedSeq
@@ -586,6 +579,8 @@ func (a *ConsumerActor) shutdown() {
 		started := a.started
 		a.startMu.Unlock()
 		if started {
+			// 等待进行中的提交，不再归还：下线后分区随即移交，新的持有者须能读到已提交的进度
+			<-a.commitPermit
 			cmd := NewCloseCmd()
 			_, _ = sendCmd(a, cmd, cmd.ResultChan())
 		} else if a.stateMachine.Transition(StateStopping) == nil {
@@ -857,7 +852,7 @@ const unnumberedRecheck = time.Second
 // 通知只有一次，且早于编号；而 message.Repo.HasNew 只查最近的批次，编号之前若有大量其他批次写入，就查不到它了
 const expectWatch = 20 * time.Second
 
-// uncommittedWatch 收到事务中的消息的通知后，或在事务中提交进度后，检查事务是否已提交的时长。更晚提交的每 idleRecheck 检查一次
+// uncommittedWatch 收到事务中的消息的通知后，检查其是否已提交的时长。更晚提交的消息每 idleRecheck 检查一次
 const uncommittedWatch = 5 * time.Second
 
 // notReadyDelay 尚未就绪时，Poll 返回 ErrRebalanceInProgress 之前的最长等待时间
@@ -924,7 +919,7 @@ func (a *ConsumerActor) doRebalance(ctx context.Context, newGeneration uint, new
 	// 自动提交模式：先以旧代际提交已确认的进度，再读取数据库中的进度。
 	// 否则被撤销分区的确认会丢失，保留分区的拉取位置会回退，导致重复投递。
 	if a.config.EnableAutoCommit {
-		if err := a.commitOffsetsInternal(ctx); err != nil {
+		if err := a.commitAcknowledged(ctx); err != nil {
 			a.logger().Warn("重新均衡前提交偏移量失败，未提交的消息可能重复投递", "error", err, "consumer-id", a.id)
 		}
 	}
@@ -1063,7 +1058,7 @@ func (a *ConsumerActor) handleClose() error {
 
 	// 如果是自动提交模式，执行最后一次提交
 	if a.config.EnableAutoCommit {
-		if err := a.commitOffsetsInternal(context.Background()); err != nil {
+		if err := a.commitAcknowledged(context.Background()); err != nil {
 			a.logger().Warn("关闭时提交偏移量失败", "error", err, "consumer-id", a.id)
 		}
 	}
@@ -1112,51 +1107,61 @@ func (a *ConsumerActor) handleSubscribe(topics []string) SubscribeResult {
 	return SubscribeResult{Started: false}
 }
 
-// handleCommit 处理提交命令
-func (a *ConsumerActor) handleCommit(ctx context.Context) error {
-	return a.commitOffsetsInternal(ctx)
-}
+// commitTimeout 提交进度的时限，在使用方的事务中提交时只受调用方 ctx 限制
+const commitTimeout = 5 * time.Second
 
-// commitOffsetsInternal 内部提交逻辑
-func (a *ConsumerActor) commitOffsetsInternal(ctx context.Context) error {
+// commitAcknowledged 在主循环中提交已确认的全部位置，只用于自动提交模式下的重新均衡与关闭
+func (a *ConsumerActor) commitAcknowledged(ctx context.Context) error {
 	if len(a.offsetsToCommit) == 0 {
 		return nil
 	}
-
-	commitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	commitCtx, cancel := context.WithTimeout(ctx, commitTimeout)
 	defer cancel()
-
 	if err := a.progressRepo.BatchCommitOffsets(commitCtx, a.config.GroupID, a.generationID, a.offsetsToCommit); err != nil {
 		return errors.Wrap(err, "batch commit offsets")
 	}
-
-	// 提交成功后，更新内存状态
-	for partition, seq := range a.offsetsToCommit {
-		a.consumedSeqs[partition] = max(seq, a.consumedSeqs[partition])
-	}
-	clear(a.offsetsToCommit)
-	a.signalProgress()
-
+	a.handleCommitted(PendingCommit{a.generationID, maps.Clone(a.offsetsToCommit)})
 	return nil
 }
 
-// handlePrepareTxCommit 返回需要在使用方的事务中写入的位置，并登记为尚未确认。
-// 该事务可能回滚，因此不推进消费位置，也不能留到之后再提交，否则回滚后消息会被越过
-func (a *ConsumerActor) handlePrepareTxCommit(offsets map[types.PartitionInfo]int64) TxCommit {
+// handleCommitted 登记已写入数据库的位置
+func (a *ConsumerActor) handleCommitted(c PendingCommit) struct{} {
+	// 写入期间已重新均衡的，分区可能已撤销，旧代际的写入也可能被忽略，以重新均衡时读取的进度为准
+	if c.GenerationID == a.generationID {
+		for p, seq := range c.Offsets {
+			a.consumedSeqs[p] = max(seq, a.consumedSeqs[p])
+		}
+		a.dropCommitted(c.Offsets)
+	}
+	a.signalProgress()
+	return struct{}{}
+}
+
+// dropCommitted 移除待提交的位置中已包含在 offsets 内的
+func (a *ConsumerActor) dropCommitted(offsets map[types.PartitionInfo]int64) {
+	maps.DeleteFunc(a.offsetsToCommit, func(p types.PartitionInfo, seq int64) bool { return seq <= offsets[p] })
+}
+
+// handlePrepareCommit 返回需要写入数据库的位置
+func (a *ConsumerActor) handlePrepareCommit(inTx bool, offsets map[types.PartitionInfo]int64) PendingCommit {
+	if !inTx {
+		return PendingCommit{a.generationID, maps.Clone(a.offsetsToCommit)}
+	}
+	// 使用方的事务可能回滚，因此不推进消费位置，也不能留到之后再提交，否则回滚后消息会被越过
 	if offsets != nil {
 		offsets = lo.PickBy(offsets, a.acceptOffset)
 	} else {
 		offsets = maps.Clone(a.offsetsToCommit)
-		if !a.config.EnableAutoCommit { // 自动提交模式下，确认后不再投递，进度须最终写入
-			clear(a.offsetsToCommit)
-		}
+	}
+	if !a.config.EnableAutoCommit { // 自动提交模式下，确认后不再投递，进度须最终写入
+		a.dropCommitted(offsets)
 	}
 	for p, seq := range offsets {
 		a.unconfirmed[p] = max(seq, a.unconfirmed[p])
 	}
 	a.unconfirmedAt = time.Now()
 	a.signalProgress()
-	return TxCommit{a.generationID, offsets}
+	return PendingCommit{a.generationID, offsets}
 }
 
 // acceptOffset 判断是否接受对某个分区的确认
@@ -1305,9 +1310,9 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 			// 主从切换后、旧主降级前，订阅仍在旧主上；重置失败后，通知一直被生产者合并掉
 			if !a.customWaiter || a.notifier != nil {
 				maxWait = min(maxWait, idleRecheck)
-				// 使用方的事务结束时没有信号，因此按递增的间隔检查一段时间
-				if since := time.Since(snap.UnconfirmedAt); since < uncommittedWatch && a.awaitingTx(snap) {
-					maxWait = min(maxWait, max(since, 10*time.Millisecond))
+				// 使用方的事务结束时没有信号，因此按递增的间隔检查
+				if a.awaitingTx(snap) {
+					maxWait = min(maxWait, max(time.Since(snap.UnconfirmedAt)/4, 10*time.Millisecond))
 				}
 			}
 		}
@@ -1356,12 +1361,41 @@ func (a *ConsumerActor) CommitSync(ctx context.Context) error {
 	if a.inUserTx(ctx) {
 		return a.commitInTx(ctx, nil)
 	}
-	cmd := NewCommitCmd(ctx)
-	result, err := sendCmd(a, cmd, cmd.ResultChan())
-	if err != nil {
+	return a.commitAll(ctx)
+}
+
+// commitAll 提交已确认的全部位置。
+//
+// 在调用者 goroutine 中写入，不占用主循环：进度行可能被使用方的事务锁住，而该事务又可能在等待主循环处理它的下一次提交。
+// 同时只有一个在写入；排队期间开始的写入已包含本次要提交的位置，轮到时直接返回
+func (a *ConsumerActor) commitAll(ctx context.Context) error {
+	started := a.commitStarted.Load()
+	select {
+	case <-a.commitPermit:
+		defer func() { a.commitPermit <- struct{}{} }()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-a.stopCh:
+		return context.Canceled
+	}
+	if a.commitDone > started {
+		return nil
+	}
+	current := a.commitStarted.Add(1)
+	prepare := NewPrepareCommitCmd(ctx, false, nil)
+	pending, err := sendCmd(a, prepare, prepare.ResultChan())
+	if err != nil || len(pending.Offsets) == 0 {
 		return err
 	}
-	return result
+	commitCtx, cancel := context.WithTimeout(ctx, commitTimeout)
+	defer cancel()
+	if err := a.progressRepo.BatchCommitOffsets(commitCtx, a.config.GroupID, pending.GenerationID, pending.Offsets); err != nil {
+		return errors.Wrap(err, "batch commit offsets")
+	}
+	committed := NewCommittedCmd(context.WithoutCancel(ctx), pending) // 已写入，ctx 到期也须登记
+	_, _ = sendCmd(a, committed, committed.ResultChan())              // 只有消费者已关闭时才会失败
+	a.commitDone = current
+	return nil
 }
 
 // commitOffsets 确认 offsets 并提交
@@ -1369,7 +1403,6 @@ func (a *ConsumerActor) commitOffsets(ctx context.Context, offsets map[types.Par
 	if a.inUserTx(ctx) {
 		return a.commitInTx(ctx, offsets)
 	}
-	// 分为两个命令：并发提交时，排队期间确认的位置会由一条 SQL 一起提交
 	cmd := NewUpdateOffsetsCmd(ctx, offsets)
 	if _, err := sendCmd(a, cmd, cmd.ResultChan()); err != nil {
 		return err
@@ -1383,21 +1416,19 @@ func (a *ConsumerActor) inUserTx(ctx context.Context) bool {
 }
 
 // commitInTx 在使用方的事务中提交；offsets 为 nil 时提交此前确认的全部位置。
-// 事务结束后，由 pollSnapshot 根据数据库中的进度推进消费位置。
-//
-// 在调用者 goroutine 中写入：进度行的锁会持有到事务结束，若在主循环中写入，同一分区的下一个事务会使主循环一直等待，耽误心跳
+// 事务结束后，由 pollSnapshot 根据数据库中的进度推进消费位置
 func (a *ConsumerActor) commitInTx(ctx context.Context, offsets map[types.PartitionInfo]int64) error {
 	cmdCtx := ctx
 	if offsets == nil {
 		// ctx 已到期也须送达，否则已确认的位置会留到之后再提交，而使用方会因此回滚事务，消息会被越过
 		cmdCtx = context.WithoutCancel(ctx)
 	}
-	cmd := NewPrepareTxCommitCmd(cmdCtx, offsets)
-	c, err := sendCmd(a, cmd, cmd.ResultChan())
+	cmd := NewPrepareCommitCmd(cmdCtx, true, offsets)
+	pending, err := sendCmd(a, cmd, cmd.ResultChan())
 	if err != nil {
 		return err
 	}
-	return errors.Wrap(a.progressRepo.BatchCommitOffsets(ctx, a.config.GroupID, c.GenerationID, c.Offsets), "batch commit offsets")
+	return errors.Wrap(a.progressRepo.BatchCommitOffsets(ctx, a.config.GroupID, pending.GenerationID, pending.Offsets), "batch commit offsets")
 }
 
 // State 返回消费者当前的状态

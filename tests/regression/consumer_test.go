@@ -458,6 +458,44 @@ func TestCommit_InUserTransactionBlocked(t *testing.T) {
 	assert.Equal(t, ms[1].Seq, committed(t, db, "g", "t", 0))
 }
 
+// 某分区有已确认、待提交的位置，而业务事务已提交过该分区的进度并持有行锁：提交待提交的位置时须等待该事务，
+// 其间不得阻塞事务中的下一次提交，否则两者互相等待到超时。
+func TestCommit_InUserTransactionWhileCommitting(t *testing.T) {
+	t.Parallel()
+	for _, auto := range []bool{false, true} {
+		t.Run(fmt.Sprintf("自动提交=%v", auto), func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", 1, nil)
+			startCoordinator(t, db)
+			c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g", EnableAutoCommit: auto, AutoCommitInterval: 200 * time.Millisecond}, "t")
+			waitReady(t, c)
+			send(t, newProducer(t, db), "t", 6)
+			ms := pollBatch(t, c, 6)
+
+			tx := db.Begin()
+			require.NoError(t, tx.Error)
+			defer tx.Rollback()
+			ctx := context.WithValue(bg, txKey{}, tx)
+			require.NoError(t, c.CommitMessage(ctx, ms[1]))
+			c.Acknowledge(ms[2])
+			other := make(chan error, 1)
+			go func() { other <- c.CommitSync(bg) }()
+			time.Sleep(500 * time.Millisecond)
+			assert.Empty(t, other, "应仍在等待事务")
+			start := time.Now()
+			for _, m := range ms[3:] {
+				require.NoError(t, c.CommitMessage(ctx, m))
+			}
+			assert.Less(t, time.Since(start), 2*time.Second)
+			require.NoError(t, tx.Commit().Error)
+			require.NoError(t, <-other)
+			assert.Equal(t, ms[5].Seq, committed(t, db, "g", "t", 0))
+			assert.Empty(t, pollFor(t, c, time.Second))
+		})
+	}
+}
+
 // 连接池被业务事务占满时，等待提交的事务与消费者不得互相等待：Poll 确认进度时也需要连接。
 func TestCommit_InUserTransactionPoolSaturated(t *testing.T) {
 	t.Parallel()
@@ -508,7 +546,7 @@ func TestCommit_InUserTransactionPoolSaturated(t *testing.T) {
 // 数据库往返较慢时，并发提交须合并为少量语句，否则吞吐受限于逐条提交，心跳也会被排队的提交推迟。
 func TestCommit_ConcurrentMerged(t *testing.T) {
 	t.Parallel()
-	const n = 64
+	const n, rounds = 64, 5
 	db := newDB(t)
 	createTopic(t, db, "t", n, nil)
 	startCoordinator(t, db)
@@ -521,16 +559,22 @@ func TestCommit_ConcurrentMerged(t *testing.T) {
 	}}
 	c := startConsumer(t, dbmq.ConsumerConfig{DB: slow, GroupID: "g"}, "t")
 	waitReady(t, c)
-	send(t, newProducer(t, db), "t", n)
-	ms := pollBatch(t, c, n)
+	send(t, newProducer(t, db), "t", n*rounds)
+	ms := lo.GroupBy(pollBatch(t, c, n*rounds), func(m dbmq.ConsumerMessage) uint { return m.Partition })
 	writes.Store(0)
 	var wg sync.WaitGroup
-	for _, m := range ms {
-		wg.Go(func() { assert.NoError(t, c.CommitMessage(bg, m)) })
+	for _, list := range ms {
+		wg.Go(func() {
+			for _, m := range list {
+				assert.NoError(t, c.CommitMessage(bg, m))
+			}
+		})
 	}
 	wg.Wait()
-	assert.Less(t, writes.Load(), int64(n/2))
-	assert.Equal(t, ms[0].Seq, committed(t, db, "g", "t", ms[0].Partition))
+	assert.LessOrEqual(t, writes.Load(), int64(rounds*4))
+	for p, list := range ms {
+		assert.Equal(t, list[rounds-1].Seq, committed(t, db, "g", "t", p))
+	}
 }
 
 // pollFor 在 d 内反复拉取，返回收到的全部消息

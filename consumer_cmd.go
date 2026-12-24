@@ -100,25 +100,30 @@ func NewSubscribeCmd(topics []string) SubscribeCmd {
 	return SubscribeCmd{BaseCmd: NewBaseCmd[SubscribeResult](context.Background()), Topics: topics}
 }
 
-// PrepareTxCommitCmd 为在使用方的事务中提交做准备，见 ConsumerActor.commitInTx
-type PrepareTxCommitCmd struct {
-	BaseCmd[TxCommit]
-	Offsets map[types.PartitionInfo]int64 // 为 nil 时提交此前确认的全部位置
+// PrepareCommitCmd 取出需要写入数据库的位置。写入在调用者 goroutine 中进行，见 ConsumerActor.commitAll
+type PrepareCommitCmd struct {
+	BaseCmd[PendingCommit]
+	InTx    bool                          // 是否在使用方的事务中提交
+	Offsets map[types.PartitionInfo]int64 // 在事务中提交的位置；为 nil 时提交此前确认的全部位置
 }
 
-type TxCommit struct {
+type PendingCommit struct {
 	GenerationID uint
-	Offsets      map[types.PartitionInfo]int64 // 需要写入的位置
+	Offsets      map[types.PartitionInfo]int64
 }
 
-func NewPrepareTxCommitCmd(ctx context.Context, offsets map[types.PartitionInfo]int64) PrepareTxCommitCmd {
-	return PrepareTxCommitCmd{BaseCmd: NewBaseCmd[TxCommit](ctx), Offsets: offsets}
+func NewPrepareCommitCmd(ctx context.Context, inTx bool, offsets map[types.PartitionInfo]int64) PrepareCommitCmd {
+	return PrepareCommitCmd{BaseCmd: NewBaseCmd[PendingCommit](ctx), InTx: inTx, Offsets: offsets}
 }
 
-type CommitCmd struct{ BaseCmd[error] }
+// CommittedCmd 登记已写入数据库的位置
+type CommittedCmd struct {
+	BaseCmd[struct{}]
+	PendingCommit
+}
 
-func NewCommitCmd(ctx context.Context) CommitCmd {
-	return CommitCmd{BaseCmd: NewBaseCmd[error](ctx)}
+func NewCommittedCmd(ctx context.Context, c PendingCommit) CommittedCmd {
+	return CommittedCmd{BaseCmd: NewBaseCmd[struct{}](ctx), PendingCommit: c}
 }
 
 type UpdateOffsetsCmd struct {

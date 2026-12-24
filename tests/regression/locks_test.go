@@ -121,6 +121,24 @@ func TestAdmin_CreateTopicWithStaleSnapshot(t *testing.T) {
 	assert.EqualValues(t, 1, countRows(t, db, "mq_message_batches"))
 }
 
+// 在事务中发送到不存在的 Topic 后，其他会话须能立即创建它，之后在同一事务中重发须成功。
+func TestProducer_CreateTopicAfterUnknownInUserTransaction(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "other", 1, nil)
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		p := newProducer(t, tx)
+		_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
+		var unknown *dbmq.ErrUnknownTopicOrPartition
+		require.ErrorAs(t, err, &unknown)
+		ctx, cancel := context.WithTimeout(bg, 3*time.Second)
+		defer cancel()
+		require.NoError(t, dbmq.NewAdminClient(db).CreateTopic(ctx, dbmq.NewTopicRequest{Name: "t", NumPartitions: 1}))
+		send(t, p, "t", 1)
+		return nil
+	}))
+}
+
 // 事务的快照建立后，Topic 才创建或以其他分区数重建：在该事务中发送须成功，并使用当前的分区数。
 func TestProducer_StaleSnapshot(t *testing.T) {
 	t.Parallel()

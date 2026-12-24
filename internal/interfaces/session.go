@@ -46,7 +46,16 @@ func (d plainDB) WithContext(ctx context.Context) *gorm.DB {
 }
 
 func plainSession(user *gorm.DB) *gorm.DB {
-	pool := user.Statement.ConnPool
+	db := own().Session(&gorm.Session{NewDB: true, Context: user.Statement.Context, Logger: user.Logger, DryRun: user.DryRun})
+	db.Error = user.Error
+	db.Config.DefaultContextTimeout = user.DefaultContextTimeout
+	db.Config.DefaultTransactionTimeout = user.DefaultTransactionTimeout
+	db.Config.ConnPool = plainPool(user.Config.ConnPool) // 在事务中时，仍为开启该事务的连接池
+	db.Statement.ConnPool = plainPool(user.Statement.ConnPool)
+	return db
+}
+
+func plainPool(pool gorm.ConnPool) gorm.ConnPool {
 	switch p := pool.(type) {
 	case *gorm.PreparedStmtDB:
 		pool = p.ConnPool
@@ -54,15 +63,9 @@ func plainSession(user *gorm.DB) *gorm.DB {
 		pool = p.Tx
 	}
 	if p, ok := pool.(*sql.DB); ok {
-		pool = txPool{p}
+		return txPool{p}
 	}
-	db := own().Session(&gorm.Session{NewDB: true, Context: user.Statement.Context, Logger: user.Logger, DryRun: user.DryRun})
-	db.Error = user.Error
-	db.Config.DefaultContextTimeout = user.DefaultContextTimeout
-	db.Config.DefaultTransactionTimeout = user.DefaultTransactionTimeout
-	db.Config.ConnPool = pool
-	db.Statement.ConnPool = pool
-	return db
+	return pool
 }
 
 // own 返回本库自己的 gorm 实例，不能直接使用：它没有连接。各处共用一个，使解析过的表结构得以复用。
@@ -86,6 +89,16 @@ type noPool struct{ gorm.ConnPool }
 func InTransaction(db *gorm.DB) bool {
 	_, ok := db.Statement.ConnPool.(gorm.TxCommitter)
 	return ok
+}
+
+// OutsideTx 返回事务之外的连接，db 须来自 Plain。使用方直接用 sql.Tx 创建 gorm 实例时没有
+func OutsideTx(ctx context.Context, db *gorm.DB) (*gorm.DB, bool) {
+	pool, ok := db.Config.ConnPool.(txPool)
+	if ok {
+		db = db.Session(&gorm.Session{NewDB: true, Context: ctx})
+		db.Statement.ConnPool = pool
+	}
+	return db, ok
 }
 
 // txPool 开启的事务与 sql.Tx 有两点不同：
