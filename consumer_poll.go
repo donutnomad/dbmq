@@ -161,7 +161,7 @@ func (c *Consumer) PollLoop(ctx context.Context, timeout time.Duration, onMessag
 //   - 未启用或收不到 Redis 通知时，等待期间到达的消息最多晚 5 秒返回
 //   - 每次都从已提交的位置开始拉取，未提交的消息会再次投递，每个分区一次最多 PollFetchLimit 条：
 //     处理完一批就应提交（自动提交模式下为 Acknowledge），攒很多批再提交会使大部分拉取都是重复的消息
-//   - 分区有已投递未提交的消息时，新到达的消息不会使 Poll 提前返回，要等提交后或等满 timeout
+//   - 分区有已投递未提交的消息时，新到达的消息不会使 Poll 提前返回，要等提交后，或自上次投递起累计等满 timeout
 //
 // 会返回的错误:
 // - ErrFailedFetchMessage（包括内部数据库查询超时；应优先使用 errors.As 分类）

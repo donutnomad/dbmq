@@ -70,10 +70,10 @@ func findByNames(db *gorm.DB, names []string) ([]TopicPO, error) {
 // Topic 不存在时，FOR SHARE 会锁住间隙，在事务结束前其他连接都无法创建 Topic，因此先在事务外确认存在
 func findCurrent(ctx context.Context, db *gorm.DB, names []string, visible []TopicPO) ([]TopicPO, error) {
 	if len(visible) < len(names) {
-		ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond) // 连接池可能已被使用方的事务占满
-		defer cancel()
 		if pool, ok := interfaces.OutsideTx(ctx, db); ok {
-			if committed, err := findByNames(pool, names); err == nil {
+			ctx, cancel := context.WithTimeout(ctx, outsideTxTimeout(pool))
+			defer cancel()
+			if committed, err := findByNames(pool.WithContext(ctx), names); err == nil {
 				names = lo.Map(append(committed, visible...), func(t TopicPO, _ int) string { return t.TopicName })
 			}
 		}
@@ -82,6 +82,16 @@ func findCurrent(ctx context.Context, db *gorm.DB, names []string, visible []Top
 		return nil, nil
 	}
 	return findByNames(db.Clauses(clause.Locking{Strength: "SHARE"}), names)
+}
+
+// outsideTxTimeout 返回在事务外查询的时间上限。连接池可能已被使用方的事务占满，而它们又在等待本次发送，此时不能久等
+func outsideTxTimeout(pool *gorm.DB) time.Duration {
+	if db, err := pool.DB(); err == nil {
+		if s := db.Stats(); s.MaxOpenConnections > 0 && s.InUse >= s.MaxOpenConnections {
+			return 200 * time.Millisecond
+		}
+	}
+	return time.Second // 往返时间长时，新建连接也需要数百毫秒
 }
 
 // 编译时接口实现检查

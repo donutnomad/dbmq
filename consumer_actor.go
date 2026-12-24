@@ -66,8 +66,9 @@ type ConsumerActor struct {
 	// 上次拉取到新消息以来，等待前用于重试的累计时间，访问约束同上。
 	// 没有 Coordinator 在编号时重试总是扑空，累计达到 maxNotifiedFetchRetry 后改为每 unnumberedRecheck 检查一次
 	retried time.Duration
-	// 因调用方 ctx 到期而提前结束的 Poll 已等待的时间，计入下一次 Poll，访问约束同上
-	waited time.Duration
+	// 本次 Poll 的开始时间，以及此前所有 Poll 的总时长，见 pollClock，访问约束同上
+	pollStart time.Time
+	polled    time.Duration
 	// 此时间之前不再重置通知合并状态，见 resetMerge，访问约束同上
 	resetAfter time.Time
 	// 此时间之前每 unnumberedRecheck 检查一次新消息，见 expectWatch，访问约束同上
@@ -109,8 +110,9 @@ type lockedProgress struct {
 
 // deliveredState 记录分区的投递情况
 type deliveredState struct {
-	maxSeq int64     // 已投递的最大 seq
-	at     time.Time // 最近一次投递的时间
+	maxSeq int64         // 已投递的最大 seq
+	at     time.Time     // 最近一次投递的时间
+	clock  time.Duration // 最近一次投递时的 pollClock，见 redeliverIn
 }
 
 // ConsumerActorOption 定义 ConsumerActor 的可选配置函数
@@ -610,6 +612,11 @@ func (a *ConsumerActor) shutdown() {
 	})
 }
 
+// detachedContext 保留取消与期限，不保留其中的值（如使用方的事务）
+type detachedContext struct{ context.Context }
+
+func (detachedContext) Value(any) any { return nil }
+
 // contextWithLifecycle 将调用方 context 与 actor 生命周期绑定。
 func (a *ConsumerActor) contextWithLifecycle(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil {
@@ -679,15 +686,35 @@ func (a *ConsumerActor) awaitingTx(snap PollSnapshotResult) bool {
 	})
 }
 
+// redeliverIn 返回再等多久就应重投未提交的消息；没有未提交的消息时 ok 为 false。
+//
+// 只累计在 Poll 中的时间，不含使用方处理消息的耗时：处理一批的时间超过 timeout、又在另一个 goroutine 中提交时，
+// 否则下一次 Poll 会赶在提交之前立即重投整批
+func (a *ConsumerActor) redeliverIn(snap PollSnapshotResult, timeout time.Duration) (left time.Duration, ok bool) {
+	for _, p := range snap.Assignment {
+		if _, uncommitted := a.uncommitted(snap, p); uncommitted {
+			if l := timeout - (a.pollClock() - a.delivered[p].clock); !ok || l < left {
+				left, ok = l, true
+			}
+		}
+	}
+	return left, ok
+}
+
+// pollClock 返回至今在 Poll 中度过的总时长，只能在 Poll 中调用
+func (a *ConsumerActor) pollClock() time.Duration {
+	return a.polled + time.Since(a.pollStart)
+}
+
 // recordDelivery 记录即将返回给使用方的消息
 func (a *ConsumerActor) recordDelivery(snap PollSnapshotResult, messages []ConsumerMessage) {
 	if a.delivered == nil || a.deliveredGen != snap.GenerationID {
 		a.deliveredGen, a.delivered = snap.GenerationID, make(map[types.PartitionInfo]deliveredState)
 	}
-	now := time.Now()
+	now, clock := time.Now(), a.pollClock()
 	for _, m := range messages {
 		p := m.PartitionInfo()
-		a.delivered[p] = deliveredState{maxSeq: max(m.Seq, a.delivered[p].maxSeq), at: now}
+		a.delivered[p] = deliveredState{maxSeq: max(m.Seq, a.delivered[p].maxSeq), at: now, clock: clock}
 	}
 }
 
@@ -724,6 +751,15 @@ func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResu
 		return nil, false, err
 	}
 
+	if len(allMessages) == 0 { // 未提交的消息已被删除，重新计时，避免反复拉取
+		for _, r := range requests {
+			p := types.PartitionInfo{Topic: r.Topic, Partition: r.Partition}
+			if d, ok := a.delivered[p]; ok {
+				d.clock = a.pollClock()
+				a.delivered[p] = d
+			}
+		}
+	}
 	for _, m := range allMessages {
 		p := types.PartitionInfo{Topic: m.Topic, Partition: m.Partition}
 		fresh = fresh || a.deliveredGen != snap.GenerationID || m.Seq > a.delivered[p].maxSeq
@@ -1129,6 +1165,12 @@ func (a *ConsumerActor) handleSubscribe(topics []string) SubscribeResult {
 // commitTimeout 提交进度的时限，在使用方的事务中提交时只受调用方 ctx 限制
 const commitTimeout = 5 * time.Second
 
+// commitNoResponse 写入失败且耗时达到此值时，视为数据库无响应
+const commitNoResponse = time.Second
+
+// lockedForgetAfter 到了重试时间却这么久没有重试，说明等待的调用者已放弃，再次遇到的是另一次加锁，重新计时
+const lockedForgetAfter = time.Second
+
 var errProgressLocked = errors.Wrap(context.DeadlineExceeded, "consumer progress is locked by another transaction")
 
 // lockedRetryDelay 返回进度已被其他事务锁住 elapsed 时，多久之后重试
@@ -1260,6 +1302,9 @@ func (a *ConsumerActor) handleUpdateOffsets(offsets map[types.PartitionInfo]int6
 // - context.DeadlineExceeded（调用方 context 到期，且未匹配 ErrFailedFetchMessage）
 // - context.Canceled（调用方取消或 Consumer 关闭，且未匹配 ErrFailedFetchMessage）
 func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messages []ConsumerMessage, err error) {
+	if ctx != nil && a.inUserTx(ctx) { // 在事务中会一直读取它的快照，看不到等待期间到达的消息
+		ctx = detachedContext{ctx}
+	}
 	pollCtx, releaseLifecycle := a.contextWithLifecycle(ctx)
 	defer releaseLifecycle()
 	if err := a.acquirePoll(pollCtx); err != nil {
@@ -1271,16 +1316,9 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 		return nil, err
 	}
 
-	// 未提交的消息等满 timeout 才会重投。若 ctx 的期限不大于 timeout，需跨多次 Poll 累计，否则永远等不满
-	start := time.Now()
-	deadline := start.Add(timeout - min(a.waited, timeout))
-	defer func() {
-		if err == nil {
-			a.waited = 0
-		} else if pollCtx.Err() != nil {
-			a.waited += time.Since(start)
-		}
-	}()
+	a.pollStart = time.Now()
+	defer func() { a.polled += time.Since(a.pollStart) }()
+	deadline := a.pollStart.Add(timeout)
 	var generation uint
 	for first := true; ; first = false {
 		// 在快照前捕获 channel，覆盖信号发生在 channel 读取与快照之间的竞态。
@@ -1367,6 +1405,20 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 				if a.awaitingTx(snap) {
 					maxWait = min(maxWait, max(time.Since(snap.UnconfirmedAt)/4, 10*time.Millisecond))
 				}
+			}
+			// 未提交的消息累计等满 timeout 才重投。须跨多次 Poll 累计：期间可能因其他分区的消息而返回；
+			// 若 ctx 的期限不大于 timeout，单次 Poll 永远等不满
+			if left, ok := a.redeliverIn(snap, timeout); ok && left <= 0 {
+				messages, _, err := a.fetchMessages(pollCtx, snap, timeout)
+				if err != nil {
+					return nil, err
+				}
+				if len(messages) > 0 {
+					a.recordDelivery(snap, messages)
+					return messages, nil
+				}
+			} else if ok {
+				maxWait = min(maxWait, left)
 			}
 		}
 
@@ -1468,8 +1520,16 @@ func (a *ConsumerActor) tryCommit(ctx context.Context, offsets map[types.Partiti
 	}
 	prepare := NewPrepareCommitCmd(ctx, false, offsets)
 	pending, err := sendCmd(a, prepare, prepare.ResultChan())
-	if err != nil || len(pending.Wanted) == 0 {
+	if err != nil {
 		return retryAt, err
+	}
+	for p := range offsets {
+		if _, ok := pending.Wanted[p]; !ok { // 等待期间已由使用方的事务写入，此前的锁已释放
+			delete(a.lockedProgress, p)
+		}
+	}
+	if len(pending.Wanted) == 0 {
+		return retryAt, nil
 	}
 
 	start, current := time.Now(), a.commitCount.Add(1)
@@ -1479,7 +1539,8 @@ func (a *ConsumerActor) tryCommit(ctx context.Context, offsets map[types.Partiti
 		defer cancel()
 		locked, err := a.progressRepo.CommitUnlocked(commitCtx, a.config.GroupID, pending.GenerationID, pending.Offsets)
 		if err != nil {
-			if ctx.Err() == nil && commitCtx.Err() != nil {
+			// DSN 设置了 readTimeout 等时，驱动会先于 commitCtx 超时，因此按耗时判断
+			if ctx.Err() == nil && time.Since(start) >= commitNoResponse {
 				a.commitTimedOut = current
 			}
 			return retryAt, errors.Wrap(err, "batch commit offsets")
@@ -1490,11 +1551,12 @@ func (a *ConsumerActor) tryCommit(ctx context.Context, offsets map[types.Partiti
 				delete(a.lockedProgress, p)
 				continue
 			}
-			since := a.lockedProgress[p].since
-			if since.IsZero() {
-				since = start
+			l := a.lockedProgress[p]
+			if start.Sub(l.retryAt) > lockedForgetAfter {
+				l.since = start
 			}
-			a.lockedProgress[p] = lockedProgress{since, now.Add(lockedRetryDelay(now.Sub(since)))}
+			l.retryAt = now.Add(lockedRetryDelay(now.Sub(l.since)))
+			a.lockedProgress[p] = l
 		}
 		// 已写入，ctx 到期也须登记。不等待处理：之后的命令都排在它后面，而主循环可能正在等待数据库
 		select {

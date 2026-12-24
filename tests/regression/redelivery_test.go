@@ -210,6 +210,99 @@ func TestPoll_FailingPartitionNeitherStarvesNorBlocks(t *testing.T) {
 	})
 }
 
+// 一个分区处理失败后，其他分区的零星消息使 Poll 提前返回，不得使失败的消息重新等满一个 timeout。
+func TestPoll_RedeliveryTimeAccumulates(t *testing.T) {
+	t.Parallel()
+	redisVariants(t, func(t *testing.T, db *gorm.DB, topic string, rdb redis.UniversalClient) {
+		other := topic + "-other"
+		createTopic(t, db, topic, 1, nil)
+		createTopic(t, db, other, 1, nil)
+		startCoordinator(t, db)
+		c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil, GroupID: "g"}, topic, other)
+		waitReady(t, c)
+		p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil})
+		require.NoError(t, err)
+		const timeout = 6 * time.Second
+		send(t, p, topic, 1)
+		ms, err := c.Poll(bg, timeout)
+		require.NoError(t, err)
+		require.Len(t, ms, 1)
+		failedAt := time.Now()
+		time.AfterFunc(4*time.Second, func() { send(t, p, other, 1) })
+		for {
+			ms, err = c.Poll(bg, timeout)
+			require.NoError(t, err)
+			require.NotEmpty(t, ms)
+			if ms[0].Topic == topic {
+				break
+			}
+			require.NoError(t, c.CommitMessages(bg, ms...))
+		}
+		assert.InDelta(t, timeout.Seconds(), time.Since(failedAt).Seconds(), 1, "失败的消息未按时重投")
+	})
+}
+
+// 处理一批的时间超过 timeout，处理完在另一个 goroutine 中提交：下一次 Poll 不得赶在提交之前重投整批。
+func TestPoll_SlowProcessingNotRedelivered(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g"}, "t")
+	waitReady(t, c)
+	p := newProducer(t, db)
+	const timeout = time.Second
+	for range 3 {
+		send(t, p, "t", 1)
+		ms, err := c.Poll(bg, timeout)
+		require.NoError(t, err)
+		require.Len(t, ms, 1)
+		time.Sleep(timeout + 500*time.Millisecond)
+		done := make(chan error, 1)
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			done <- c.CommitMessages(bg, ms...)
+		}()
+		ms, err = c.Poll(bg, timeout)
+		require.NoError(t, err)
+		assert.Empty(t, ms, "提交之前重复投递")
+		require.NoError(t, <-done)
+	}
+}
+
+// 把“拉取、处理、提交”整个放在一个事务中，Poll 也收到带事务的 ctx：等待期间到达的消息仍须及时返回。
+func TestPoll_InUserTransaction(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+	waitReady(t, c)
+	p := newProducer(t, db)
+	for range 3 {
+		time.AfterFunc(500*time.Millisecond, func() { send(t, p, "t", 1) })
+		start := time.Now()
+		require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+			ctx := context.WithValue(bg, txKey{}, tx)
+			ms, err := c.Poll(ctx, 12*time.Second)
+			require.NoError(t, err)
+			require.Len(t, ms, 1)
+			return c.CommitMessages(ctx, ms...)
+		}))
+		assert.Less(t, time.Since(start), 8*time.Second)
+	}
+	// 取消仍须生效
+	ctx, cancel := context.WithTimeout(bg, 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_ = db.Transaction(func(tx *gorm.DB) error {
+		_, err := c.Poll(context.WithValue(ctx, txKey{}, tx), 10*time.Second)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		return err
+	})
+	assert.Less(t, time.Since(start), 2*time.Second)
+}
+
 // 投递后由其他 goroutine 处理并提交时，提交后到达（或已到达）的新消息应立即投递，不必等满 timeout。
 func TestPoll_CommitWakesWaitingPoll(t *testing.T) {
 	t.Parallel()

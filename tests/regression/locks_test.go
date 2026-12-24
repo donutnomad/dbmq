@@ -124,19 +124,45 @@ func TestAdmin_CreateTopicWithStaleSnapshot(t *testing.T) {
 // 在事务中发送到不存在的 Topic 后，其他会话须能立即创建它，之后在同一事务中重发须成功。
 func TestProducer_CreateTopicAfterUnknownInUserTransaction(t *testing.T) {
 	t.Parallel()
+	for name, open := range map[string]func(t *testing.T, db *gorm.DB) *gorm.DB{
+		"往返1毫秒内": func(t *testing.T, db *gorm.DB) *gorm.DB { return db },
+		"往返60毫秒": func(t *testing.T, db *gorm.DB) *gorm.DB { return openSlow(t, db, 30*time.Millisecond, 10<<20) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "other", 1, nil)
+			require.NoError(t, open(t, db).Transaction(func(tx *gorm.DB) error {
+				p := newProducer(t, tx)
+				_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
+				var unknown *dbmq.ErrUnknownTopicOrPartition
+				require.ErrorAs(t, err, &unknown)
+				ctx, cancel := context.WithTimeout(bg, 3*time.Second)
+				defer cancel()
+				require.NoError(t, dbmq.NewAdminClient(db).CreateTopic(ctx, dbmq.NewTopicRequest{Name: "t", NumPartitions: 1}))
+				send(t, p, "t", 1)
+				return nil
+			}))
+		})
+	}
+}
+
+// 连接池已被使用方的事务占满时，在事务中发送到不存在的 Topic 须很快返回，不得久等空闲连接。
+func TestProducer_UnknownTopicPoolExhausted(t *testing.T) {
+	t.Parallel()
 	db := newDB(t)
-	createTopic(t, db, "other", 1, nil)
-	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		p := newProducer(t, tx)
-		_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
-		var unknown *dbmq.ErrUnknownTopicOrPartition
-		require.ErrorAs(t, err, &unknown)
-		ctx, cancel := context.WithTimeout(bg, 3*time.Second)
-		defer cancel()
-		require.NoError(t, dbmq.NewAdminClient(db).CreateTopic(ctx, dbmq.NewTopicRequest{Name: "t", NumPartitions: 1}))
-		send(t, p, "t", 1)
-		return nil
-	}))
+	pool := openDB(t, dbName(t, db))
+	t.Cleanup(func() { closeDB(pool) })
+	sqlDB, err := pool.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	_ = pool.Transaction(func(tx *gorm.DB) error {
+		start := time.Now()
+		_, err := newProducer(t, tx).Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
+		require.ErrorAs(t, err, new(*dbmq.ErrUnknownTopicOrPartition))
+		assert.Less(t, time.Since(start), 700*time.Millisecond)
+		return err
+	})
 }
 
 // 事务的快照建立后，Topic 才创建或以其他分区数重建：在该事务中发送须成功，并使用当前的分区数。

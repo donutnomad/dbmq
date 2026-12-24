@@ -619,25 +619,72 @@ func TestCommit_QueuedWhileUserTransactionRollsBack(t *testing.T) {
 // 数据库失去响应时，排队的提交不得逐个等到超时：Close 要等它们全部结束，会超过进程的退出期限。
 func TestClose_QueuedCommitsNoResponse(t *testing.T) {
 	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 16, nil)
-	startCoordinator(t, db)
-	var frozen <-chan struct{}
-	via := openWith(t, db, func(cfg *mysqldriver.Config) {
-		cfg.Addr, frozen = freezingProxy(t, cfg.Addr, "GREATEST(") // 提交进度的语句
-	})
-	c := startConsumer(t, dbmq.ConsumerConfig{DB: via, GroupID: "g"}, "t")
-	waitReady(t, c)
-	send(t, newProducer(t, db), "t", 16)
-	var wg sync.WaitGroup
-	for _, m := range pollBatch(t, c, 16) {
-		wg.Go(func() { assert.Error(t, c.CommitMessage(bg, m)) })
+	for _, readTimeout := range []time.Duration{0, 2 * time.Second} { // 设置后由驱动先超时
+		t.Run(fmt.Sprintf("readTimeout=%v", readTimeout), func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", 16, nil)
+			startCoordinator(t, db)
+			var frozen <-chan struct{}
+			via := openWith(t, db, func(cfg *mysqldriver.Config) {
+				cfg.Addr, frozen = freezingProxy(t, cfg.Addr, "GREATEST(") // 提交进度的语句
+				cfg.ReadTimeout = readTimeout
+			})
+			c := startConsumer(t, dbmq.ConsumerConfig{DB: via, GroupID: "g"}, "t")
+			waitReady(t, c)
+			send(t, newProducer(t, db), "t", 16)
+			var wg sync.WaitGroup
+			for _, m := range pollBatch(t, c, 16) {
+				wg.Go(func() { assert.Error(t, c.CommitMessage(bg, m)) })
+			}
+			<-frozen
+			start := time.Now()
+			c.Close()
+			assert.Less(t, time.Since(start), 25*time.Second)
+			wg.Wait()
+		})
 	}
-	<-frozen
-	start := time.Now()
-	c.Close()
-	assert.Less(t, time.Since(start), 25*time.Second)
-	wg.Wait()
+}
+
+// 分区的进度曾被长时间锁住，之后再次遇到的只是短暂的锁时，提交应在解锁后很快成功，不受上一次的影响。
+func TestCommit_ShortLockAfterLongLock(t *testing.T) {
+	t.Parallel()
+	for _, written := range []bool{false, true} {
+		t.Run(fmt.Sprintf("等待期间已由事务写入=%v", written), func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", 1, nil)
+			startCoordinator(t, db)
+			c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+			waitReady(t, c)
+			send(t, newProducer(t, db), "t", 3)
+			ms := pollBatch(t, c, 3)
+			if written {
+				tx := db.Begin()
+				require.NoError(t, tx.Error)
+				require.NoError(t, c.CommitMessage(context.WithValue(bg, txKey{}, tx), ms[1]))
+				waiting := make(chan error, 1)
+				go func() { waiting <- c.CommitMessage(bg, ms[0]) }()
+				time.Sleep(1500 * time.Millisecond)
+				require.NoError(t, tx.Commit().Error)
+				_, err := c.Poll(bg, 0) // 确认进度
+				require.NoError(t, err)
+				require.NoError(t, <-waiting)
+			} else {
+				release := lockProgress(t, db, 0)
+				ctx, cancel := context.WithTimeout(bg, 200*time.Millisecond)
+				defer cancel()
+				require.ErrorIs(t, c.CommitMessage(ctx, ms[0]), context.DeadlineExceeded)
+				release()
+				time.Sleep(2500 * time.Millisecond)
+			}
+			release := lockProgress(t, db, 0)
+			start := time.Now()
+			time.AfterFunc(20*time.Millisecond, release)
+			require.NoError(t, c.CommitMessage(bg, ms[2]))
+			assert.Less(t, time.Since(start), 200*time.Millisecond)
+		})
+	}
 }
 
 // 不等待被锁住的分区，并正确识别新代际的进度、已删除的进度与更小的位置。
