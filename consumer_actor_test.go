@@ -142,6 +142,7 @@ type mockProgressRepo struct {
 	getCommittedErr     error
 	batchCommitErr      error
 	batchCommitWaterErr error
+	onGetCommitted      func(ctx context.Context) error // 不为空时，在 GetCommittedOffsets 返回前调用
 }
 
 type getCommittedOffsetsCall struct {
@@ -163,6 +164,11 @@ func (m *mockProgressRepo) GetCommittedOffsets(ctx context.Context, groupID stri
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.getCommittedOffsetsCalls = append(m.getCommittedOffsetsCalls, getCommittedOffsetsCall{groupID: groupID, partitions: partitions})
+	if m.onGetCommitted != nil {
+		if err := m.onGetCommitted(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return m.committedOffsets, m.getCommittedErr
 }
 
@@ -175,6 +181,10 @@ func (m *mockProgressRepo) BatchCommitOffsets(ctx context.Context, groupID strin
 	defer m.mu.Unlock()
 	m.batchCommitCalls = append(m.batchCommitCalls, batchCommitCall{groupID: groupID, generationID: generationID, consumedIds: maps.Clone(consumedIDs)})
 	return m.batchCommitErr
+}
+
+func (m *mockProgressRepo) CommitUnlocked(ctx context.Context, groupID string, generationID uint, consumedSeqs map[types.PartitionInfo]int64) (map[types.PartitionInfo]bool, error) {
+	return nil, m.BatchCommitOffsets(ctx, groupID, generationID, consumedSeqs)
 }
 
 func (m *mockProgressRepo) BatchCommitOffsetsWithWatermark(ctx context.Context, groupID string, generationID uint, progressWithWatermarks map[types.PartitionInfo]consumerprogress.ProgressWithWatermark) error {
@@ -1095,6 +1105,7 @@ func TestConsumerActor_CommitSync(t *testing.T) {
 		defer actor.Stop()
 
 		// Setup offsets to commit
+		actor.assignment = []types.PartitionInfo{{Topic: "test-topic", Partition: 0}}
 		actor.offsetsToCommit = map[types.PartitionInfo]int64{
 			{Topic: "test-topic", Partition: 0}: 100,
 		}
@@ -1143,6 +1154,7 @@ func TestConsumerActor_CommitSync(t *testing.T) {
 		actor.Start()
 		defer actor.Stop()
 
+		actor.assignment = []types.PartitionInfo{{Topic: "test-topic", Partition: 0}}
 		actor.offsetsToCommit = map[types.PartitionInfo]int64{
 			{Topic: "test-topic", Partition: 0}: 100,
 		}
@@ -1818,6 +1830,37 @@ func TestConsumerActor_Poll_CloseCancelsActiveAndQueuedCalls(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("Consumer Close 未取消全部 Poll")
 		}
+	}
+}
+
+// Poll 正在确认使用方事务中提交的进度时关闭消费者：应返回 context.Canceled，不能当作数据库故障返回 ErrFailedFetchMessage。
+func TestConsumerActor_Poll_CloseWhileConfirming(t *testing.T) {
+	for range 20 {
+		mocks := newMockConsumerRepos()
+		actor := startReadyActorWithWaiter(t, mocks, NewFakeClock(time.Now()), newBlockingWaiter())
+		p := types.PartitionInfo{Topic: "test-topic", Partition: 0}
+		cmd := NewPrepareCommitCmd(context.Background(), true, map[types.PartitionInfo]int64{p: 5})
+		_, err := sendCmd(actor, cmd, cmd.ResultChan())
+		require.NoError(t, err)
+
+		reading := make(chan struct{})
+		mocks.progress.mu.Lock()
+		mocks.progress.onGetCommitted = func(ctx context.Context) error {
+			close(reading)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		mocks.progress.mu.Unlock()
+		result := make(chan error, 1)
+		go func() {
+			_, err := actor.Poll(context.Background(), time.Hour)
+			result <- err
+		}()
+		<-reading
+		actor.Close()
+		err = <-result
+		require.ErrorIs(t, err, context.Canceled)
+		require.False(t, errors.As(err, new(*ErrFailedFetchMessage)))
 	}
 }
 

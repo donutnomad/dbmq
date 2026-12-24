@@ -89,10 +89,55 @@ func (r *mysqlRepo) BatchCommitOffsets(ctx context.Context, groupID string, gene
 	})
 }
 
+func (r *mysqlRepo) CommitUnlocked(ctx context.Context, groupID string, generationID uint, consumedSeqs map[types.PartitionInfo]int64) (map[types.PartitionInfo]bool, error) {
+	table := ProgressPO{}.TableName()
+	locked := make(map[types.PartitionInfo]bool)
+	missing := make(map[types.PartitionInfo]int64)
+	for chunk := range slices.Chunk(sortedPartitions(consumedSeqs), commitChunkSize) {
+		selects := make([]string, len(chunk))
+		args := make([]any, 0, len(chunk)*5+2)
+		for i, p := range chunk {
+			selects[i] = "(SELECT `group_id`, `topic`, `partition`, GREATEST(`last_consumed_seq`, ?) AS `seq` FROM " + table +
+				" WHERE `group_id` = ? AND `topic` = ? AND `partition` = ? AND `generation_id` <= ? FOR UPDATE SKIP LOCKED)"
+			args = append(args, consumedSeqs[p], groupID, p.Topic, p.Partition, generationID)
+		}
+		// 不能等待锁：NO_MERGE 避免只有一个分区时派生表并入外层，SKIP LOCKED 随之失效；
+		// STRAIGHT_JOIN 与 FORCE INDEX 避免表只有几行时优化器先扫描全表，锁住所有分区
+		result := r.db.WithContext(ctx).Exec("UPDATE /*+ NO_MERGE(`free`) */ ("+strings.Join(selects, " UNION ALL ")+") AS `free`"+
+			" STRAIGHT_JOIN "+table+" AS `p` FORCE INDEX (PRIMARY)"+
+			" ON `p`.`group_id` = `free`.`group_id` AND `p`.`topic` = `free`.`topic` AND `p`.`partition` = `free`.`partition`"+
+			" SET `p`.`last_consumed_seq` = `free`.`seq`, `p`.`generation_id` = ?, `p`.`updated_at` = ?", append(args, generationID, time.Now())...)
+		if result.Error != nil {
+			return nil, result.Error
+		}
+		if result.RowsAffected == int64(len(chunk)) {
+			continue
+		}
+		// 有分区没有写入：被锁住、已有新代际的进度（忽略本次写入），或进度已被删除
+		rows, err := r.GetCommittedOffsets(ctx, groupID, chunk)
+		if err != nil {
+			return nil, err
+		}
+		current := lo.SliceToMap(rows, func(c *consumerprogress.Progress) (types.PartitionInfo, *consumerprogress.Progress) {
+			return c.PartitionInfo(), c
+		})
+		for _, p := range chunk {
+			if c := current[p]; c == nil {
+				missing[p] = consumedSeqs[p]
+			} else if c.GenerationID <= generationID && c.LastConsumedSeq < consumedSeqs[p] {
+				locked[p] = true
+			}
+		}
+	}
+	return locked, r.BatchCommitOffsets(ctx, groupID, generationID, missing)
+}
+
+const commitChunkSize = 500 // 单条语句写入的分区数
+
 // upsert 每条语句写入多个分区的进度并自动提交，锁不跨越网络往返：
 // 若在多语句事务中途主机断电，进度行会一直被锁住，接手的消费者无法提交。
 func (r *mysqlRepo) upsert(ctx context.Context, columns, updates string, partitions []types.PartitionInfo, row func(types.PartitionInfo) []any) error {
-	for chunk := range slices.Chunk(partitions, 500) {
+	for chunk := range slices.Chunk(partitions, commitChunkSize) {
 		values := make([]string, len(chunk))
 		var args []any
 		for i, p := range chunk {

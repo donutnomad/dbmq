@@ -4,6 +4,7 @@ package regression
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -492,6 +493,210 @@ func TestCommit_InUserTransactionWhileCommitting(t *testing.T) {
 			require.NoError(t, <-other)
 			assert.Equal(t, ms[5].Seq, committed(t, db, "g", "t", 0))
 			assert.Empty(t, pollFor(t, c, time.Second))
+		})
+	}
+}
+
+// lockProgress 在另一个事务中锁住分区的进度，返回结束该事务的函数
+func lockProgress(t *testing.T, db *gorm.DB, partition uint) (release func()) {
+	t.Helper()
+	tx := db.Begin()
+	require.NoError(t, tx.Error)
+	t.Cleanup(func() { tx.Rollback() })
+	require.NoError(t, tx.Exec("UPDATE mq_consumer_group_progress SET metadata = 'x' WHERE group_id = 'g' AND topic = 't' AND `partition` = ?", partition).Error)
+	return func() { require.NoError(t, tx.Rollback().Error) }
+}
+
+// 一个分区的进度被其他事务长时间锁住时（如处理中的主机断电），其他分区的提交不受影响，解锁后该分区可以继续提交。
+func TestCommit_LockedPartition(t *testing.T) {
+	t.Parallel()
+	for _, auto := range []bool{false, true} {
+		t.Run(fmt.Sprintf("自动提交=%v", auto), func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", 4, nil)
+			startCoordinator(t, db)
+			c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g", EnableAutoCommit: auto, AutoCommitInterval: 200 * time.Millisecond}, "t")
+			waitReady(t, c)
+			send(t, newProducer(t, db), "t", 8)
+			ms := pollBatch(t, c, 8)
+			last := map[uint]dbmq.ConsumerMessage{}
+			for _, m := range ms {
+				last[m.Partition] = m
+			}
+			require.Len(t, last, 4)
+
+			release := lockProgress(t, db, 0)
+			blocked := make(chan error, 1)
+			if auto {
+				c.Acknowledge(ms...)
+			} else {
+				go func() {
+					err := c.CommitMessage(bg, last[0])
+					for errors.Is(err, context.DeadlineExceeded) {
+						err = c.CommitMessage(bg, last[0])
+					}
+					blocked <- err
+				}()
+				time.Sleep(200 * time.Millisecond)
+				for p := uint(1); p < 4; p++ {
+					start := time.Now()
+					require.NoError(t, c.CommitMessage(bg, last[p]))
+					assert.Less(t, time.Since(start), time.Second)
+				}
+			}
+			require.Eventually(t, func() bool {
+				return !lo.SomeBy([]uint{1, 2, 3}, func(p uint) bool { return committed(t, db, "g", "t", p) != last[p].Seq })
+			}, 2*time.Second, 20*time.Millisecond)
+
+			time.Sleep(6 * time.Second) // 超过单次提交的时限
+			assert.Empty(t, blocked)
+			release()
+			if !auto {
+				require.NoError(t, <-blocked)
+			}
+			require.Eventually(t, func() bool { return committed(t, db, "g", "t", 0) == last[0].Seq }, 2*time.Second, 20*time.Millisecond)
+			assert.Empty(t, pollFor(t, c, time.Second))
+		})
+	}
+}
+
+// 重新均衡时有分区的进度被其他事务锁住：留在原消费者的分区不得重复投递已确认的消息，其他分区的进度须正常写入。
+func TestRebalance_LockedPartition(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 4, nil)
+	startCoordinator(t, db)
+	start := func() *dbmq.Consumer {
+		c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g", EnableAutoCommit: true, AutoCommitInterval: time.Hour}, "t")
+		waitReady(t, c)
+		return c
+	}
+	c1 := start()
+	send(t, newProducer(t, db), "t", 8)
+	c1.Acknowledge(pollBatch(t, c1, 8)...)
+	lockProgress(t, db, 0)
+	start()
+	require.Eventually(t, func() bool { return len(assignment(t, db, "g", c1.ID())) == 2 }, readyTimeout, 50*time.Millisecond)
+	waitReady(t, c1)
+	time.Sleep(time.Second)
+	assert.Empty(t, pollFor(t, c1, time.Second))
+	for p := uint(1); p < 4; p++ {
+		assert.Positive(t, committed(t, db, "g", "t", p))
+	}
+}
+
+// 普通提交排队期间，同分区更大的位置在业务事务中提交、随后回滚：普通提交返回 nil 时必须已写入。
+func TestCommit_QueuedWhileUserTransactionRollsBack(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+	waitReady(t, c)
+	send(t, newProducer(t, db), "t", 6)
+	ms := pollBatch(t, c, 6)
+
+	release := lockProgress(t, db, 0)
+	first, second := make(chan error, 1), make(chan error, 1)
+	go func() { first <- c.CommitMessage(bg, ms[0]) }()
+	time.Sleep(200 * time.Millisecond)
+	go func() { second <- c.CommitMessage(bg, ms[2]) }() // 排在第一条之后
+	time.Sleep(200 * time.Millisecond)
+	tx := db.Begin()
+	require.NoError(t, tx.Error)
+	inTx := make(chan error, 1)
+	go func() { inTx <- c.CommitMessage(context.WithValue(bg, txKey{}, tx), ms[5]) }()
+	time.Sleep(200 * time.Millisecond)
+	release()
+	require.NoError(t, <-inTx)
+	require.NoError(t, tx.Rollback().Error)
+	require.NoError(t, <-first)
+	require.NoError(t, <-second)
+	assert.Equal(t, ms[2].Seq, committed(t, db, "g", "t", 0))
+}
+
+// 数据库失去响应时，排队的提交不得逐个等到超时：Close 要等它们全部结束，会超过进程的退出期限。
+func TestClose_QueuedCommitsNoResponse(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 16, nil)
+	startCoordinator(t, db)
+	var frozen <-chan struct{}
+	via := openWith(t, db, func(cfg *mysqldriver.Config) {
+		cfg.Addr, frozen = freezingProxy(t, cfg.Addr, "GREATEST(") // 提交进度的语句
+	})
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: via, GroupID: "g"}, "t")
+	waitReady(t, c)
+	send(t, newProducer(t, db), "t", 16)
+	var wg sync.WaitGroup
+	for _, m := range pollBatch(t, c, 16) {
+		wg.Go(func() { assert.Error(t, c.CommitMessage(bg, m)) })
+	}
+	<-frozen
+	start := time.Now()
+	c.Close()
+	assert.Less(t, time.Since(start), 25*time.Second)
+	wg.Wait()
+}
+
+// 不等待被锁住的分区，并正确识别新代际的进度、已删除的进度与更小的位置。
+func TestProgress_CommitUnlocked(t *testing.T) {
+	t.Parallel()
+	for _, level := range []string{"REPEATABLE-READ", "READ-COMMITTED"} {
+		t.Run(level, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			repo := consumerprogressrepo.New(openDB(t, dbName(t, db), "transaction_isolation", "'"+level+"'"))
+			at := func(p uint) types.PartitionInfo { return types.PartitionInfo{Topic: "t", Partition: p} }
+			ctx, cancel := context.WithTimeout(bg, 10*time.Second)
+			defer cancel()
+
+			// 表只有几行时，优化器倾向于全表扫描，会等待其他事务锁住的行
+			require.NoError(t, repo.BatchCommitOffsets(bg, "g", 5, map[types.PartitionInfo]int64{at(0): 1, at(1): 1}))
+			require.NoError(t, db.Exec("ANALYZE TABLE mq_consumer_group_progress").Error)
+			release := lockProgress(t, db, 0)
+			start := time.Now()
+			locked, err := repo.CommitUnlocked(ctx, "g", 5, map[types.PartitionInfo]int64{at(0): 2, at(1): 2})
+			require.NoError(t, err)
+			assert.Equal(t, map[types.PartitionInfo]bool{at(0): true}, locked)
+			assert.Less(t, time.Since(start), time.Second)
+			release()
+
+			require.NoError(t, repo.BatchCommitOffsets(bg, "g", 5, map[types.PartitionInfo]int64{at(3): 1, at(4): 9}))
+			require.NoError(t, repo.BatchCommitOffsets(bg, "g", 9, map[types.PartitionInfo]int64{at(1): 2}))
+			release = lockProgress(t, db, 0)
+			locked, err = repo.CommitUnlocked(ctx, "g", 6, map[types.PartitionInfo]int64{at(0): 7})
+			require.NoError(t, err)
+			assert.Equal(t, map[types.PartitionInfo]bool{at(0): true}, locked)
+			locked, err = repo.CommitUnlocked(ctx, "g", 6, map[types.PartitionInfo]int64{at(0): 7, at(1): 7, at(2): 7, at(3): 7, at(4): 7})
+			require.NoError(t, err)
+			assert.Equal(t, map[types.PartitionInfo]bool{at(0): true}, locked)
+			for p, want := range []int64{1, 2, 7, 7, 9} {
+				assert.Equal(t, want, committed(t, db, "g", "t", uint(p)), "分区 %d", p)
+			}
+
+			release()
+			locked, err = repo.CommitUnlocked(ctx, "g", 6, map[types.PartitionInfo]int64{at(0): 7})
+			require.NoError(t, err)
+			assert.Empty(t, locked)
+			assert.EqualValues(t, 7, committed(t, db, "g", "t", 0))
+
+			many := map[types.PartitionInfo]int64{} // 需要多条语句
+			for p := range uint(1200) {
+				many[at(p)] = 20
+			}
+			require.NoError(t, repo.BatchCommitOffsets(bg, "g", 9, many))
+			lockProgress(t, db, 700)
+			for p := range many {
+				many[p] = 30
+			}
+			locked, err = repo.CommitUnlocked(ctx, "g", 9, many)
+			require.NoError(t, err)
+			assert.Equal(t, map[types.PartitionInfo]bool{at(700): true}, locked)
+			var n int64
+			require.NoError(t, db.Raw("SELECT COUNT(*) FROM mq_consumer_group_progress WHERE last_consumed_seq = 30").Scan(&n).Error)
+			assert.EqualValues(t, 1199, n)
 		})
 	}
 }

@@ -104,12 +104,13 @@ func NewSubscribeCmd(topics []string) SubscribeCmd {
 type PrepareCommitCmd struct {
 	BaseCmd[PendingCommit]
 	InTx    bool                          // 是否在使用方的事务中提交
-	Offsets map[types.PartitionInfo]int64 // 在事务中提交的位置；为 nil 时提交此前确认的全部位置
+	Offsets map[types.PartitionInfo]int64 // 要提交的位置；为 nil 时提交此前确认的全部位置
 }
 
 type PendingCommit struct {
 	GenerationID uint
-	Offsets      map[types.PartitionInfo]int64
+	Offsets      map[types.PartitionInfo]int64 // 需要写入的位置；不在事务中时，还包括此前确认而未写入的
+	Wanted       map[types.PartitionInfo]int64 // 不在事务中时，要提交的位置中尚未写入的
 }
 
 func NewPrepareCommitCmd(ctx context.Context, inTx bool, offsets map[types.PartitionInfo]int64) PrepareCommitCmd {
