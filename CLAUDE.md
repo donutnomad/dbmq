@@ -382,7 +382,7 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 ### MySQL要求
 - 必须连接主库，不能使用会把查询分发到从库的读写分离：从库延迟会使消费者越过尚未同步的消息
 - 异步复制下主库故障切换可能丢失最近的事务，包括消费序号计数器的推进；不能接受时使用半同步复制，并设置 `innodb_flush_log_at_trx_commit=1`、`sync_binlog=1`
-- 版本 >= 8.0
+- 版本 >= 8.0（已在 8.0.26、8.0.46、8.4.9、9.6.0 上通过测试）。SQL 中不要使用 `MD5`、`SHA1`：MySQL 9.6 起不再内置
 - 隔离级别为 READ COMMITTED 或 REPEATABLE READ；READ UNCOMMITTED 会漏读消息，消费者与编号器会拒绝工作
 - `binlog_format` 为 ROW 或 MIXED；会话的 `autocommit` 不能关闭
 - 所有服务 DSN 的 `charset` 使用 `utf8mb4`：使用 `utf8` 的消费者收到的 Key 和 Header 中，表情会变成 `?`

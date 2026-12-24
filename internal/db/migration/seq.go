@@ -331,7 +331,8 @@ func ensureBodiesFitJSON(db *gorm.DB, messages, body string) error {
 // exclusive 在独占的连接上执行迁移或初始化，并以命名锁防止多个进程同时修改同一个库的表结构，最多等待 wait 秒。
 // 连接意外断开时，服务端可能仍在执行上一条 DDL；它结束之前锁不会释放，重跑会得到明确的提示。
 func exclusive(ctx context.Context, db interfaces.DB, wait int, fn func(conn *gorm.DB) error) error {
-	const name = "CONCAT('dbmq-migrate:', MD5(DATABASE()))" // 命名锁在整个实例内有效
+	// 命名锁在整个实例内有效，名称最长 64 个字符。不能用 MD5、SHA1：MySQL 9.6 起不再内置
+	const name = "CONCAT('dbmq-migrate:', LEFT(SHA2(DATABASE(), 256), 32))"
 	return db.WithContext(ctx).Connection(func(conn *gorm.DB) error {
 		conn = conn.Session(&gorm.Session{NewDB: true, Context: ctx})
 
