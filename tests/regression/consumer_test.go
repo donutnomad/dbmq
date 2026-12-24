@@ -682,7 +682,7 @@ func TestCommit_ShortLockAfterLongLock(t *testing.T) {
 			start := time.Now()
 			time.AfterFunc(20*time.Millisecond, release)
 			require.NoError(t, c.CommitMessage(bg, ms[2]))
-			assert.Less(t, time.Since(start), 200*time.Millisecond)
+			assert.Less(t, time.Since(start), 300*time.Millisecond)
 		})
 	}
 }

@@ -254,20 +254,41 @@ func TestPoll_SlowProcessingNotRedelivered(t *testing.T) {
 	const timeout = time.Second
 	for range 3 {
 		send(t, p, "t", 1)
-		ms, err := c.Poll(bg, timeout)
-		require.NoError(t, err)
-		require.Len(t, ms, 1)
+		ms := pollBatch(t, c, 1)
 		time.Sleep(timeout + 500*time.Millisecond)
 		done := make(chan error, 1)
 		go func() {
 			time.Sleep(300 * time.Millisecond)
 			done <- c.CommitMessages(bg, ms...)
 		}()
-		ms, err = c.Poll(bg, timeout)
+		again, err := c.Poll(bg, timeout)
 		require.NoError(t, err)
-		assert.Empty(t, ms, "提交之前重复投递")
+		assert.Empty(t, again, "提交之前重复投递")
 		require.NoError(t, <-done)
 	}
+}
+
+// 使用自定义 Waiter 且每次 Poll 的 ctx 期限不长于 timeout 时，消息仍须能收到。
+func TestPoll_CustomWaiterShortContext(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	startCoordinator(t, db)
+	c, err := dbmq.NewConsumer(dbmq.ConsumerConfig{DB: db, GroupID: "g", HeartbeatInterval: 200 * time.Millisecond}, dbmq.ConsumerOption(dbmq.WithWaiter(dbmq.NoopWaiter{})))
+	require.NoError(t, err)
+	t.Cleanup(c.Close)
+	c.SubscribeTopics("t")
+	waitReady(t, c)
+	send(t, newProducer(t, db), "t", 1)
+	for range 5 {
+		ctx, cancel := context.WithTimeout(bg, 500*time.Millisecond)
+		ms, _ := c.Poll(ctx, 500*time.Millisecond)
+		cancel()
+		if len(ms) > 0 {
+			return
+		}
+	}
+	t.Error("一直收不到消息")
 }
 
 // 把“拉取、处理、提交”整个放在一个事务中，Poll 也收到带事务的 ctx：等待期间到达的消息仍须及时返回。

@@ -12,6 +12,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -866,6 +867,59 @@ func TestMessageList_StablePaging(t *testing.T) {
 		}
 	}
 	assert.Len(t, seen, 60)
+}
+
+// 起止时间相同时，分页的顺序与内容仍须正确：MySQL 对 >= x AND <= x 不按要求倒序。
+func TestMessageList_SameFromAndTo(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 3, nil)
+	send(t, newProducer(t, db), "t", 300)
+	at := time.Now().Truncate(time.Second).Add(-time.Hour)
+	require.NoError(t, db.Exec("UPDATE mq_messages SET created_at = ? + INTERVAL id % 40 SECOND", at).Error)
+	x := at.Add(7 * time.Second)
+	for partition := range uint(3) {
+		search := func(offset int64, limit int) (ids []int64) {
+			page, err := query.NewMessageQuery(db).Search(bg, query.MessageSearchRequest{Topic: "t", Partition: &partition, FromTime: &x, ToTime: &x, Offset: offset, Limit: limit})
+			require.NoError(t, err)
+			for _, m := range page.Messages {
+				ids = append(ids, m.ID)
+			}
+			return ids
+		}
+		var want, got []int64
+		require.NoError(t, db.Raw("SELECT id FROM mq_messages WHERE `partition` = ? AND id % 40 = 7 ORDER BY id DESC", partition).Scan(&want).Error)
+		require.GreaterOrEqual(t, len(want), 2)
+		for offset := range want {
+			got = append(got, search(int64(offset), 1)...)
+		}
+		assert.Equal(t, want, got)
+		assert.Equal(t, want, search(0, 100))
+	}
+}
+
+// 读取消息表统计时出错，不得把修改过会话变量的连接留在使用方的连接池中。
+func TestTableStats_RestoresSession(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	pool := openDB(t, dbName(t, db))
+	t.Cleanup(func() { closeDB(pool) })
+	sqlDB, err := pool.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	const expiry = "SELECT @@SESSION.information_schema_stats_expiry"
+	var before, after int64
+	require.NoError(t, pool.Raw(expiry).Scan(&before).Error)
+	require.NotZero(t, before)
+	require.NoError(t, pool.Callback().Row().Before("gorm:row").Register("fail", func(tx *gorm.DB) {
+		if strings.Contains(tx.Statement.SQL.String(), "TABLE_ROWS") {
+			_ = tx.AddError(errors.New("查询失败"))
+		}
+	}))
+	_, err = query.NewClusterQuery(pool).GetMessageTableStats(bg)
+	require.Error(t, err)
+	require.NoError(t, pool.Raw(expiry).Scan(&after).Error)
+	assert.Equal(t, before, after)
 }
 
 // 多个实例同时首次初始化同一个库，都必须成功。

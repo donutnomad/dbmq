@@ -67,6 +67,7 @@ func (q *clusterQueryMySQL) getBasicStats(ctx context.Context) (topicCount int, 
 func (q *clusterQueryMySQL) GetMessageTableStats(ctx context.Context) (*TableStats, error) {
 	var stats TableStats
 	err := q.db.WithContext(ctx).Connection(func(conn *gorm.DB) error {
+		conn = conn.Session(&gorm.Session{}) // 否则查询失败后，conn 带着该错误，不会执行恢复会话的语句
 		// MySQL 默认把这些统计缓存 24 小时
 		if err := conn.Exec("SET @dbmq_stats_expiry = @@SESSION.information_schema_stats_expiry, SESSION information_schema_stats_expiry = 0").Error; err != nil {
 			return err

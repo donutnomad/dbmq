@@ -46,11 +46,15 @@ func (q *messageQueryMySQL) Search(ctx context.Context, req MessageSearchRequest
 		query = query.Where("`partition` = ?", *req.Partition)
 	}
 
-	if req.FromTime != nil {
-		query = query.Where("created_at >= ?", *req.FromTime)
+	from, to := req.FromTime, req.ToTime
+	if from != nil && to != nil && from.Equal(*to) { // 起止相同时，MySQL 不按 ORDER BY 倒序返回 >= x AND <= x 的结果
+		query, from, to = query.Where("created_at = ?", *from), nil, nil
 	}
-	if req.ToTime != nil {
-		query = query.Where("created_at <= ?", *req.ToTime)
+	if from != nil {
+		query = query.Where("created_at >= ?", *from)
+	}
+	if to != nil {
+		query = query.Where("created_at <= ?", *to)
 	}
 
 	if req.Search != "" {

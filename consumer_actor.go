@@ -69,6 +69,8 @@ type ConsumerActor struct {
 	// 本次 Poll 的开始时间，以及此前所有 Poll 的总时长，见 pollClock，访问约束同上
 	pollStart time.Time
 	polled    time.Duration
+	// 使用自定义 Waiter 时，因调用方 ctx 到期而提前结束的 Poll 已等待的时间，计入下一次 Poll，访问约束同上
+	waited time.Duration
 	// 此时间之前不再重置通知合并状态，见 resetMerge，访问约束同上
 	resetAfter time.Time
 	// 此时间之前每 unnumberedRecheck 检查一次新消息，见 expectWatch，访问约束同上
@@ -88,7 +90,8 @@ type ConsumerActor struct {
 	pollPermit      chan struct{}
 	commitPermit    chan struct{}                          // 见 commit
 	commitCount     atomic.Int64                           // 已开始的写入次数
-	commitTimedOut  int64                                  // 最近超时的是第几次写入，仅由持有 commitPermit 的 goroutine 访问
+	commitFailing   time.Duration                          // 上次写入成功以来，失败的写入累计耗时，仅由持有 commitPermit 的 goroutine 访问
+	commitTimedOut  int64                                  // 数据库无响应时，最近失败的是第几次写入，访问约束同上
 	lockedProgress  map[types.PartitionInfo]lockedProgress // 进度被其他事务锁住的分区，访问约束同上
 	rebalanceMu     sync.Mutex
 	rebalanceCh     chan struct{}
@@ -723,6 +726,9 @@ func (a *ConsumerActor) recordDelivery(snap PollSnapshotResult, messages []Consu
 // 每个分区总是从已提交的位置开始拉取，因此会再次投递未提交的消息。不能只投递其后的新消息：
 // 使用方处理失败后不提交、继续 Poll，若随后提交了更新的消息，失败的消息就会被越过。
 // 距上次投递不足 redeliverAfter 且有未提交消息的分区会整个跳过，避免新消息频繁到达时反复重投。
+// 这里不能只累计在 Poll 中的时间（见 redeliverIn）：其他分区一直有新消息时，Poll 总是立即返回，失败的消息会永远不重投。
+// 因此处理一批的时间超过 timeout 且异步提交时，若其他分区有新消息，整批仍可能在提交之前重投。
+// 不要为此跳过上一次 Poll 刚返回的分区：处理慢时，失败的消息要多等一整批才能重试。
 func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResult, redeliverAfter time.Duration) (messages []ConsumerMessage, fresh bool, err error) {
 	fetchCtx, cancel := context.WithTimeout(ctx, a.config.GetPollFetchTimeout())
 	defer cancel()
@@ -1165,9 +1171,6 @@ func (a *ConsumerActor) handleSubscribe(topics []string) SubscribeResult {
 // commitTimeout 提交进度的时限，在使用方的事务中提交时只受调用方 ctx 限制
 const commitTimeout = 5 * time.Second
 
-// commitNoResponse 写入失败且耗时达到此值时，视为数据库无响应
-const commitNoResponse = time.Second
-
 // lockedForgetAfter 到了重试时间却这么久没有重试，说明等待的调用者已放弃，再次遇到的是另一次加锁，重新计时
 const lockedForgetAfter = time.Second
 
@@ -1319,6 +1322,17 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 	a.pollStart = time.Now()
 	defer func() { a.polled += time.Since(a.pollStart) }()
 	deadline := a.pollStart.Add(timeout)
+	if a.customWaiter && a.notifier == nil {
+		// 只在等待结束后拉取，不检查有没有新消息。若 ctx 的期限不大于 timeout，需跨多次 Poll 累计，否则永远不会拉取
+		deadline = deadline.Add(-min(a.waited, timeout))
+		defer func() {
+			if err == nil {
+				a.waited = 0
+			} else if pollCtx.Err() != nil {
+				a.waited += time.Since(a.pollStart)
+			}
+		}()
+	}
 	var generation uint
 	for first := true; ; first = false {
 		// 在快照前捕获 channel，覆盖信号发生在 channel 读取与快照之间的竞态。
@@ -1405,20 +1419,20 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 				if a.awaitingTx(snap) {
 					maxWait = min(maxWait, max(time.Since(snap.UnconfirmedAt)/4, 10*time.Millisecond))
 				}
-			}
-			// 未提交的消息累计等满 timeout 才重投。须跨多次 Poll 累计：期间可能因其他分区的消息而返回；
-			// 若 ctx 的期限不大于 timeout，单次 Poll 永远等不满
-			if left, ok := a.redeliverIn(snap, timeout); ok && left <= 0 {
-				messages, _, err := a.fetchMessages(pollCtx, snap, timeout)
-				if err != nil {
-					return nil, err
+				// 未提交的消息累计等满 timeout 才重投。须跨多次 Poll 累计：期间可能因其他分区的消息而返回；
+				// 若 ctx 的期限不大于 timeout，单次 Poll 永远等不满
+				if left, ok := a.redeliverIn(snap, timeout); ok && left <= 0 {
+					messages, _, err := a.fetchMessages(pollCtx, snap, timeout)
+					if err != nil {
+						return nil, err
+					}
+					if len(messages) > 0 {
+						a.recordDelivery(snap, messages)
+						return messages, nil
+					}
+				} else if ok {
+					maxWait = min(maxWait, left)
 				}
-				if len(messages) > 0 {
-					a.recordDelivery(snap, messages)
-					return messages, nil
-				}
-			} else if ok {
-				maxWait = min(maxWait, left)
 			}
 		}
 
@@ -1539,12 +1553,15 @@ func (a *ConsumerActor) tryCommit(ctx context.Context, offsets map[types.Partiti
 		defer cancel()
 		locked, err := a.progressRepo.CommitUnlocked(commitCtx, a.config.GroupID, pending.GenerationID, pending.Offsets)
 		if err != nil {
-			// DSN 设置了 readTimeout 等时，驱动会先于 commitCtx 超时，因此按耗时判断
-			if ctx.Err() == nil && time.Since(start) >= commitNoResponse {
-				a.commitTimedOut = current
+			if ctx.Err() == nil {
+				// 按累计的耗时判断：DSN 设置了 readTimeout 等时，驱动会先于 commitCtx 超时；而只是偶尔超时，不应使排队的也失败
+				if a.commitFailing += time.Since(start); a.commitFailing >= commitTimeout {
+					a.commitTimedOut = current
+				}
 			}
 			return retryAt, errors.Wrap(err, "batch commit offsets")
 		}
+		a.commitFailing = 0
 		now := time.Now()
 		for p := range pending.Offsets {
 			if !locked[p] {
