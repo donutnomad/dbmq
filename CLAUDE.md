@@ -85,7 +85,7 @@ DBMQ_TEST_MYSQL_DSN='user:pass@tcp(host:3306)/' DBMQ_TEST_REDIS_ADDR='host:6379'
 - 用 Ctrl-C 或 SIGTERM 中断时，工具会让数据库终止正在执行的语句；`kill -9` 则不会，需等它执行完才能重跑
 - 触发器、视图等引用了 `mq_messages.body` 的，需自行修改
 
-`up`、`down` 都会重建消息表（消息体列在 JSON 与 LONGBLOB 间转换），耗时与磁盘占用随表大小增长。`down` 时空消息体变为 `null`；若存在旧版无法保存的消息体，会在修改任何内容之前报错。
+`up`、`down` 都会重建消息表（消息体列在 JSON 与 LONGBLOB 间转换），耗时与磁盘占用随表大小增长。`down` 时空消息体变为 `null`，接近 double 精度上限的小数末位可能改变（旧版的 JSON 列同样如此）；若存在旧版无法保存的消息体，会在修改任何内容之前报错。
 
 ## 核心架构
 

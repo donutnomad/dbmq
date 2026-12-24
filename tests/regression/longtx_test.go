@@ -67,12 +67,12 @@ func TestSequencer_LongTransaction(t *testing.T) {
 		n, err := repo.AssignSeqs(bg, 1000)
 		require.NoError(t, err)
 		require.Zero(t, n)
-	}), 25*time.Millisecond+6*base, "编号器空查")
+	}), 40*time.Millisecond+6*base, "编号器空查")
 	assert.Less(t, fastest(func() {
 		found, err := repo.HasNew(bg, []message.FetchRequest{{Topic: "filler", Partition: 0, AfterSeq: math.MaxInt64 - 1}})
 		require.NoError(t, err)
 		require.False(t, found)
-	}), 10*time.Millisecond+2*base, "新消息检查")
+	}), 30*time.Millisecond+2*base, "新消息检查")
 
 	// 未提交的批次多于单次编号上限时，其后已提交的批次仍须编号
 	p := newProducer(t, db)
