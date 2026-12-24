@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
@@ -47,7 +48,7 @@ func (q *messageQueryMySQL) Search(ctx context.Context, req MessageSearchRequest
 	}
 
 	from, to := req.FromTime, req.ToTime
-	if from != nil && to != nil && from.Equal(*to) { // 起止相同时，MySQL 不按 ORDER BY 倒序返回 >= x AND <= x 的结果
+	if from != nil && to != nil && from.Truncate(time.Microsecond).Equal(to.Truncate(time.Microsecond)) { // 起止相同时（驱动只保留到微秒），MySQL 不按 ORDER BY 倒序返回 >= x AND <= x 的结果
 		query, from, to = query.Where("created_at = ?", *from), nil, nil
 	}
 	if from != nil {

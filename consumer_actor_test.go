@@ -1137,6 +1137,63 @@ func TestConsumerActor_Commit_QueuedAfterSlowFailures(t *testing.T) {
 	assert.EqualValues(t, 2, failed.Load(), "只有执行写入的两个提交应失败")
 }
 
+// 使用自定义 Waiter 且已等满 timeout 时，若重新均衡一直失败，Poll 不得空转。
+func TestConsumerActor_Poll_CustomWaiterNoSpin(t *testing.T) {
+	mocks := newMockConsumerRepos()
+	actor := NewConsumerActor(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Hour}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithWaiter(NoopWaiter{}))
+	actor.Start()
+	defer actor.Stop()
+	actor.SubscribeTopics("t")
+	rebalance := func(generation uint) {
+		cmd := NewRebalanceCmd(context.Background(), generation, []types.PartitionInfo{{Topic: "t"}})
+		_, _ = sendCmd(actor, cmd, cmd.ResultChan())
+	}
+	poll := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		_, err := actor.Poll(ctx, 200*time.Millisecond)
+		return err
+	}
+	rebalance(1)
+	require.ErrorIs(t, poll(), context.DeadlineExceeded)
+
+	mocks.progress.onGetCommitted = func(context.Context) error { return errors.New("db down") }
+	rebalance(2)
+	polls := 0
+	for start := time.Now(); time.Since(start) < 500*time.Millisecond; polls++ {
+		require.Error(t, poll())
+	}
+	assert.LessOrEqual(t, polls, 6)
+}
+
+// 回调内与另一个 goroutine 同时调用 Close 时，不得互相等待。
+func TestConsumerActor_Close_InsideAndOutsideCallback(t *testing.T) {
+	mocks := newMockConsumerRepos()
+	for range 2000 {
+		actor := NewConsumerActor(ConsumerConfig{GroupID: "g"}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+		actor.Start()
+		inCallback, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			actor.deliver(nil, func([]ConsumerMessage) {
+				close(inCallback)
+				actor.Close()
+			})
+		}()
+		<-inCallback
+		closed := make(chan struct{})
+		go func() { defer close(closed); actor.Close() }()
+		for _, ch := range []chan struct{}{done, closed} {
+			select {
+			case <-ch:
+			case <-time.After(10 * time.Second):
+				t.Fatal("死锁")
+			}
+		}
+		require.Equal(t, StateStopped, actor.State())
+	}
+}
+
 func TestConsumerActor_CommitSync(t *testing.T) {
 	t.Run("commit sync commits pending offsets", func(t *testing.T) {
 		mocks := newMockConsumerRepos()

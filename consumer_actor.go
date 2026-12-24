@@ -79,7 +79,7 @@ type ConsumerActor struct {
 	// 生命周期
 	stopCh          chan struct{}
 	wg              sync.WaitGroup
-	shutdownOnce    sync.Once
+	closed          chan struct{} // 关闭完成后关闭
 	closing         atomic.Bool
 	startMu         sync.Mutex
 	started         bool
@@ -193,6 +193,7 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 		topics:          config.Topics,
 		clock:           NewRealClock(),
 		stopCh:          make(chan struct{}),
+		closed:          make(chan struct{}),
 		lifecycleCtx:    lifecycleCtx,
 		lifecycleCancel: lifecycleCancel,
 		loopCtx:         loopCtx,
@@ -580,39 +581,42 @@ func (a *ConsumerActor) waitDeliveriesIdle() {
 }
 
 func (a *ConsumerActor) shutdown() {
-	if !a.closing.CompareAndSwap(false, true) && a.inDelivery() {
-		return // 其他 goroutine 正在关闭并等待本回调结束，不能反过来等它
+	// 由抢到 closing 的 goroutine 执行关闭。不要改用 sync.Once：它与 closing 可能被回调与另一个 goroutine 分别抢到，从而互相等待
+	if !a.closing.CompareAndSwap(false, true) {
+		if !a.inDelivery() { // 在回调中时，正在关闭的 goroutine 可能在等待本回调结束，不能反过来等它
+			<-a.closed
+		}
+		return
 	}
-	a.shutdownOnce.Do(func() {
-		// 禁止新的 Poll 和回调，并等待已开始的回调完成。
-		// lifecycleCancel 必须早于取 startMu：Start 在 startMu 内检查 lifecycleCtx，
-		// 二者共同保证下方 started==false 分支不会与 run goroutine 并发写状态机。
-		a.lifecycleCancel()
-		// 期间心跳与自动提交照常进行，否则回调超过协调器的 HeartbeatTimeout 时，分区会被移交，剩余的消息由两个消费者同时处理
-		a.waitDeliveriesIdle()
-		a.loopCancel()
+	defer close(a.closed)
+	// 禁止新的 Poll 和回调，并等待已开始的回调完成。
+	// lifecycleCancel 必须早于取 startMu：Start 在 startMu 内检查 lifecycleCtx，
+	// 二者共同保证下方 started==false 分支不会与 run goroutine 并发写状态机。
+	a.lifecycleCancel()
+	// 期间心跳与自动提交照常进行，否则回调超过协调器的 HeartbeatTimeout 时，分区会被移交，剩余的消息由两个消费者同时处理
+	a.waitDeliveriesIdle()
+	a.loopCancel()
 
-		a.startMu.Lock()
-		started := a.started
-		a.startMu.Unlock()
-		if started {
-			// 等待进行中的提交，不再归还：下线后分区随即移交，新的持有者须能读到已提交的进度
-			<-a.commitPermit
-			cmd := NewCloseCmd()
-			_, _ = sendCmd(a, cmd, cmd.ResultChan())
-		} else if a.stateMachine.Transition(StateStopping) == nil {
-			a.stateMachine.MustTransition(StateStopped)
+	a.startMu.Lock()
+	started := a.started
+	a.startMu.Unlock()
+	if started {
+		// 等待进行中的提交，不再归还：下线后分区随即移交，新的持有者须能读到已提交的进度
+		<-a.commitPermit
+		cmd := NewCloseCmd()
+		_, _ = sendCmd(a, cmd, cmd.ResultChan())
+	} else if a.stateMachine.Transition(StateStopping) == nil {
+		a.stateMachine.MustTransition(StateStopped)
+	}
+
+	close(a.stopCh)
+	a.wg.Wait()
+
+	if a.notifier != nil {
+		if err := a.notifier.Close(); err != nil {
+			a.logger().Warn("关闭通知器失败", "error", err, "consumer-id", a.id)
 		}
-
-		close(a.stopCh)
-		a.wg.Wait()
-
-		if a.notifier != nil {
-			if err := a.notifier.Close(); err != nil {
-				a.logger().Warn("关闭通知器失败", "error", err, "consumer-id", a.id)
-			}
-		}
-	})
+	}
 }
 
 // detachedContext 保留取消与期限，不保留其中的值（如使用方的事务）
@@ -1349,7 +1353,7 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 			}
 			// 稍等再报错，否则使用方的 Poll 循环会空转
 			select {
-			case <-time.After(min(max(0, time.Until(deadline)), notReadyDelay)):
+			case <-time.After(min(max(0, time.Until(a.pollStart.Add(timeout))), notReadyDelay)):
 				return nil, err
 			case <-pollCtx.Done():
 				return nil, pollCtx.Err()

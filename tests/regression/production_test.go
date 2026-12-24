@@ -878,9 +878,10 @@ func TestMessageList_SameFromAndTo(t *testing.T) {
 	at := time.Now().Truncate(time.Second).Add(-time.Hour)
 	require.NoError(t, db.Exec("UPDATE mq_messages SET created_at = ? + INTERVAL id % 40 SECOND", at).Error)
 	x := at.Add(7 * time.Second)
+	y := x.Add(300 * time.Nanosecond) // 驱动只保留到微秒，与 x 相同
 	for partition := range uint(3) {
 		search := func(offset int64, limit int) (ids []int64) {
-			page, err := query.NewMessageQuery(db).Search(bg, query.MessageSearchRequest{Topic: "t", Partition: &partition, FromTime: &x, ToTime: &x, Offset: offset, Limit: limit})
+			page, err := query.NewMessageQuery(db).Search(bg, query.MessageSearchRequest{Topic: "t", Partition: &partition, FromTime: &x, ToTime: &y, Offset: offset, Limit: limit})
 			require.NoError(t, err)
 			for _, m := range page.Messages {
 				ids = append(ids, m.ID)

@@ -3,6 +3,7 @@
 package regression
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -11,10 +12,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/donutnomad/dbmq"
+	"github.com/donutnomad/dbmq/internal/types"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -235,6 +238,41 @@ func forward(t *testing.T, proxy net.Listener, addr string) (freeze func()) {
 		}
 	}()
 	return func() { epoch.Add(1) }
+}
+
+// resetOnSubscribe 第一次写 SUBSCRIBE 时报告连接已被对端重置
+type resetOnSubscribe struct {
+	net.Conn
+	done *atomic.Bool
+}
+
+func (c resetOnSubscribe) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte("subscribe")) && c.done.CompareAndSwap(false, true) {
+		_ = c.Close()
+		return 0, &net.OpError{Op: "write", Err: syscall.ECONNRESET}
+	}
+	return c.Conn.Write(b)
+}
+
+// 写 SUBSCRIBE 时连接恰好被重置，go-redis 会重连但不再订阅，须能自行发现。
+func TestNotification_ResetWhileSubscribing(t *testing.T) {
+	t.Parallel()
+	addr := os.Getenv(envRedisAddr)
+	if addr == "" {
+		t.Skipf("%s 未设置", envRedisAddr)
+	}
+	var done atomic.Bool
+	rdb := redis.NewClient(&redis.Options{Addr: addr, Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := net.Dial(network, addr)
+		return resetOnSubscribe{conn, &done}, err
+	}})
+	t.Cleanup(func() { _ = rdb.Close() })
+	n := dbmq.NewRedisNotifier(rdb)
+	t.Cleanup(func() { _ = n.Close() })
+	topic := fmt.Sprintf("regression-reset-%d", time.Now().UnixNano())
+	require.NoError(t, n.Subscribe([]types.PartitionInfo{{Topic: topic, Partition: 0}, {Topic: topic, Partition: 1}}))
+	require.Eventually(t, n.IsHealthy, 10*time.Second, 50*time.Millisecond, "订阅没有恢复")
+	require.True(t, done.Load())
 }
 
 // 对端断电或挂起、连接却没有断开时，订阅须能自行发现并重连。

@@ -202,6 +202,11 @@ func (n *RedisNotifier) receive(channels []string, changed <-chan struct{}) erro
 				n.healthy.Store(true)
 				n.wake()
 			}
+		case *redis.Pong:
+			// Redis 按顺序应答，此时还未确认说明没有订阅：写 SUBSCRIBE 时连接恰好被重置，go-redis 会重连但不再订阅
+			if confirmed < len(channels) {
+				return errors.New("subscription was lost while reconnecting")
+			}
 		case *redis.Message:
 			partition, err := channelToPartition(m.Channel)
 			if err != nil {

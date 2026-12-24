@@ -55,7 +55,7 @@ type ProducerConfig struct {
 	// 发送后不要只回滚到保存点（如 gorm 的嵌套事务返回错误）而继续执行该事务：REPEATABLE READ 下，MySQL 会锁住消息表的末尾，
 	// 使所有生产者的发送停顿，直到该事务结束。无法避免时，该事务应使用 READ COMMITTED
 	DB    repo.DB
-	Redis redis.UniversalClient // Redis连接，用于实时通知（可选）
+	Redis redis.UniversalClient // Redis连接，用于实时通知（可选），支持单机、Sentinel、Cluster。不要使用 redis.Ring：分片全部宕机时它会 panic
 }
 
 func (c ProducerConfig) GetNotificationStateTTL() time.Duration {
@@ -118,7 +118,7 @@ type ConsumerConfig struct {
 	// 在业务事务中提交进度时，连接池的上限须大于同时进行的业务事务数：全部连接都被事务占用时，
 	// 事务等待消费者处理提交，消费者的心跳又在等待空闲连接，每次最长停顿 HeartbeatOperationTimeout
 	DB                        repo.DB
-	Redis                     redis.UniversalClient // Redis连接，用于实时通知（可选）
+	Redis                     redis.UniversalClient // Redis连接，用于实时通知（可选），支持单机、Sentinel、Cluster。不要使用 redis.Ring：分片全部宕机时它会 panic
 	GroupID                   string                // 消费组ID，同一消费组内的消费者共同消费Topic。各组的名称不能只有大小写、重音、尾部空格或表情不同：数据库会视为同一个
 	ClientID                  string                // 用户自定义的稳定标识，组内必须唯一：相同的 ClientID 会被视为同一个消费者，各自消费全部分区。为空则自动生成
 	NotificationEnabled       bool                  // 是否启用Redis实时通知优化
