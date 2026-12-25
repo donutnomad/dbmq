@@ -2,7 +2,7 @@ package interfaces
 
 import (
 	"context"
-	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"sync"
 	"time"
@@ -13,6 +13,9 @@ import (
 var ErrReadOnly = errors.New("dbmq: the database is read-only: connect to the primary, not to a replica or a read/write splitting endpoint")
 
 var writable sync.Map // 已确认可写的 weak.Pointer[sql.DB]，使每个请求都新建 Producer 的用法不必每次查询
+
+// Aurora 的从库用 innodb_read_only 表示
+const readOnlyQuery = "SELECT @@GLOBAL.read_only OR @@GLOBAL.innodb_read_only"
 
 // CheckWritable 在启动时检查连接的是否为主库，是只读实例时返回 ErrReadOnly。db 须来自 Plain。
 //
@@ -28,24 +31,32 @@ func CheckWritable(db DB) error {
 	if InTransaction(session) {
 		return nil
 	}
-	pool, pooled := session.Statement.ConnPool.(txPool)
-	var key weak.Pointer[sql.DB]
-	if pooled {
-		key = weak.Make(pool.DB)
-		if _, ok := writable.Load(key); ok {
-			return nil
-		}
-	}
 	var readOnly bool
-	// Aurora 的从库用 innodb_read_only 表示
-	if err := session.Raw("SELECT @@GLOBAL.read_only OR @@GLOBAL.innodb_read_only").Scan(&readOnly).Error; err != nil {
+	pool, ok := session.Statement.ConnPool.(txPool)
+	if !ok {
+		if err := session.Raw(readOnlyQuery).Scan(&readOnly).Error; err == nil && readOnly {
+			return ErrReadOnly
+		}
+		return nil
+	}
+
+	key := weak.Make(pool.DB)
+	if _, ok := writable.Load(key); ok {
+		return nil
+	}
+	conn, err := pool.Conn(ctx)
+	if err != nil {
+		return nil
+	}
+	defer conn.Close()
+	if err := conn.QueryRowContext(ctx, readOnlyQuery).Scan(&readOnly); err != nil {
 		return nil
 	}
 	if readOnly {
+		// 丢弃该连接：切换主库后它可能仍连着旧主库，若留在连接池中，重试时会一直用它
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		return ErrReadOnly
 	}
-	if pooled {
-		writable.Store(key, true)
-	}
+	writable.Store(key, true)
 	return nil
 }

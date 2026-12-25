@@ -3,6 +3,7 @@ package dbmq
 import (
 	"context"
 	"math"
+	"sync"
 	"time"
 
 	leader "github.com/donutnomad/dbleader"
@@ -77,6 +78,9 @@ type Coordinator struct {
 	config    CoordinatorConfig // 配置
 	manager   *leader.Manager   // dbleader 管理器，负责 leader 选举和续约
 	sequencer *sequencer        // 消息编号器
+
+	mu      sync.Mutex    // 保护启动与停止
+	waiting chan struct{} // 正在等待数据库恢复可写，Stop 时关闭
 }
 
 // NewCoordinator 创建一个新的协调器 NodeAddr 是必填参数
@@ -110,17 +114,56 @@ func instanceAddr(nodeAddr string) string {
 	return string(addr[:min(len(addr), 55)]) + "#" + uuid.NewString()[:8]
 }
 
-// Start 启动协调器。连接的是只读实例时记录错误并继续重试
+// Start 启动协调器。连接的是只读实例时记录错误，恢复可写后才开始工作：账号有 SUPER 权限时，写入从库会破坏主从一致
 func (c *Coordinator) Start() {
-	if err := interfaces.CheckWritable(c.config.DB); err != nil {
-		logger.GetLogger().Error("协调器连接的是只读实例，无法工作", "component", "coordinator", "error", err)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.waiting != nil {
+		return
 	}
+	err := interfaces.CheckWritable(c.config.DB)
+	if err == nil {
+		c.start()
+		return
+	}
+	logger.GetLogger().Error("协调器连接的是只读实例，恢复可写之前不会工作", "component", "coordinator", "error", err)
+	stop := make(chan struct{})
+	c.waiting = stop
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Second):
+			}
+			if interfaces.CheckWritable(c.config.DB) != nil {
+				continue
+			}
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.waiting == stop { // 否则已经 Stop
+				c.waiting = nil
+				c.start()
+			}
+			return
+		}
+	}()
+}
+
+func (c *Coordinator) start() {
 	c.manager.Online() // Stop 会使其下线
 	c.manager.Start()
 	c.sequencer.start()
 }
 
 func (c *Coordinator) Stop() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.waiting != nil { // 尚未启动
+		close(c.waiting)
+		c.waiting = nil
+		return
+	}
 	c.manager.Stop()
 	c.manager.Offline() // 任务已全部退出，释放锁，其他实例无需等锁过期即可接管
 	c.sequencer.stop()
