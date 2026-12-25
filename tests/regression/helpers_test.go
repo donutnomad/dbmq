@@ -252,6 +252,15 @@ func assignment(t *testing.T, db *gorm.DB, group, consumer string) []string {
 	return r
 }
 
+// waitNumbered 等待已发送的消息全部编号，此后一次 Poll 即可收到全部
+func waitNumbered(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		var n int64
+		return db.Raw("SELECT COUNT(*) FROM mq_message_batches WHERE last_seq IS NULL").Scan(&n).Error == nil && n == 0
+	}, readyTimeout, 5*time.Millisecond)
+}
+
 func committed(t *testing.T, db *gorm.DB, group, topic string, partition uint) int64 {
 	t.Helper()
 	var p consumerprogressrepo.ProgressPO

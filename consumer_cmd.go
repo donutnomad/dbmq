@@ -193,10 +193,11 @@ func NewCommittedCmd(ctx context.Context, c PendingCommit) CommittedCmd {
 type CommitFailedCmd struct {
 	BaseCmd[error]
 	PendingCommit
-	Rejected acked // 在使用方的事务中提交时被拒绝的位置，见 ConsumerActor.reject
-	Undone   bool  // 此前的提交已随事务回滚，见 consumerprogress.Offset.Floor
-	Lost     bool  // 进度可能已丢失，见 consumerprogress.ErrLost
-	Stale    bool  // 有分区已有新代际的进度，即已移走而本实例尚未得知
+	Rejected acked                         // 在使用方的事务中提交时被拒绝的位置，见 ConsumerActor.reject
+	Repeated map[types.PartitionInfo]int64 // 其中重试已生效的，见 ConsumerActor.exceptRepeated
+	Undone   bool                          // 此前的提交已随事务回滚，见 consumerprogress.Offset.Floor
+	Lost     bool                          // 进度可能已丢失，见 consumerprogress.ErrLost
+	Stale    bool                          // 有分区已有新代际的进度，即已移走而本实例尚未得知
 }
 
 func NewCommitFailedCmd(ctx context.Context, c PendingCommit, rejected acked) CommitFailedCmd {

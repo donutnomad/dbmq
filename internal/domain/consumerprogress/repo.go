@@ -36,11 +36,13 @@ func (d Delivery) Untouched(p *Progress) bool {
 	return p.LastConsumedSeq <= d.Base || p.LastDelivery == d.ID
 }
 
-// Handled 要提交的消息是否已处理过：由其他投递处理，或见 Offset.Retry
+// Repeated 由写入之前的进度 p 判断，此前提交同一位置的事务是否已提交，见 Offset.Retry
+func (o Offset) Repeated(p *Progress) bool {
+	return o.Retry && p.LastConsumedSeq == o.Seq && p.LastDelivery == o.ID
+}
+
+// Handled 由写入之前的进度 p 判断，要提交的消息中是否有由其他投递处理过的
 func (o Offset) Handled(p *Progress) bool {
-	if o.Retry && p.LastConsumedSeq == o.Seq && p.LastDelivery == o.ID {
-		return true
-	}
 	return !o.Untouched(p) || slices.ContainsFunc(o.Others, func(d Delivery) bool { return !d.Untouched(p) })
 }
 
@@ -48,7 +50,8 @@ func (o Offset) Handled(p *Progress) bool {
 type Skipped struct {
 	Locked   map[types.PartitionInfo]bool // 被其他事务锁住，只在 wait 为 false 时有
 	Stale    map[types.PartitionInfo]bool // 已有新代际的进度
-	Advanced map[types.PartitionInfo]bool // 其中有消息已处理过，见 Offset.Handled。只在 wait 为 true 时检查
+	Advanced map[types.PartitionInfo]bool // 其中有消息已由其他投递处理过，见 Offset.Handled。只在 wait 为 true 时检查
+	Repeated map[types.PartitionInfo]bool // 见 Offset.Repeated。只在 wait 为 true 时检查
 	Undone   map[types.PartitionInfo]bool // 此前的提交已随事务回滚，写入会越过那些消息，见 Offset.Floor
 }
 

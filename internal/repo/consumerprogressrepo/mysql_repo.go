@@ -137,6 +137,7 @@ func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uin
 	again, missing, err := r.commit(ctx, groupID, generationID, serverID, missing, wait)
 	maps.Copy(skipped.Stale, again.Stale)
 	maps.Copy(skipped.Advanced, again.Advanced)
+	maps.Copy(skipped.Repeated, again.Repeated)
 	maps.Copy(skipped.Undone, again.Undone)
 	for p := range missing { // 行存在，但名称不完全相同：Topic 已用只差重音、尾部空格的名称重建，而消费者尚未得知
 		skipped.Stale[p] = true
@@ -155,13 +156,58 @@ func (r *mysqlRepo) commit(ctx context.Context, groupID string, generationID uin
 	const untouched = "(`last_consumed_seq` <= ? OR `last_delivery` = ?)" // 见 consumerprogress.Delivery.Untouched
 	skipped := consumerprogress.Skipped{
 		Locked: make(map[types.PartitionInfo]bool), Stale: make(map[types.PartitionInfo]bool),
-		Advanced: make(map[types.PartitionInfo]bool), Undone: make(map[types.PartitionInfo]bool),
+		Advanced: make(map[types.PartitionInfo]bool), Repeated: make(map[types.PartitionInfo]bool), Undone: make(map[types.PartitionInfo]bool),
 	}
 	missing := make(map[types.PartitionInfo]consumerprogress.Offset)
-	others := lo.Max(lo.MapToSlice(offsets, func(_ types.PartitionInfo, o consumerprogress.Offset) int { return len(o.Others) }))
-	for chunk := range slices.Chunk(sortedPartitions(offsets), max(1, min(commitChunkSize, 60000/(14+2*others)))) { // 单条语句最多 65535 个参数
+	read := func(partitions []types.PartitionInfo) (map[types.PartitionInfo]*consumerprogress.Progress, error) {
+		rows, id, err := r.read(ctx, groupID, partitions, wait) // 在事务中须加锁读取：事务的快照可能早于数据库中的进度
+		if err != nil {
+			return nil, err
+		}
+		if id != serverID { // 写明实例：连接被代理分发到多个实例时，会一直如此
+			return nil, fmt.Errorf("%w: connected to server %s instead of %s", consumerprogress.ErrLost, id, serverID)
+		}
+		return lo.SliceToMap(rows, func(c *consumerprogress.Progress) (types.PartitionInfo, *consumerprogress.Progress) {
+			return c.PartitionInfo(), c
+		}), nil
+	}
+	// judge 由进度 c 判断能否写入，不能时记入 skipped。before 表示 c 是写入之前的
+	judge := func(p types.PartitionInfo, c *consumerprogress.Progress, before bool) error {
+		switch o := offsets[p]; {
+		case c.GenerationID > generationID:
+			skipped.Stale[p] = true
+		case c.LastConsumedSeq < o.Known:
+			return fmt.Errorf("%w: progress of %s-%d went back from %d to %d", consumerprogress.ErrLost, p.Topic, p.Partition, o.Known, c.LastConsumedSeq)
+		case before && o.Repeated(c):
+			skipped.Repeated[p] = true
+		case wait && (!o.Untouched(c) || before && o.Handled(c)):
+			skipped.Advanced[p] = true
+		case c.LastConsumedSeq < lowest(o, wait), wait && !before && c.LastConsumedSeq < o.Seq:
+			skipped.Undone[p] = true
+		case !before && c.LastConsumedSeq < o.Seq:
+			skipped.Locked[p] = true
+		}
+		return nil
+	}
+	for chunk := range slices.Chunk(sortedPartitions(offsets), commitChunkSize) {
+		// 是否由其他投递处理过、上一个事务是否已提交，写入之后就无从区分；也不能由影响的行数推断，内容没有改变的行不计入。
+		// 因此须先锁住并读取。锁住全部分区，使加锁的顺序与写入时一致，否则可能死锁
+		if wait && lo.SomeBy(chunk, func(p types.PartitionInfo) bool { return offsets[p].Retry || len(offsets[p].Others) > 0 }) {
+			progress, err := read(chunk)
+			if err != nil {
+				return skipped, nil, err
+			}
+			for p, c := range progress {
+				if err := judge(p, c, true); err != nil {
+					return skipped, nil, err
+				}
+			}
+			if len(skipped.Stale)+len(skipped.Advanced)+len(skipped.Repeated)+len(skipped.Undone) > 0 {
+				return skipped, nil, nil
+			}
+		}
 		selects := make([]string, len(chunk))
-		args := make([]any, 0, len(chunk)*(14+2*others)+3)
+		args := make([]any, 0, len(chunk)*12+3)
 		for i, p := range chunk {
 			// 不在事务中时照常写入，但清除标识：否则之后在事务中提交时，会把其他投递处理过的当作自己的。
 			// 没有推进进度的不改变标识：否则同一次投递中较早的消息较晚提交时会被拒绝，却不会再投递
@@ -171,14 +217,8 @@ func (r *mysqlRepo) commit(ctx context.Context, groupID string, generationID uin
 				" WHERE `group_id` = ? AND `topic` = ? AND `partition` = ? AND `generation_id` <= ? AND `last_consumed_seq` >= ?"
 			args = append(args, o.Seq, o.Seq, o.Base, o.ID, o.ID, groupID, p.Topic, p.Partition, generationID, lowest(o, wait))
 			if wait {
-				for _, d := range append([]consumerprogress.Delivery{o.Delivery}, o.Others...) {
-					selects[i] += " AND " + untouched
-					args = append(args, d.Base, d.ID)
-				}
-				if o.Retry {
-					selects[i] += " AND NOT (`last_consumed_seq` = ? AND `last_delivery` = ?)"
-					args = append(args, o.Seq, o.ID)
-				}
+				selects[i] += " AND " + untouched
+				args = append(args, o.Base, o.ID)
 			}
 			selects[i] += lock
 		}
@@ -195,46 +235,16 @@ func (r *mysqlRepo) commit(ctx context.Context, groupID string, generationID uin
 		if result.RowsAffected == int64(len(chunk)) {
 			continue
 		}
-		// 有分区没有写入：实例已变化、进度已回退、见 consumerprogress.Skipped 或进度被删除
-		rows, id, err := r.read(ctx, groupID, chunk, wait) // 在事务中须加锁读取：事务的快照可能早于数据库中的进度
+		// 有分区没有写入：实例已变化、进度已回退、见 consumerprogress.Skipped 或进度被删除；内容没有改变的也不计入
+		progress, err := read(chunk)
 		if err != nil {
 			return skipped, nil, err
 		}
-		if id != serverID { // 写明实例：连接被代理分发到多个实例时，会一直如此
-			return skipped, nil, fmt.Errorf("%w: connected to server %s instead of %s", consumerprogress.ErrLost, id, serverID)
-		}
-		progress := lo.SliceToMap(rows, func(c *consumerprogress.Progress) (types.PartitionInfo, *consumerprogress.Progress) {
-			return c.PartitionInfo(), c
-		})
-		var unsure []types.PartitionInfo
-		rejected := len(rows) - int(result.RowsAffected) // 没有写入的行数，在下面减去能确定原因的
 		for _, p := range chunk {
-			o := offsets[p]
-			switch c := progress[p]; {
-			case c == nil:
-				missing[p] = o
-			case c.GenerationID > generationID:
-				skipped.Stale[p] = true
-				rejected--
-			case c.LastConsumedSeq < o.Known:
-				return skipped, nil, fmt.Errorf("%w: progress of %s-%d went back from %d to %d", consumerprogress.ErrLost, p.Topic, p.Partition, o.Known, c.LastConsumedSeq)
-			case wait && o.Handled(c):
-				if c.LastConsumedSeq == o.Seq && c.LastDelivery == o.ID { // 可能就是上面的语句写入的
-					unsure = append(unsure, p)
-					continue
-				}
-				skipped.Advanced[p] = true
-				rejected--
-			case c.LastConsumedSeq < lowest(o, wait):
-				skipped.Undone[p] = true
-				rejected--
-			case c.LastConsumedSeq < o.Seq:
-				skipped.Locked[p] = true
-			}
-		}
-		if rejected > 0 {
-			for _, p := range unsure {
-				skipped.Advanced[p] = true
+			if c := progress[p]; c == nil {
+				missing[p] = offsets[p]
+			} else if err := judge(p, c, false); err != nil {
+				return skipped, nil, err
 			}
 		}
 	}

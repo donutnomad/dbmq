@@ -1311,6 +1311,38 @@ func TestConsumerActor_LateCommitInTx(t *testing.T) {
 			pending := actor.handlePrepareCommit(prepare(true, acked{{p, slow}: 5}))
 			require.NoError(t, pending.Rejected)
 			require.EqualValues(t, 5, pending.Offsets[p].seq, "须由数据库判断")
+
+			// 投递已作废或分区已移走，同样必须接受；此前提交过较晚的而不知结果的，由数据库判断
+			unsure := &delivery{id: 4, base: 20, epoch: actor.epoch}
+			require.Contains(t, actor.handlePrepareCommit(prepare(true, acked{{p, unsure}: 40})).Offsets, p)
+			late := func(want error) {
+				t.Helper()
+				for d, seq := range map[*delivery]int64{next: 15, unsure: 30} {
+					pending := actor.handlePrepareCommit(prepare(true, acked{{p, d}: seq}))
+					require.ErrorIs(t, pending.Rejected, want)
+					if want == nil && d == unsure {
+						require.EqualValues(t, seq, pending.Offsets[p].floor)
+						require.Error(t, pending.Offsets[p].late)
+					} else {
+						require.Empty(t, pending.Offsets)
+					}
+				}
+				require.Error(t, actor.handlePrepareCommit(prepare(true, acked{{p, next}: 25})).Rejected, "没有提交过较晚的")
+			}
+			actor.reject(acked{{p, next}: 20, {p, unsure}: 40}, false)
+			late(nil)
+			assign := func(partitions ...types.PartitionInfo) {
+				t.Helper()
+				require.NoError(t, actor.clearAndFetchOffsetsForNewAssignment(context.Background(), actor.generationID+1, partitions))
+			}
+			assign()
+			late(nil)
+			assign(p)
+			late(nil)
+			actor.serverID = "a" // 进度可能已随故障切换丢失，写入过也不算数
+			mocks.progress.serverID = "b"
+			assign(p)
+			late(errOutdated)
 		})
 	}
 }

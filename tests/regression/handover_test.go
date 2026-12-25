@@ -365,6 +365,168 @@ func TestCommit_InUserTransactionOutOfOrder(t *testing.T) {
 	(&handover{t: t, db: db, biz: biz}).finish(21, c)
 }
 
+// 同上，但中间的提交生效而应答丢失，使用方原样重试而被拒绝。同一次投递的其余消息正由其他 goroutine 处理，仍须成功：
+// 较早的不会再投递，拒绝即永久丢失
+func TestCommit_InUserTransactionOutOfOrderRetried(t *testing.T) {
+	t.Parallel()
+	for name, polled := range map[string]bool{"已得知进度": true, "未得知进度": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", 1, nil)
+			biz := newLedger(t, db)
+			startCoordinator(t, db)
+			c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+			waitReady(t, c)
+			send(t, newProducer(t, db), "t", 10)
+			waitNumbered(t, db)
+			ms := pollBatch(t, c, 10)
+			require.NoError(t, biz.inTx(db, c, ms[5:8]...))
+			if polled { // 未提交的消息等满 timeout 才重新投递，因此只会得知进度
+				ctx, cancel := context.WithTimeout(bg, 100*time.Millisecond)
+				defer cancel()
+				_, err := c.Poll(ctx, time.Minute)
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			}
+			for range 2 {
+				require.Error(t, biz.inTx(db, c, ms[5:8]...), "上一个事务已提交")
+			}
+			require.NoError(t, biz.inTx(db, c, ms[8:]...))
+			require.NoError(t, biz.inTx(db, c, ms[:5]...))
+			(&handover{t: t, db: db, biz: biz}).finish(10, c)
+		})
+	}
+}
+
+// 较晚的已提交，较早的 COMMIT 报错而没有生效，重试时在同一个事务中分几次提交：须成功，否则它们不会再投递，永久丢失。
+// 两次提交在同一毫秒内时，已提交过的分区的进度行没有任何改变，不能因此误以为上一个事务已生效
+func TestCommit_InUserTransactionOutOfOrderRolledBack(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 3, nil)
+	biz := newLedger(t, db)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+	waitReady(t, c)
+	p := newProducer(t, db)
+	errLost := errors.New("连接断开")
+	const rounds = 20
+	for range rounds {
+		send(t, p, "t", 30)
+		waitNumbered(t, db)
+		ms := pollBatch(t, c, 30)
+		early := ms[:25]
+		require.NoError(t, biz.inTx(db, c, ms[25:]...))
+		work := func(steps ...int) error {
+			return db.Transaction(func(tx *gorm.DB) error {
+				if err := biz.record(tx, early...); err != nil {
+					return err
+				}
+				for _, n := range steps {
+					if err := c.CommitMessages(context.WithValue(bg, txKey{}, tx), early[:n]...); err != nil {
+						return err
+					}
+				}
+				if len(steps) == 1 {
+					return errLost
+				}
+				return nil
+			})
+		}
+		require.ErrorIs(t, work(25), errLost)
+		require.NoError(t, work(10, 25), "上一个事务没有生效")
+	}
+	(&handover{t: t, db: db, biz: biz}).finish(30*rounds, c)
+}
+
+// 一个事务处理攒了两次 Poll 的消息，并分几次提交：没有其他投递处理过，须成功
+func TestCommit_InUserTransactionAccumulatedInSteps(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 2, nil)
+	biz := newLedger(t, db)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+	waitReady(t, c)
+	p := newProducer(t, db)
+	const rounds = 20
+	for range rounds {
+		send(t, p, "t", 10)
+		waitNumbered(t, db)
+		first := pollBatch(t, c, 10)
+		again := pollBatch(t, c, 10) // 重新投递的同一批
+		one := lo.Filter(first, func(m dbmq.ConsumerMessage, _ int) bool { return m.Partition == 0 })
+		all := append(slices.Clone(first), lo.Filter(again, func(m dbmq.ConsumerMessage, _ int) bool { return m.Partition == 1 })...)
+		require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+			ctx := context.WithValue(bg, txKey{}, tx)
+			return errors.Join(biz.record(tx, first...), c.CommitMessages(ctx, one...), c.CommitMessages(ctx, all...))
+		}))
+	}
+	(&handover{t: t, db: db, biz: biz}).finish(10*rounds, c)
+}
+
+// 同上，但较早的提交之前，分区已移走。较晚的若已回滚，则较早的不能提交，由新的持有者重新处理
+func TestCommit_InUserTransactionOutOfOrderReassigned(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ polled, rolledBack, advanced bool }{
+		"未得知进度":    {},
+		"已得知进度":    {polled: true},
+		"新的持有者已提交": {advanced: true},
+		"较晚的已回滚":   {rolledBack: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", 2, nil)
+			h := &handover{t: t, db: db, biz: newLedger(t, db)}
+			startCoordinator(t, db)
+			c := h.join("c", 500*time.Millisecond)
+			waitReady(t, c)
+			p := newProducer(t, db)
+			send(t, p, "t", 40)
+			waitNumbered(t, db)
+			total := int64(40)
+			byPartition := lo.GroupBy(pollBatch(t, c, 40), func(m dbmq.ConsumerMessage) uint { return m.Partition })
+			for _, ms := range byPartition {
+				if tc.rolledBack {
+					errBiz := errors.New("业务失败")
+					require.ErrorIs(t, db.Transaction(func(tx *gorm.DB) error {
+						if err := c.CommitMessages(context.WithValue(bg, txKey{}, tx), ms[10:]...); err != nil {
+							return err
+						}
+						return errBiz
+					}), errBiz)
+				} else {
+					require.NoError(t, h.biz.inTx(db, c, ms[10:]...))
+				}
+			}
+			if tc.polled {
+				again, err := c.Poll(bg, 0)
+				require.NoError(t, err)
+				require.Empty(t, again)
+			}
+			fresh := h.join("fresh", 500*time.Millisecond)
+			waitReady(t, fresh)
+			waitAssigned(t, db, c, 1)
+			if tc.advanced {
+				send(t, p, "t", 40)
+				total += 40
+				require.NoError(t, h.biz.inTx(db, fresh, pollBatch(t, fresh, 20)...))
+			}
+			kept := assignment(t, db, "g", c.ID())
+			for partition, ms := range byPartition {
+				err := h.biz.inTx(db, c, ms[:10]...)
+				if tc.rolledBack && !slices.Contains(kept, fmt.Sprintf("t/%d", partition)) {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+				}
+			}
+			h.finish(total, c, fresh)
+		})
+	}
+}
+
 // 事务尚未结束就关闭消费者，并以相同的 ClientID 重新启动，代际可能不变：两者处理的同一批消息只能有一方提交成功
 func TestCommit_InUserTransactionAcrossRestart(t *testing.T) {
 	t.Parallel()
@@ -828,14 +990,17 @@ func TestCommit_InUserTransactionRetried(t *testing.T) {
 		partitions int
 		commit     func(c *dbmq.Consumer, ctx context.Context, ms []dbmq.ConsumerMessage) error
 		poll       bool // 重试之前先 Poll，此时消费者已得知进度
+		auto       bool // 自动提交模式
 	}{
-		"立即重试":     {1, byMessages, false},
-		"Poll 后重试": {1, byMessages, true},
-		"多个分区":     {3, byMessages, false},
+		"立即重试":            {1, byMessages, false, false},
+		"Poll 后重试":        {1, byMessages, true, false},
+		"多个分区":            {3, byMessages, false, false},
+		"自动提交模式":          {1, byMessages, false, true},
+		"自动提交模式，Poll 后重试": {3, byMessages, true, true},
 		"CommitSync": {1, func(c *dbmq.Consumer, ctx context.Context, ms []dbmq.ConsumerMessage) error {
 			c.Acknowledge(ms...)
 			return c.CommitSync(ctx)
-		}, false},
+		}, false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -843,13 +1008,10 @@ func TestCommit_InUserTransactionRetried(t *testing.T) {
 			createTopic(t, db, "t", tc.partitions, nil)
 			biz := newLedger(t, db)
 			startCoordinator(t, db)
-			c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+			c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g", EnableAutoCommit: tc.auto}, "t")
 			waitReady(t, c)
 			send(t, newProducer(t, db), "t", 12)
-			require.Eventually(t, func() bool {
-				var n int64
-				return db.Raw("SELECT COUNT(*) FROM mq_message_batches WHERE last_seq IS NULL").Scan(&n).Error == nil && n == 0
-			}, readyTimeout, 5*time.Millisecond)
+			waitNumbered(t, db)
 			ms := pollBatch(t, c, 12)
 			errBiz := errors.New("业务失败")
 			work := func(fail error) error {
