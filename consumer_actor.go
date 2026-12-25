@@ -139,7 +139,7 @@ func (s deliveredState) next(snap PollSnapshotResult, p types.PartitionInfo) *de
 	}
 	if max(snap.Written[p], last.base) < min(s.maxSeq, base) {
 		d.after = last.abandoned
-	} else if last.base == base {
+	} else if base <= last.base { // 从同一位置重新投递，或进度已随故障切换变小：使用方仍可能攒着那些消息
 		d.after = last.after
 	}
 	return d
@@ -864,8 +864,16 @@ func (a *ConsumerActor) pollSnapshot(ctx context.Context, redeliverAfter time.Du
 		}
 		return snap, &ErrFailedFetchMessage{err}
 	}
-	if serverID != snap.ServerID { // 刚发生切换，由心跳或提交重新读取
-		return snap, nil
+	if serverID != snap.ServerID {
+		// 刚发生切换：由主循环重新读取全部进度，不能先按原来的位置投递，其中可能有已处理过的。
+		// 使用方若把它们与之后的一起处理而只提交最后一条，就无从发现
+		lost := NewCommitFailedCmd(a.loopCtx, PendingCommit{GenerationID: snap.GenerationID, Epoch: snap.Epoch}, nil)
+		lost.Lost, lost.Offsets = true, lo.SliceToMap(partitions, func(p types.PartitionInfo) (types.PartitionInfo, position) { return p, position{} })
+		a.commitFailed(lost)
+		cmd = NewPollSnapshotCmd(ctx, nil, 0)
+		snap, err = sendCmd(a, cmd, cmd.ResultChan())
+		snap.Redeliver, snap.InTx = map[types.PartitionInfo]bool{}, inTx
+		return snap, err
 	}
 	cmd = NewPollSnapshotCmd(ctx, progress, snap.Epoch)
 	snap, err = sendCmd(a, cmd, cmd.ResultChan())
@@ -1488,8 +1496,8 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 	for _, p := range revokedPartitions {
 		a.ackDropped = a.ackDropped || lo.HasKey(a.offsetsToCommit, p)
 		delete(a.offsetsToCommit, p)
-		delete(a.unconfirmed, p)
 		delete(a.consumedSeqs, p)
+		// 保留 a.unconfirmed：再次分到时，据此判断其间的进度是否由本消费者写入（见 credit）
 	}
 
 	if serverID != "" {
@@ -1610,7 +1618,7 @@ var errProgressLocked = errors.Wrap(context.DeadlineExceeded, "consumer progress
 var (
 	errOutdated         = errors.New("consumer progress was reloaded after these messages were delivered: they will be redelivered unless already processed by another consumer")
 	errPartitionRevoked = errors.New("partition was reassigned during rebalance: the messages will be redelivered")
-	errAdvanced         = errors.New("some of the messages were already processed by another delivery: the rest will be redelivered")
+	errAdvanced         = errors.New("some of the messages were already processed by another delivery, or later messages of the partition were committed first: only messages after the committed progress will be redelivered")
 	errUndone           = errors.New("earlier messages of the partition were not committed or were rolled back: they will be redelivered together with these messages")
 )
 

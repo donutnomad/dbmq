@@ -181,7 +181,9 @@ func (c *Consumer) CommitMessage(ctx context.Context, msg ConsumerMessage) error
 }
 
 // CommitMessages 确认并提交一批消息，以及各分区在它们之前的消息，可以包含多次 Poll 返回的。
-// 同一分区的消息应按顺序提交：较晚的提交后，较早的即使处理失败也不会再投递，因此处理失败后不要继续提交同分区其后的消息
+// 同一分区的消息应按顺序提交：较晚的提交后，较早的即使处理失败也不会再投递，因此处理失败后不要继续提交同分区其后的消息。
+// 在事务中，较晚的先提交后，较早的若不是同一次 Poll 返回的，提交会返回错误，而它们不会再投递，即永久丢失：
+// 处理时间可能超过 timeout 而重新投递、又由多个 goroutine 并行处理时，须保证提交的顺序
 //
 // 分区已在重新均衡中移走时忽略并返回 nil：其消息会由新的持有者再次处理
 // 所在的数据库实例变化（主库切换）或进度回退后的首次提交返回错误：最近的事务可能已丢失，尚未写入进度的消息会重新投递；
@@ -196,7 +198,7 @@ func (c *Consumer) CommitMessage(ctx context.Context, msg ConsumerMessage) error
 // 要跳过一直处理失败的消息，须单独成功提交它的进度，否则其后的消息不能提交。
 // 不要重试同一批，应继续 Poll：同一次 Poll 返回的、这批消息所在分区的消息不能再提交，其中尚未处理的会立即重新投递
 // 在事务中应使用本方法或 CommitMessage，不要用 Acknowledge 加 CommitSync：
-// 自动提交模式下，消息确认后不会再次投递；手动提交模式下，若确认后没有调用 CommitSync 就回滚，消息仍会随之后的提交被越过
+// 自动提交模式下，消息确认后不会再次投递；手动提交模式下，无论调用 CommitSync 之前还是之后回滚，其后的一批仍能提交成功，回滚的消息会被越过
 func (c *Consumer) CommitMessages(ctx context.Context, messages ...ConsumerMessage) error {
 	for _, msg := range messages {
 		if msg.Seq <= 0 {

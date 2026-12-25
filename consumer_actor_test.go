@@ -3226,4 +3226,6 @@ func TestDelivery_Overtaken(t *testing.T) {
 	written = 20
 	assert.False(t, poll(20, 30).overtaken())
 	assert.True(t, poll(30, 40).overtaken(), "其他消费者又处理到 30")
+	written = 25
+	assert.True(t, poll(25, 40).overtaken(), "进度随故障切换变小")
 }

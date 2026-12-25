@@ -79,7 +79,7 @@ func newEmptyDB(t *testing.T) *gorm.DB {
 	if os.Getenv(envMySQLDSN) == "" {
 		t.Skipf("%s 未设置", envMySQLDSN)
 	}
-	name := fmt.Sprintf("dbmq_regression_%d_%d", time.Now().UnixNano(), dbSeq.Add(1))
+	name := fmt.Sprintf("dbmq_regression_%d_%d_%d", time.Now().UnixNano(), os.Getpid(), dbSeq.Add(1))
 	root := openDB(t, "")
 	defer closeDB(root)
 	require.NoError(t, root.Exec("CREATE DATABASE "+name+" CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci").Error)

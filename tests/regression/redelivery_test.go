@@ -447,8 +447,13 @@ func TestPollLoop_InFlightNotRedelivered(t *testing.T) {
 		}()
 		return c
 	}
-	a := start("a")
 	send(t, newProducer(t, db), "t", 20)
+	require.Eventually(t, func() bool { // 分几次编号时，同一分区后编号的要等先投递的提交后才投递
+		var n int64
+		require.NoError(t, db.Raw("SELECT COUNT(*) FROM mq_message_batches WHERE last_seq IS NULL").Scan(&n).Error)
+		return n == 0
+	}, readyTimeout, 10*time.Millisecond)
+	a := start("a")
 	require.Eventually(t, func() bool { n, _ := count("a"); return n == 20 }, readyTimeout, 10*time.Millisecond)
 	b := start("b")
 	waitAssigned(t, db, a, 2)

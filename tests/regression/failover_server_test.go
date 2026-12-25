@@ -304,3 +304,27 @@ func TestCommit_InUserTransactionRevoked(t *testing.T) {
 	require.NoError(t, db.Raw("SELECT SUM(times) FROM biz").Scan(&times).Error)
 	assert.EqualValues(t, 10, times, "业务重复执行")
 }
+
+// 业务事务已提交，随后切换主库，没有丢失事务：Poll 发现后须先重新读取进度，不得按原来的位置再投递一次已处理的消息
+func TestFailover_CommittedNotRedelivered(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	biz, p := newLedger(t, db), newPrimary(t, db)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{p.db}, GroupID: "g"}, "t")
+	waitReady(t, c)
+	producer := newProducer(t, db)
+	for range 5 { // 可能恰由心跳先发现，因此重复几次
+		send(t, producer, "t", 5)
+		ms := pollBatch(t, c, 5)
+		require.NoError(t, biz.inTx(p.db, c, ms...))
+		p.failover()
+		for range 2 {
+			again, err := c.Poll(bg, 0)
+			require.NoError(t, err)
+			require.Empty(t, again)
+		}
+	}
+	(&handover{t: t, db: db, biz: biz}).finish(25, c)
+}

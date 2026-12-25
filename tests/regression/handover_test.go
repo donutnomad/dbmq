@@ -491,6 +491,40 @@ func TestCommit_InUserTransactionAccumulated(t *testing.T) {
 			h.finish(30, h.slow, fresh)
 		})
 	}
+	t.Run("进度随后丢失一部分，只提交最后一条", func(t *testing.T) {
+		t.Parallel()
+		h, ms := newHandover(t, 2, 20)
+		p := newPrimary(t, h.db)
+		fresh := (&handover{t: t, db: p.db}).join("fresh", 500*time.Millisecond)
+		waitReady(t, fresh)
+		first := poll(t, fresh)
+		require.Len(t, first, 10)
+		err := h.biz.inTx(h.db, h.slow, ms...)
+		h.unaware()
+		require.NoError(t, err)
+		send(t, newProducer(t, h.db), "t", 10)
+		require.Eventually(t, func() bool { ms := poll(t, fresh); return len(ms) > 0 && ms[0].Seq > first[9].Seq }, readyTimeout, 10*time.Millisecond)
+		// 主库切换丢失了 slow 的后一半提交
+		require.NoError(t, h.db.Exec("UPDATE mq_consumer_group_progress SET last_consumed_seq = ? WHERE `partition` = ?", first[4].Seq, first[0].Partition).Error)
+		require.NoError(t, h.db.Exec("DELETE FROM biz WHERE id IN ?", lo.Map(first[5:], func(m dbmq.ConsumerMessage, _ int) int64 { return m.ID })).Error)
+		p.failover()
+		var again []dbmq.ConsumerMessage
+		require.Eventually(t, func() bool { again = poll(t, fresh); return len(again) > 0 && again[0].ID == first[5].ID }, readyTimeout, 10*time.Millisecond)
+		commitLast := func(ms []dbmq.ConsumerMessage) error {
+			return p.db.Transaction(func(tx *gorm.DB) error {
+				if err := h.biz.record(tx, ms...); err != nil {
+					return err
+				}
+				return fresh.CommitMessage(context.WithValue(bg, txKey{}, tx), ms[len(ms)-1])
+			})
+		}
+		require.Error(t, commitLast(accumulate(first, again)), "前 5 条已由 slow 处理")
+		require.Eventually(t, func() bool { again = poll(t, fresh); return len(again) > 0 }, readyTimeout, 10*time.Millisecond)
+		require.Equal(t, first[5].ID, again[0].ID)
+		require.NoError(t, commitLast(again), "只报错一次")
+		h.slow.Close()
+		(&handover{t: t, db: p.db, biz: h.biz}).finish(30, fresh)
+	})
 	t.Run("回滚后分别提交", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)
@@ -747,4 +781,25 @@ func TestCommit_InUserTransactionAckDropped(t *testing.T) {
 		require.NoError(t, inTx(h, c, func() {}, pollBatch(t, c, 10)))
 		h.finish(10, c)
 	})
+}
+
+// 在业务事务中提交后、下一次 Poll 之前，分区移走又回来，其间没有其他消费者处理过消息：之后的提交不得误报
+func TestCommit_InUserTransactionAfterReturn(t *testing.T) {
+	t.Parallel()
+	h, ms := newHandover(t, 2, 20)
+	require.NoError(t, h.biz.inTx(h.db, h.slow, ms...))
+	fresh := h.join("fresh", 300*time.Millisecond)
+	waitAssigned(t, h.db, h.slow, 1)
+	fresh.Close()
+	waitAssigned(t, h.db, h.slow, 2)
+	send(t, newProducer(t, h.db), "t", 20)
+	got := 0
+	require.Eventually(t, func() bool {
+		if ms := poll(t, h.slow); len(ms) > 0 {
+			got += len(ms)
+			require.NoError(t, h.biz.inTx(h.db, h.slow, ms...))
+		}
+		return got == 20
+	}, readyTimeout, 10*time.Millisecond)
+	h.finish(40)
 }
