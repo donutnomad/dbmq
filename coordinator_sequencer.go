@@ -13,7 +13,8 @@ import (
 
 const (
 	sequenceBatchSize    = 2000             // 单个编号事务处理的最大批次数
-	sequenceTimeout      = 30 * time.Second // 单个编号事务的超时时间
+	minSequenceTimeout   = 5 * time.Second  // 单个编号事务的超时时间，见 sequencer.timeout
+	maxSequenceTimeout   = 30 * time.Second // 同上
 	sequenceErrorBackoff = time.Second      // 编号失败后的重试间隔
 	sequenceSlowBackoff  = time.Second      // 查询变慢时，两次编号的最大间隔
 
@@ -29,6 +30,9 @@ type sequencer struct {
 	repo     message.Repo
 	interval time.Duration
 	isLeader func() bool
+	// 单次编号的时限，仅由 run 访问。平时较短：主库断电后切换时，连接不会报错，只能等到超时；
+	// 数据库很慢时逐次放宽，否则会一直超时
+	timeout time.Duration
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
@@ -36,7 +40,7 @@ type sequencer struct {
 }
 
 func newSequencer(repo message.Repo, interval time.Duration, isLeader func() bool) *sequencer {
-	return &sequencer{repo: repo, interval: interval, isLeader: isLeader}
+	return &sequencer{repo: repo, interval: interval, isLeader: isLeader, timeout: minSequenceTimeout}
 }
 
 func (s *sequencer) start() {
@@ -89,9 +93,16 @@ func (s *sequencer) idleInterval() time.Duration {
 }
 
 func (s *sequencer) assign(ctx context.Context) (int, error) {
-	ctx, cancel := context.WithTimeout(ctx, sequenceTimeout)
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	return s.repo.AssignSeqs(ctx, sequenceBatchSize)
+	n, err := s.repo.AssignSeqs(ctx, sequenceBatchSize)
+	if err == nil {
+		s.timeout = min(max(3*time.Since(start), minSequenceTimeout), maxSequenceTimeout)
+	} else if ctx.Err() != nil {
+		s.timeout = min(2*s.timeout, maxSequenceTimeout)
+	}
+	return n, err
 }
 
 func (s *sequencer) logger() *slog.Logger {

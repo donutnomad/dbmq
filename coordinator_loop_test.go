@@ -76,6 +76,35 @@ func (r *stalledSequenceRepo) AssignSeqs(context.Context, int) (int, error) {
 	return 0, nil
 }
 
+type hungSequenceRepo struct {
+	message.Repo
+	hung bool
+}
+
+func (r *hungSequenceRepo) AssignSeqs(ctx context.Context, _ int) (int, error) {
+	if r.hung {
+		<-ctx.Done()
+	}
+	return 0, ctx.Err()
+}
+
+// 编号超时后逐次放宽时限，成功后恢复。
+func TestSequencer_Timeout(t *testing.T) {
+	repo := &hungSequenceRepo{hung: true}
+	s := newSequencer(repo, time.Second, func() bool { return true })
+	require.Equal(t, minSequenceTimeout, s.timeout)
+	s.timeout = 20 * time.Millisecond
+	for _, want := range []time.Duration{40 * time.Millisecond, 80 * time.Millisecond} {
+		_, err := s.assign(context.Background())
+		require.Error(t, err)
+		require.Equal(t, want, s.timeout)
+	}
+	repo.hung = false
+	_, err := s.assign(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, minSequenceTimeout, s.timeout)
+}
+
 // 数据库卡顿恢复后，编号须很快继续，不得再等待与卡顿同样长的时间。
 func TestSequencer_ResumesSoonAfterStall(t *testing.T) {
 	const stall = 4 * time.Second

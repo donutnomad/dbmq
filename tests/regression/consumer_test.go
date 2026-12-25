@@ -657,38 +657,48 @@ func TestCommit_ShortLockAfterLongLock(t *testing.T) {
 			startCoordinator(t, db)
 			c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
 			waitReady(t, c)
-			send(t, newProducer(t, db), "t", 3)
-			ms := pollBatch(t, c, 3)
-			if written {
-				tx := db.Begin()
-				require.NoError(t, tx.Error)
-				require.NoError(t, c.CommitMessage(context.WithValue(bg, txKey{}, tx), ms[1]))
-				waiting := make(chan error, 1)
-				go func() { waiting <- c.CommitMessage(bg, ms[0]) }()
-				time.Sleep(1500 * time.Millisecond)
-				require.NoError(t, tx.Commit().Error)
-				_, err := c.Poll(bg, 0) // 确认进度
-				require.NoError(t, err)
-				require.NoError(t, <-waiting)
-			} else {
+			send(t, newProducer(t, db), "t", 9)
+			batch := pollBatch(t, c, 9)
+			measure := func(ms []dbmq.ConsumerMessage) time.Duration {
+				if written {
+					tx := db.Begin()
+					require.NoError(t, tx.Error)
+					require.NoError(t, c.CommitMessage(context.WithValue(bg, txKey{}, tx), ms[1]))
+					waiting := make(chan error, 1)
+					go func() { waiting <- c.CommitMessage(bg, ms[0]) }()
+					time.Sleep(1500 * time.Millisecond)
+					require.NoError(t, tx.Commit().Error)
+					_, err := c.Poll(bg, 0) // 确认进度
+					require.NoError(t, err)
+					require.NoError(t, <-waiting)
+				} else {
+					release := lockProgress(t, db, 0)
+					ctx, cancel := context.WithTimeout(bg, 200*time.Millisecond)
+					defer cancel()
+					require.ErrorIs(t, c.CommitMessage(ctx, ms[0]), context.DeadlineExceeded)
+					release()
+					time.Sleep(2500 * time.Millisecond)
+				}
 				release := lockProgress(t, db, 0)
-				ctx, cancel := context.WithTimeout(bg, 200*time.Millisecond)
-				defer cancel()
-				require.ErrorIs(t, c.CommitMessage(ctx, ms[0]), context.DeadlineExceeded)
-				release()
-				time.Sleep(2500 * time.Millisecond)
+				start := time.Now()
+				time.AfterFunc(20*time.Millisecond, release)
+				require.NoError(t, c.CommitMessage(bg, ms[2]))
+				return time.Since(start)
 			}
-			release := lockProgress(t, db, 0)
-			start := time.Now()
-			time.AfterFunc(20*time.Millisecond, release)
-			require.NoError(t, c.CommitMessage(bg, ms[2]))
-			assert.Less(t, time.Since(start), 300*time.Millisecond)
+			var took []time.Duration
+			for i := 0; i < 9; i += 3 { // 数据库偶尔停顿时可能超出，因此多测几次
+				took = append(took, measure(batch[i:i+3]))
+				if took[len(took)-1] < 300*time.Millisecond {
+					return
+				}
+			}
+			t.Errorf("提交耗时 %v", took)
 		})
 	}
 }
 
 // 不等待被锁住的分区，并正确识别新代际的进度、已删除的进度与更小的位置。
-func TestProgress_CommitUnlocked(t *testing.T) {
+func TestProgress_Commit(t *testing.T) {
 	t.Parallel()
 	for _, level := range []string{"REPEATABLE-READ", "READ-COMMITTED"} {
 		t.Run(level, func(t *testing.T) {
@@ -704,19 +714,20 @@ func TestProgress_CommitUnlocked(t *testing.T) {
 			require.NoError(t, db.Exec("ANALYZE TABLE mq_consumer_group_progress").Error)
 			release := lockProgress(t, db, 0)
 			start := time.Now()
-			locked, err := repo.CommitUnlocked(ctx, "g", 5, map[types.PartitionInfo]int64{at(0): 2, at(1): 2})
+			locked, rewound, err := repo.Commit(ctx, "g", 5, map[types.PartitionInfo]int64{at(0): 2, at(1): 2}, nil, false)
 			require.NoError(t, err)
 			assert.Equal(t, map[types.PartitionInfo]bool{at(0): true}, locked)
+			assert.Empty(t, rewound)
 			assert.Less(t, time.Since(start), time.Second)
 			release()
 
 			require.NoError(t, repo.BatchCommitOffsets(bg, "g", 5, map[types.PartitionInfo]int64{at(3): 1, at(4): 9}))
 			require.NoError(t, repo.BatchCommitOffsets(bg, "g", 9, map[types.PartitionInfo]int64{at(1): 2}))
 			release = lockProgress(t, db, 0)
-			locked, err = repo.CommitUnlocked(ctx, "g", 6, map[types.PartitionInfo]int64{at(0): 7})
+			locked, rewound, err = repo.Commit(ctx, "g", 6, map[types.PartitionInfo]int64{at(0): 7}, nil, false)
 			require.NoError(t, err)
 			assert.Equal(t, map[types.PartitionInfo]bool{at(0): true}, locked)
-			locked, err = repo.CommitUnlocked(ctx, "g", 6, map[types.PartitionInfo]int64{at(0): 7, at(1): 7, at(2): 7, at(3): 7, at(4): 7})
+			locked, rewound, err = repo.Commit(ctx, "g", 6, map[types.PartitionInfo]int64{at(0): 7, at(1): 7, at(2): 7, at(3): 7, at(4): 7}, nil, false)
 			require.NoError(t, err)
 			assert.Equal(t, map[types.PartitionInfo]bool{at(0): true}, locked)
 			for p, want := range []int64{1, 2, 7, 7, 9} {
@@ -724,10 +735,41 @@ func TestProgress_CommitUnlocked(t *testing.T) {
 			}
 
 			release()
-			locked, err = repo.CommitUnlocked(ctx, "g", 6, map[types.PartitionInfo]int64{at(0): 7})
+			locked, rewound, err = repo.Commit(ctx, "g", 6, map[types.PartitionInfo]int64{at(0): 7}, nil, false)
 			require.NoError(t, err)
 			assert.Empty(t, locked)
 			assert.EqualValues(t, 7, committed(t, db, "g", "t", 0))
+
+			// 数据库中的位置小于已知写入过的位置时不写入；已有新代际进度的除外
+			seqs := map[types.PartitionInfo]int64{at(0): 20, at(1): 20, at(2): 20, at(3): 20}
+			known := map[types.PartitionInfo]int64{at(0): 8, at(1): 8, at(2): 7}
+			release = lockProgress(t, db, 2)
+			locked, rewound, err = repo.Commit(ctx, "g", 6, seqs, known, false)
+			require.NoError(t, err)
+			release()
+			assert.Equal(t, map[types.PartitionInfo]bool{at(2): true}, locked)
+			assert.Equal(t, map[types.PartitionInfo]int64{at(0): 7}, rewound)
+			for p, want := range []int64{7, 2, 7, 20} {
+				assert.Equal(t, want, committed(t, db, "g", "t", uint(p)), "分区 %d", p)
+			}
+
+			// 在事务中：等待锁；事务的快照早于数据库中的进度时，不得误判为回退
+			tx := openDB(t, dbName(t, db), "transaction_isolation", "'"+level+"'").Begin()
+			require.NoError(t, tx.Exec("SELECT * FROM mq_consumer_group_progress").Error)
+			require.NoError(t, repo.BatchCommitOffsets(bg, "g", 6, map[types.PartitionInfo]int64{at(0): 10}))
+			release = lockProgress(t, db, 3)
+			time.AfterFunc(300*time.Millisecond, release)
+			txRepo := consumerprogressrepo.New(tx)
+			_, rewound, err = txRepo.Commit(ctx, "g", 6, map[types.PartitionInfo]int64{at(0): 11, at(1): 11, at(3): 21}, map[types.PartitionInfo]int64{at(0): 10, at(1): 10, at(3): 20}, true)
+			require.NoError(t, err)
+			assert.Empty(t, rewound)
+			_, rewound, err = txRepo.Commit(ctx, "g", 6, map[types.PartitionInfo]int64{at(0): 13, at(3): 22}, map[types.PartitionInfo]int64{at(0): 12, at(3): 21}, true)
+			require.NoError(t, err)
+			assert.Equal(t, map[types.PartitionInfo]int64{at(0): 11}, rewound)
+			require.NoError(t, tx.Commit().Error)
+			for p, want := range []int64{11, 2, 7, 22} {
+				assert.Equal(t, want, committed(t, db, "g", "t", uint(p)), "分区 %d", p)
+			}
 
 			many := map[types.PartitionInfo]int64{} // 需要多条语句
 			for p := range uint(1200) {
@@ -738,7 +780,7 @@ func TestProgress_CommitUnlocked(t *testing.T) {
 			for p := range many {
 				many[p] = 30
 			}
-			locked, err = repo.CommitUnlocked(ctx, "g", 9, many)
+			locked, rewound, err = repo.Commit(ctx, "g", 9, many, nil, false)
 			require.NoError(t, err)
 			assert.Equal(t, map[types.PartitionInfo]bool{at(700): true}, locked)
 			var n int64

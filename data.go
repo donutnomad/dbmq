@@ -179,6 +179,8 @@ type ConsumerMessage struct {
 	Value     []byte            // 消息内容
 	Headers   map[string]string // 消息头
 	Timestamp time.Time         // 消息时间戳
+
+	epoch int64 // 投递时的 ConsumerActor.epoch
 }
 
 func (c ConsumerMessage) PartitionInfo() types.PartitionInfo {

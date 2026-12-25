@@ -201,13 +201,18 @@ func poll(t *testing.T, c *dbmq.Consumer) []dbmq.ConsumerMessage {
 
 // pollBatch 拉取到恰好 n 条消息的一批，此前投递的消息均不得已提交。
 // Poll 有消息就返回，刚发送的消息可能只编号了一部分，因此反复拉取直到凑齐。
+// 各分区按自己的投递时间重投，首次投递错开后可能一直交替返回，因此凑不齐时先等到都可以重投。
 func pollBatch(t *testing.T, c *dbmq.Consumer, n int) []dbmq.ConsumerMessage {
 	t.Helper()
 	var ms []dbmq.ConsumerMessage
 	require.Eventually(t, func() bool {
 		var err error
 		ms, err = c.Poll(context.Background(), pollWait)
-		return err == nil && len(ms) >= n
+		if err == nil && len(ms) >= n {
+			return true
+		}
+		time.Sleep(pollWait)
+		return false
 	}, readyTimeout, 10*time.Millisecond)
 	require.Len(t, ms, n)
 	return ms

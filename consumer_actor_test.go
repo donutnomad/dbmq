@@ -144,7 +144,7 @@ type mockProgressRepo struct {
 	batchCommitErr      error
 	batchCommitWaterErr error
 	onGetCommitted      func(ctx context.Context) error // 不为空时，在 GetCommittedOffsets 返回前调用
-	onCommitUnlocked    func() error                    // 不为空时，在 CommitUnlocked 写入前调用
+	onCommit            func() error                    // 不为空时，在 Commit 写入前调用
 }
 
 type getCommittedOffsetsCall struct {
@@ -185,13 +185,13 @@ func (m *mockProgressRepo) BatchCommitOffsets(ctx context.Context, groupID strin
 	return m.batchCommitErr
 }
 
-func (m *mockProgressRepo) CommitUnlocked(ctx context.Context, groupID string, generationID uint, consumedSeqs map[types.PartitionInfo]int64) (map[types.PartitionInfo]bool, error) {
-	if m.onCommitUnlocked != nil {
-		if err := m.onCommitUnlocked(); err != nil {
-			return nil, err
+func (m *mockProgressRepo) Commit(ctx context.Context, groupID string, generationID uint, consumedSeqs, _ map[types.PartitionInfo]int64, _ bool) (map[types.PartitionInfo]bool, map[types.PartitionInfo]int64, error) {
+	if m.onCommit != nil {
+		if err := m.onCommit(); err != nil {
+			return nil, nil, err
 		}
 	}
-	return nil, m.BatchCommitOffsets(ctx, groupID, generationID, consumedSeqs)
+	return nil, nil, m.BatchCommitOffsets(ctx, groupID, generationID, consumedSeqs)
 }
 
 func (m *mockProgressRepo) BatchCommitOffsetsWithWatermark(ctx context.Context, groupID string, generationID uint, progressWithWatermarks map[types.PartitionInfo]consumerprogress.ProgressWithWatermark) error {
@@ -1099,12 +1099,75 @@ func TestConsumerActor_Acknowledge(t *testing.T) {
 	})
 }
 
+// 所在的数据库实例变化时，须核对进度：异步复制的故障切换可能丢失最近的事务，而没有新消息时不会有提交，无从察觉。
+func TestConsumerActor_Heartbeat_ServerChanged(t *testing.T) {
+	p := types.PartitionInfo{Topic: "t"}
+	mocks := newMockConsumerRepos()
+	server := func(id string, generation uint, seq int64) {
+		mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 5, AssignedPartitions: []types.PartitionInfo{p}, ServerID: id})
+		mocks.progress.setCommittedOffsets([]*consumerprogress.Progress{{Topic: "t", LastConsumedSeq: seq, GenerationID: generation, ServerID: id}})
+	}
+	server("a", 5, 100)
+	actor := NewConsumerActor(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Hour, EnableAutoCommit: true, AutoCommitInterval: time.Hour}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+	actor.Start()
+	defer actor.Stop()
+	actor.SubscribeTopics("t")
+	require.Eventually(t, actor.IsReady, time.Second, 5*time.Millisecond)
+	beat := func() {
+		cmd := NewHeartbeatCmd(context.Background())
+		result, err := sendCmd(actor, cmd, cmd.ResultChan())
+		require.NoError(t, errors.Join(result, err))
+	}
+	snapshot := func() PollSnapshotResult {
+		cmd := NewPollSnapshotCmd(context.Background(), nil, 0)
+		snap, err := sendCmd(actor, cmd, cmd.ResultChan())
+		require.NoError(t, err)
+		return snap
+	}
+	reads := func() int {
+		mocks.progress.mu.Lock()
+		defer mocks.progress.mu.Unlock()
+		return len(mocks.progress.getCommittedOffsetsCalls)
+	}
+	beat()
+	before := reads()
+	beat()
+	require.Equal(t, before, reads(), "数据库实例不变时不应重复读取进度")
+	message := func(seq int64) ConsumerMessage { return ConsumerMessage{Topic: "t", Seq: seq, epoch: snapshot().Epoch} }
+	actor.Acknowledge(message(110))
+	late := message(120)
+	stale := snapshot()
+
+	server("b", 6, 60) // 由之后的持有者写入，不是回退
+	beat()
+	require.EqualValues(t, 110, snapshot().Offsets[p])
+	server("a", 5, 100)
+	beat()
+	require.EqualValues(t, 110, snapshot().Offsets[p])
+
+	server("b", 5, 60)
+	beat()
+	require.EqualValues(t, 60, snapshot().Offsets[p])
+	actor.Acknowledge(late)
+	require.EqualValues(t, 60, snapshot().Offsets[p], "切换之前投递的消息不能再确认")
+	cmd := NewPollSnapshotCmd(context.Background(), map[types.PartitionInfo]int64{p: 100}, stale.Epoch)
+	snap, err := sendCmd(actor, cmd, cmd.ResultChan())
+	require.NoError(t, err)
+	require.EqualValues(t, 60, snap.Offsets[p], "切换之前读到的进度不能再使用")
+	require.NoError(t, actor.CommitSync(context.Background()))
+	mocks.progress.mu.Lock()
+	require.Empty(t, mocks.progress.batchCommitCalls)
+	mocks.progress.mu.Unlock()
+	actor.Acknowledge(message(70), ConsumerMessage{Topic: "t", Seq: 80, epoch: late.epoch})
+	require.EqualValues(t, 70, snapshot().Offsets[p])
+}
+
 // 数据库只是偶尔很慢时，前面的写入失败不得使其他排队的提交也失败。
 func TestConsumerActor_Commit_QueuedAfterSlowFailures(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	started := make(chan struct{})
 	writes := 0
-	mocks.progress.onCommitUnlocked = func() error { // 同时只有一个在写入
+	mocks.progress.onCommit = func() error { // 同时只有一个在写入
 		if writes++; writes > 2 {
 			return nil
 		}
@@ -1123,7 +1186,7 @@ func TestConsumerActor_Commit_QueuedAfterSlowFailures(t *testing.T) {
 	defer actor.Stop()
 	var failed atomic.Int32
 	commit := func(p uint) {
-		if actor.commitOffsets(context.Background(), map[types.PartitionInfo]int64{{Topic: "t", Partition: p}: 1}) != nil {
+		if actor.commitOffsets(context.Background(), acked{seqs: map[types.PartitionInfo]int64{{Topic: "t", Partition: p}: 1}}) != nil {
 			failed.Add(1)
 		}
 	}
@@ -1148,20 +1211,20 @@ func TestConsumerActor_Poll_CustomWaiterNoSpin(t *testing.T) {
 		cmd := NewRebalanceCmd(context.Background(), generation, []types.PartitionInfo{{Topic: "t"}})
 		_, _ = sendCmd(actor, cmd, cmd.ResultChan())
 	}
-	poll := func() error {
+	poll := func(timeout time.Duration) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()
-		_, err := actor.Poll(ctx, 200*time.Millisecond)
+		_, err := actor.Poll(ctx, timeout)
 		return err
 	}
 	rebalance(1)
-	require.ErrorIs(t, poll(), context.DeadlineExceeded)
+	require.ErrorIs(t, poll(time.Hour), context.DeadlineExceeded) // 已累计等待 200ms
 
 	mocks.progress.onGetCommitted = func(context.Context) error { return errors.New("db down") }
 	rebalance(2)
 	polls := 0
 	for start := time.Now(); time.Since(start) < 500*time.Millisecond; polls++ {
-		require.Error(t, poll())
+		require.Error(t, poll(200*time.Millisecond))
 	}
 	assert.LessOrEqual(t, polls, 6)
 }
@@ -1941,7 +2004,7 @@ func TestConsumerActor_Poll_CloseWhileConfirming(t *testing.T) {
 		mocks := newMockConsumerRepos()
 		actor := startReadyActorWithWaiter(t, mocks, NewFakeClock(time.Now()), newBlockingWaiter())
 		p := types.PartitionInfo{Topic: "test-topic", Partition: 0}
-		cmd := NewPrepareCommitCmd(context.Background(), true, map[types.PartitionInfo]int64{p: 5})
+		cmd := NewPrepareCommitCmd(context.Background(), true, acked{seqs: map[types.PartitionInfo]int64{p: 5}})
 		_, err := sendCmd(actor, cmd, cmd.ResultChan())
 		require.NoError(t, err)
 

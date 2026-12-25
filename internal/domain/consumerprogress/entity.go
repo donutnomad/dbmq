@@ -17,6 +17,7 @@ type Progress struct {
 	GenerationID               uint      // 最后更新此记录时的代际ID
 	Metadata                   string    // 可选的元数据信息
 	UpdatedAt                  time.Time // 更新时间
+	ServerID                   string    // 读取时所在的数据库实例，仅由 GetCommittedOffsets 填写
 }
 
 // PartitionInfo 返回分区信息

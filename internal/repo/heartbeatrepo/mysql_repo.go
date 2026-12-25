@@ -38,9 +38,13 @@ func ClockOffset(ctx context.Context, db interfaces.DB) (time.Duration, error) {
 }
 
 func (r *mysqlRepo) Get(ctx context.Context, groupID, consumerID string) (*heartbeat.Heartbeat, error) {
-	var hb HeartbeatPO
+	var hb struct {
+		HeartbeatPO
+		ServerID string `gorm:"column:server_id"`
+	}
 	err := r.db.WithContext(ctx).
 		Model(&HeartbeatPO{}).
+		Select("*, @@server_uuid AS `server_id`").
 		Where("`group_id` = ?", groupID).
 		Where("`consumer_id` = ?", consumerID).
 		First(&hb).Error
@@ -50,7 +54,9 @@ func (r *mysqlRepo) Get(ctx context.Context, groupID, consumerID string) (*heart
 		}
 		return nil, err
 	}
-	return ToDomain(&hb), nil
+	result := ToDomain(&hb.HeartbeatPO)
+	result.ServerID = hb.ServerID
+	return result, nil
 }
 
 func (r *mysqlRepo) Upsert(ctx context.Context, groupID, consumerID string, subscribedTopics []string) error {

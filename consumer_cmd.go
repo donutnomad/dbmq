@@ -47,14 +47,17 @@ type PollSnapshotResult struct {
 	// 在使用方的事务中提交、尚不知该事务是否回滚的位置，及最近一次提交的时间
 	Unconfirmed   map[types.PartitionInfo]int64
 	UnconfirmedAt time.Time
+
+	Epoch int64 // 见 ConsumerActor.epoch
 }
 type PollSnapshotCmd struct {
 	BaseCmd[PollSnapshotResult]
 	Committed map[types.PartitionInfo]int64 // 从数据库读到的进度，先据此推进消费位置，可为空
+	Epoch     int64                         // 读取时的 ConsumerActor.epoch，之后已 rewind 的不能再推进
 }
 
-func NewPollSnapshotCmd(ctx context.Context, committed map[types.PartitionInfo]int64) PollSnapshotCmd {
-	return PollSnapshotCmd{BaseCmd: NewBaseCmd[PollSnapshotResult](ctx), Committed: committed}
+func NewPollSnapshotCmd(ctx context.Context, committed map[types.PartitionInfo]int64, epoch int64) PollSnapshotCmd {
+	return PollSnapshotCmd{BaseCmd: NewBaseCmd[PollSnapshotResult](ctx), Committed: committed, Epoch: epoch}
 }
 
 type RebalanceCmd struct {
@@ -100,20 +103,43 @@ func NewSubscribeCmd(topics []string) SubscribeCmd {
 	return SubscribeCmd{BaseCmd: NewBaseCmd[SubscribeResult](context.Background()), Topics: topics}
 }
 
-// PrepareCommitCmd 取出需要写入数据库的位置。写入在调用者 goroutine 中进行，见 ConsumerActor.commitAll
+// acked 使用方确认的一批消息
+type acked struct {
+	seqs  map[types.PartitionInfo]int64 // 各分区最大的 seq
+	epoch int64                         // 这些消息是在哪个 ConsumerActor.epoch 投递的；0 表示未知，即手工构造的消息
+}
+
+// ackedOf 忽略没有 Seq 的消息。包含不同 epoch 的消息时只取最近的
+func ackedOf(messages []ConsumerMessage) acked {
+	a := acked{seqs: make(map[types.PartitionInfo]int64)}
+	for _, m := range messages {
+		a.epoch = max(a.epoch, m.epoch)
+	}
+	for _, m := range messages {
+		if m.Seq > 0 && (m.epoch == a.epoch || m.epoch == 0) {
+			a.seqs[m.PartitionInfo()] = max(m.Seq, a.seqs[m.PartitionInfo()])
+		}
+	}
+	return a
+}
+
+// PrepareCommitCmd 取出需要写入数据库的位置。写入在调用者 goroutine 中进行，见 ConsumerActor.commit
 type PrepareCommitCmd struct {
 	BaseCmd[PendingCommit]
-	InTx    bool                          // 是否在使用方的事务中提交
-	Offsets map[types.PartitionInfo]int64 // 要提交的位置；为 nil 时提交此前确认的全部位置
+	InTx    bool  // 是否在使用方的事务中提交
+	Offsets acked // 要提交的位置；Offsets.seqs 为 nil 时提交此前确认的全部位置
 }
 
 type PendingCommit struct {
 	GenerationID uint
 	Offsets      map[types.PartitionInfo]int64 // 需要写入的位置；不在事务中时，还包括此前确认而未写入的
 	Wanted       map[types.PartitionInfo]int64 // 不在事务中时，要提交的位置中尚未写入的
+	Known        map[types.PartitionInfo]int64 // 已知写入过的位置，见 consumerprogress.Repo.Commit
+	Rewound      map[types.PartitionInfo]int64 // 写入时发现数据库中的位置已回退的分区
+	Epoch        int64                         // 见 ConsumerActor.epoch
 }
 
-func NewPrepareCommitCmd(ctx context.Context, inTx bool, offsets map[types.PartitionInfo]int64) PrepareCommitCmd {
+func NewPrepareCommitCmd(ctx context.Context, inTx bool, offsets acked) PrepareCommitCmd {
 	return PrepareCommitCmd{BaseCmd: NewBaseCmd[PendingCommit](ctx), InTx: inTx, Offsets: offsets}
 }
 
@@ -129,10 +155,10 @@ func NewCommittedCmd(ctx context.Context, c PendingCommit) CommittedCmd {
 
 type UpdateOffsetsCmd struct {
 	BaseCmd[struct{}]
-	Offsets map[types.PartitionInfo]int64
+	Offsets acked
 }
 
-func NewUpdateOffsetsCmd(ctx context.Context, offsets map[types.PartitionInfo]int64) UpdateOffsetsCmd {
+func NewUpdateOffsetsCmd(ctx context.Context, offsets acked) UpdateOffsetsCmd {
 	return UpdateOffsetsCmd{BaseCmd: NewBaseCmd[struct{}](ctx), Offsets: offsets}
 }
 

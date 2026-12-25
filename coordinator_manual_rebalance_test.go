@@ -191,8 +191,8 @@ func (rebalanceProgressRepo) CommitOffset(context.Context, string, uint, types.P
 func (rebalanceProgressRepo) BatchCommitOffsets(context.Context, string, uint, map[types.PartitionInfo]int64) error {
 	return nil
 }
-func (rebalanceProgressRepo) CommitUnlocked(context.Context, string, uint, map[types.PartitionInfo]int64) (map[types.PartitionInfo]bool, error) {
-	return nil, nil
+func (rebalanceProgressRepo) Commit(context.Context, string, uint, map[types.PartitionInfo]int64, map[types.PartitionInfo]int64, bool) (map[types.PartitionInfo]bool, map[types.PartitionInfo]int64, error) {
+	return nil, nil, nil
 }
 func (rebalanceProgressRepo) BatchCommitOffsetsWithWatermark(context.Context, string, uint, map[types.PartitionInfo]consumerprogress.ProgressWithWatermark) error {
 	return nil

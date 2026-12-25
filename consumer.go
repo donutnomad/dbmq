@@ -14,7 +14,6 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
-	"github.com/donutnomad/dbmq/internal/types"
 	"github.com/donutnomad/dbmq/logger"
 	"github.com/redis/go-redis/v9"
 )
@@ -168,25 +167,25 @@ func (c *Consumer) CommitMessage(ctx context.Context, msg ConsumerMessage) error
 
 // CommitMessages 确认并提交一批消息，以及各分区在它们之前的消息
 // 分区已在重新均衡中移走时忽略并返回 nil：其消息会由新的持有者再次处理
-// 返回 nil 表示这批消息的进度已写入。此前由 Acknowledge 确认的通常会一并写入，但不保证，需要时调用 CommitSync
+// 数据库中的进度小于此前已提交的（异步复制的故障切换丢失了最近的事务）时返回错误，丢失的部分及其后的消息会重新投递；
+// 在重新投递之前再次提交这些消息，则忽略并返回 nil
+//
+// 其他情况下，返回 nil 表示这批消息的进度已写入。此前由 Acknowledge 确认的通常会一并写入，但不保证，需要时调用 CommitSync
 //
 // ctx 用于控制超时。ConsumerConfig.DB 按 ctx 返回事务时，进度随该事务提交；事务回滚后，消息会重新投递。
 // 在事务中应使用本方法或 CommitMessage，不要用 Acknowledge 加 CommitSync：
 // 自动提交模式下，消息确认后不会再次投递；手动提交模式下，若确认后没有调用 CommitSync 就回滚，消息仍会随之后的提交被越过
 func (c *Consumer) CommitMessages(ctx context.Context, messages ...ConsumerMessage) error {
-	offsets := make(map[types.PartitionInfo]int64)
 	for _, msg := range messages {
 		if msg.Seq <= 0 {
 			// 只有手工构造的消息才会没有 Seq。忽略并返回成功会使该消息反复投递而无从察觉
 			return fmt.Errorf("commit message %d of %s-%d: Seq is required, pass the message returned by Poll", msg.ID, msg.Topic, msg.Partition)
 		}
-		p := msg.PartitionInfo()
-		offsets[p] = max(msg.Seq, offsets[p])
 	}
-	if len(offsets) == 0 {
+	if len(messages) == 0 {
 		return nil
 	}
-	return c.actor.commitOffsets(ctx, offsets)
+	return c.actor.commitOffsets(ctx, ackedOf(messages))
 }
 
 func (c *Consumer) logger() *slog.Logger {
