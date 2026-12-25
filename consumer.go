@@ -167,12 +167,14 @@ func (c *Consumer) CommitMessage(ctx context.Context, msg ConsumerMessage) error
 
 // CommitMessages 确认并提交一批消息，以及各分区在它们之前的消息
 // 分区已在重新均衡中移走时忽略并返回 nil：其消息会由新的持有者再次处理
-// 数据库中的进度小于此前已提交的（异步复制的故障切换丢失了最近的事务）时返回错误，丢失的部分及其后的消息会重新投递；
+// 所在的数据库实例变化（主库切换）或进度回退后的首次提交返回错误：最近的事务可能已丢失，尚未写入进度的消息会重新投递；
 // 在重新投递之前再次提交这些消息，则忽略并返回 nil
 //
 // 其他情况下，返回 nil 表示这批消息的进度已写入。此前由 Acknowledge 确认的通常会一并写入，但不保证，需要时调用 CommitSync
 //
 // ctx 用于控制超时。ConsumerConfig.DB 按 ctx 返回事务时，进度随该事务提交；事务回滚后，消息会重新投递。
+// 此时，上述忽略的情况，以及重新均衡时其中有消息已由分区的原持有者处理的，都返回错误，应回滚该事务，否则业务会重复执行。
+// 不要反复重试同一批，应继续 Poll，等待重新投递
 // 在事务中应使用本方法或 CommitMessage，不要用 Acknowledge 加 CommitSync：
 // 自动提交模式下，消息确认后不会再次投递；手动提交模式下，若确认后没有调用 CommitSync 就回滚，消息仍会随之后的提交被越过
 func (c *Consumer) CommitMessages(ctx context.Context, messages ...ConsumerMessage) error {

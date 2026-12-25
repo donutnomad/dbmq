@@ -49,10 +49,15 @@ type ConsumerActor struct {
 	committedSeqs   map[types.PartitionInfo]int64 // 已知写入数据库的位置；自动提交模式下，consumedSeqs 在写入之前就已前进
 	unconfirmed     map[types.PartitionInfo]int64 // 在使用方的事务中提交、尚不知该事务是否回滚的位置，见 commitInTx
 	unconfirmedAt   time.Time                     // 最近一次在使用方的事务中提交的时间
-	// 从 1 开始，每次 rewind 递增。较早投递的消息不能再提交，否则会越过需要重新投递的消息
-	epoch    int64
-	serverID string // 最近一次核对进度时所在的数据库实例，见 checkServer
-	topics   []string
+	startSeqs       map[types.PartitionInfo]int64 // 消费组登记各分区时的位置，登记随故障切换丢失时据此恢复
+	serverID        string                        // 读取进度时所在的数据库实例，见 progressLost
+	unassignedSince time.Time                     // 从何时起协调器一直没有处理本消费者，见 warnUnassigned
+	ownedSince      map[types.PartitionInfo]uint  // 从哪个代际起一直持有各分区
+	// 从 1 开始，重新读取进度后，若有分区此前投递的消息不能再提交，则递增。见 outdated
+	epoch      int64
+	lostEpoch  int64                         // 最近一次 progressLost 后的 epoch
+	validEpoch map[types.PartitionInfo]int64 // 从哪个 epoch 起投递的消息可以提交
+	topics     []string
 
 	// 依赖（接口）
 	heartbeatRepo heartbeat.Repo
@@ -192,6 +197,7 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 		consumedSeqs:    make(map[types.PartitionInfo]int64),
 		offsetsToCommit: make(map[types.PartitionInfo]int64),
 		epoch:           1,
+		validEpoch:      make(map[types.PartitionInfo]int64),
 		committedSeqs:   make(map[types.PartitionInfo]int64),
 		lockedProgress:  make(map[types.PartitionInfo]lockedProgress),
 		unconfirmed:     make(map[types.PartitionInfo]int64),
@@ -318,6 +324,8 @@ func (a *ConsumerActor) handleCommand(cmd Command) {
 		sendResult(c.Result(), a.handlePrepareCommit(c.InTx, c.Offsets))
 	case CommittedCmd:
 		sendResult(c.Result(), a.handleCommitted(c.PendingCommit))
+	case ReloadCmd:
+		sendResult(c.Result(), a.handleReload(c.context(), c))
 	case UpdateOffsetsCmd:
 		sendResult(c.Result(), a.handleUpdateOffsets(c.Offsets))
 	default:
@@ -386,15 +394,19 @@ func (a *ConsumerActor) autoCommitLoop() {
 // handleHeartbeat 处理心跳命令
 func (a *ConsumerActor) handleHeartbeat(ctx context.Context) error {
 	// 如果消费者正在停止，不发送心跳
-	if a.stateMachine.IsAny(StateStopping, StateStopped) {
+	if a.stateMachine.IsAny(StateStopping, StateStopped) || ctx.Err() != nil {
 		return nil
 	}
 
 	heartbeatCtx, cancel := context.WithTimeout(ctx, a.config.GetHeartbeatOperationTimeout())
 	defer cancel()
 
-	// 注册/更新心跳
-	if err := a.heartbeatRepo.Upsert(heartbeatCtx, a.config.GroupID, a.id, a.topics); err != nil {
+	// 注册/更新心跳。关闭时不立即取消：语句可能已发出而尚未执行，若晚于随后的 MarkOffline 执行，
+	// 会把本实例改回在线，其分区要等到心跳超时才移交
+	upsertCtx, cancelUpsert := context.WithTimeout(context.WithoutCancel(ctx), a.config.GetHeartbeatOperationTimeout())
+	defer cancelUpsert()
+	defer context.AfterFunc(ctx, func() { time.AfterFunc(time.Second, cancelUpsert) })()
+	if err := a.heartbeatRepo.Upsert(upsertCtx, a.config.GroupID, a.id, a.topics); err != nil {
 		return errors.Wrap(err, "upsert heartbeat")
 	}
 
@@ -416,11 +428,16 @@ func (a *ConsumerActor) handleHeartbeat(ctx context.Context) error {
 	// 检查 generation 变化
 	currentGen := a.generationID
 	dbGen := hb.GenerationID
+	a.warnUnassigned(dbGen)
 
 	if dbGen == currentGen {
 		same := utils.SameElements(hb.AssignedPartitions, a.assignment)
 		if same && (dbGen == 0 || !a.stateMachine.Is(StateJoining)) { // 代际不为 0 却在 Joining：上次重新均衡失败，须重试
-			return a.checkServer(heartbeatCtx, hb.ServerID)
+			// 提交时也会核对实例，但没有消息可投递时就不会有提交：丢失的可能正是最后一批消息的处理结果；
+			// 若旧主库的时钟较快，新消息的 seq 也可能小于内存中的位置，因而一直取不到
+			if len(a.assignment) == 0 || hb.ServerID == a.serverID {
+				return nil
+			}
 		}
 		if !same {
 			// 同代际但 assignment 与数据库不一致（手动修数据或未知异常），触发自愈
@@ -449,71 +466,107 @@ func (a *ConsumerActor) handleHeartbeat(ctx context.Context) error {
 	return a.doRebalance(ctx, hb.GenerationID, hb.AssignedPartitions)
 }
 
-// checkServer 所在的数据库实例变化时，核对进度是否已回退。
+// unassignedWarnAfter 协调器这么久没有处理本消费者时记录警告，正常情况下只需几个 RebalanceInterval
+const unassignedWarnAfter = time.Minute
+
+// warnUnassigned 协调器一直没有处理本消费者时提示原因，否则 Poll 只是不断返回 ErrRebalanceInProgress，难以察觉忘了运行 Coordinator
+func (a *ConsumerActor) warnUnassigned(dbGen uint) {
+	now := a.clock.Now()
+	switch {
+	case dbGen != 0:
+		a.unassignedSince = time.Time{}
+	case a.unassignedSince.IsZero():
+		a.unassignedSince = now
+	case now.Sub(a.unassignedSince) >= unassignedWarnAfter:
+		a.logger().Warn("加入消费组后一直没有分配分区，无法消费：请确认有 Coordinator 正在运行，并连接同一个数据库",
+			"consumer-id", a.id, "group-id", a.config.GroupID)
+		a.unassignedSince = now
+	}
+}
+
+// progressLost 数据库是否可能丢失了最近的事务：所在的实例已变化，或进度小于已知写入过的位置。progress 与 serverID 为刚读取的进度。
 //
-// 提交时也会核对（见 consumerprogress.Repo.Commit），但没有消息可投递时就不会有提交：
-// 丢失的可能正是最后一批消息的处理结果；若旧主库的时钟较快，新消息的 seq 也可能小于内存中的位置，因而一直取不到
-func (a *ConsumerActor) checkServer(ctx context.Context, serverID string) error {
-	if serverID == a.serverID {
+// 异步复制的故障切换会丢失最近的事务，其中可能有使用方的处理结果，而消息已经复制。因此内存中的位置不再可信，
+// 全部退回数据库中的进度，重新投递其后的消息，包括已确认而未写入进度的，否则它们永远没有处理结果
+func (a *ConsumerActor) progressLost(progress []*consumerprogress.Progress, serverID string) bool {
+	if a.serverID != "" && serverID != "" && serverID != a.serverID {
+		return true
+	}
+	return lo.SomeBy(progress, func(c *consumerprogress.Progress) bool {
+		known, ok := a.committedSeqs[c.PartitionInfo()]
+		// 代际更新的除外：由之后的持有者写入，本实例此前的写入已被忽略
+		return ok && c.LastConsumedSeq < known && c.GenerationID <= a.generationID
+	})
+}
+
+// handleReload 进度可能丢失，或 Advanced 中的分区已被原持有者推进时，重新读取进度。
+// GenerationID 与 Epoch 为发现时的，之后已重新读取过的不再重复
+func (a *ConsumerActor) handleReload(ctx context.Context, c ReloadCmd) error {
+	done := c.Epoch != a.epoch
+	if len(c.Advanced) > 0 {
+		done = !lo.SomeBy(c.Advanced, func(p types.PartitionInfo) bool { return !a.outdated(p, c.Epoch) })
+	}
+	if done {
 		return nil
 	}
-	progress, err := a.progressRepo.GetCommittedOffsets(ctx, a.config.GroupID, a.assignment)
-	if err != nil {
-		return errors.Wrap(err, "check progress after database server changed")
+	a.invalidate(c.Advanced)
+	if c.GenerationID != a.generationID || !a.stateMachine.Is(StateReady) {
+		return nil
 	}
-	a.rewind(a.rewoundOf(progress))
-	for _, c := range progress { // 切换期间，连接池中可能同时有新旧实例的连接，以读取进度的为准
-		serverID = c.ServerID
+	err := a.doRebalance(ctx, a.generationID, a.assignment)
+	if err != nil { // 由之后的心跳重试
+		a.logger().Warn("重新读取消费进度失败", "error", err, "consumer-id", a.id)
 	}
-	a.serverID = serverID
-	return nil
+	return err
 }
 
-// rewoundOf 返回数据库中小于已知写入位置的进度。代际更新的除外：由之后的持有者写入，本实例此前的写入已被忽略
-func (a *ConsumerActor) rewoundOf(progress []*consumerprogress.Progress) map[types.PartitionInfo]int64 {
-	rewound := make(map[types.PartitionInfo]int64)
-	for _, c := range progress {
-		p := c.PartitionInfo()
-		if known, ok := a.committedSeqs[p]; ok && c.LastConsumedSeq < known && c.GenerationID <= a.generationID {
-			rewound[p] = c.LastConsumedSeq
-		}
+// reload 使主循环重新读取进度。不等待处理：之后的命令都排在它后面
+func (a *ConsumerActor) reload(pending PendingCommit, advanced map[types.PartitionInfo]bool) {
+	select {
+	case a.cmdCh <- NewReloadCmd(a.loopCtx, pending.GenerationID, pending.Epoch, slices.Collect(maps.Keys(advanced))):
+	case <-a.stopCh:
 	}
-	return rewound
 }
 
-// rewind 退回数据库中的位置，重新投递其后的消息。
-//
-// 异步复制的故障切换会丢失最近的事务，其中可能有使用方的处理结果与进度。运行中的消费者若从内存中的位置继续，
-// 这些消息便永远没有处理结果
-func (a *ConsumerActor) rewind(progress map[types.PartitionInfo]int64) {
-	if len(progress) == 0 {
+// invalidate 使这些分区此前投递的消息不能再提交
+func (a *ConsumerActor) invalidate(partitions []types.PartitionInfo) {
+	if len(partitions) == 0 {
 		return
 	}
-	for p, seq := range progress {
-		a.logger().Warn("数据库中的消费进度已回退，可能刚发生故障切换，其后的消息将重新投递",
-			"topic", p.Topic, "partition", p.Partition, "from-seq", a.committedSeqs[p], "to-seq", seq, "consumer-id", a.id)
-		a.consumedSeqs[p], a.committedSeqs[p] = seq, seq
-		delete(a.offsetsToCommit, p)
+	a.epoch++
+	for _, p := range partitions {
+		a.validEpoch[p] = a.epoch
 		delete(a.unconfirmed, p)
 	}
-	a.epoch++
-	a.signalRebalance()
 }
 
-// outdated 消息是否在 rewind 之前投递，它们会重新投递，因此忽略其确认
-func (a *ConsumerActor) outdated(offsets acked) bool {
-	if offsets.epoch == 0 || offsets.epoch == a.epoch {
-		return false
+// outdated 在该 epoch 投递的消息是否不能再提交：进度可能已丢失，提交会越过需要重新投递的消息；
+// 或分区曾由其他实例持有，消息可能已由它处理
+func (a *ConsumerActor) outdated(p types.PartitionInfo, epoch int64) bool {
+	return epoch != 0 && (epoch < a.lostEpoch || epoch < a.validEpoch[p])
+}
+
+// valid 返回可以提交的位置，以及其余的是否已略去
+func (a *ConsumerActor) valid(offsets acked) (seqs map[types.PartitionInfo]int64, omitted bool) {
+	seqs = make(map[types.PartitionInfo]int64, len(offsets))
+	for k, seq := range offsets {
+		if a.outdated(k.PartitionInfo, k.epoch) {
+			omitted = true
+		} else {
+			seqs[k.PartitionInfo] = max(seq, seqs[k.PartitionInfo])
+		}
 	}
-	a.logger().Warn("忽略消费进度回退之前投递的消息的确认，它们将重新投递", "consumer-id", a.id)
-	return true
+	if omitted {
+		a.logger().Warn("忽略重新读取消费进度之前投递的消息的确认，它们将重新投递", "consumer-id", a.id)
+	}
+	return seqs, omitted
 }
 
 // handlePollSnapshot 返回 Poll 流程所需的状态快照（纯读，快速返回）
 // Assignment 与 Offsets 在同一条命令内克隆，保证两者一致
 func (a *ConsumerActor) handlePollSnapshot(committed map[types.PartitionInfo]int64, epoch int64) PollSnapshotResult {
 	for p, seq := range committed {
-		if epoch == a.epoch && slices.Contains(a.assignment, p) {
+		if !a.outdated(p, epoch) && slices.Contains(a.assignment, p) {
 			a.consumedSeqs[p] = max(seq, a.consumedSeqs[p])
 			a.committedSeqs[p] = max(seq, a.committedSeqs[p])
 		}
@@ -528,7 +581,8 @@ func (a *ConsumerActor) handlePollSnapshot(committed map[types.PartitionInfo]int
 		Unconfirmed:   maps.Clone(a.unconfirmed),
 		UnconfirmedAt: a.unconfirmedAt,
 
-		Epoch: a.epoch,
+		Epoch:    a.epoch,
+		ServerID: a.serverID,
 	}
 }
 
@@ -557,12 +611,15 @@ func (a *ConsumerActor) pollSnapshot(ctx context.Context) (PollSnapshotResult, e
 	readCtx, cancel := context.WithTimeout(a.lifecycleCtx, a.config.GetPollFetchTimeout())
 	defer cancel()
 	defer context.AfterFunc(ctx, cancel)()
-	progress, err := a.progressRepo.GetCommittedOffsets(readCtx, a.config.GroupID, slices.Collect(maps.Keys(snap.Unconfirmed)))
+	progress, serverID, err := a.progressRepo.GetCommittedOffsets(readCtx, a.config.GroupID, slices.Collect(maps.Keys(snap.Unconfirmed)))
 	if err != nil {
 		if closed := cmp.Or(ctx.Err(), a.lifecycleCtx.Err()); closed != nil {
 			return snap, closed
 		}
 		return snap, &ErrFailedFetchMessage{err}
+	}
+	if serverID != snap.ServerID { // 刚发生切换，由心跳或提交重新读取
+		return snap, nil
 	}
 	committed := lo.SliceToMap(progress, func(c *consumerprogress.Progress) (types.PartitionInfo, int64) {
 		return types.PartitionInfo{Topic: c.Topic, Partition: c.Partition}, c.LastConsumedSeq
@@ -743,7 +800,7 @@ func (a *ConsumerActor) currentProgressCh() <-chan struct{} {
 	return a.progressCh
 }
 
-// deliveredIn delivered 是否仍适用于该快照：之后没有重新均衡，也没有 rewind
+// deliveredIn delivered 是否仍适用于该快照：之后没有重新均衡，也没有 progressLost
 func (a *ConsumerActor) deliveredIn(snap PollSnapshotResult) bool {
 	return a.delivered != nil && a.deliveredGen == snap.GenerationID && a.deliveredEpoch == snap.Epoch
 }
@@ -1054,7 +1111,8 @@ func (a *ConsumerActor) doRebalance(ctx context.Context, newGeneration uint, new
 	// 否则被撤销分区的确认会丢失，保留分区的拉取位置会回退，导致重复投递。
 	if a.config.EnableAutoCommit {
 		// 撤销的分区若被锁住，只稍等片刻：期间不能发送心跳。保留的分区不必等待，重新均衡后再写入
-		if err := a.commitInLoop(ctx, utils.Subtract(oldPartitions, newPartitions), time.Second); err != nil {
+		err := a.commitInLoop(ctx, utils.Subtract(oldPartitions, newPartitions), time.Second)
+		if err != nil && !errors.Is(err, consumerprogress.ErrLost) { // 可能丢失时，由下面读取进度后处理
 			a.logger().Warn("重新均衡前提交偏移量失败，未提交的消息可能重复投递", "error", err, "consumer-id", a.id)
 		}
 	}
@@ -1109,18 +1167,18 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 	revokedPartitions := utils.Subtract(a.assignment, newPartitions)
 
 	// 获取已提交的偏移量
-	fetchOffsets := func(partitions []types.PartitionInfo, into map[types.PartitionInfo]int64) ([]*consumerprogress.Progress, error) {
-		fetched, err := a.progressRepo.GetCommittedOffsets(ctx, a.config.GroupID, partitions)
-		for _, p := range fetched {
-			into[types.PartitionInfo{Topic: p.Topic, Partition: p.Partition}] = p.LastConsumedSeq
+	offsets, startSeqs := make(map[types.PartitionInfo]int64), make(map[types.PartitionInfo]int64)
+	record := func(progress []*consumerprogress.Progress) {
+		for _, c := range progress {
+			offsets[c.PartitionInfo()], startSeqs[c.PartitionInfo()] = c.LastConsumedSeq, max(firstSeq, c.SubscriptionStartWatermark)
 		}
-		return fetched, err
 	}
-	offsets := make(map[types.PartitionInfo]int64)
-	current, err := fetchOffsets(newPartitions, offsets)
+	current, serverID, err := a.progressRepo.GetCommittedOffsets(ctx, a.config.GroupID, newPartitions)
 	if err != nil {
 		return errors.Wrap(err, "get committed offsets")
 	}
+	record(current)
+	lost := a.progressLost(current, serverID)
 
 	// 为尚无进度的分区确定起始消费序号并登记
 	addedPartitions := lo.Filter(newPartitions, func(p types.PartitionInfo, _ int) bool { return !lo.HasKey(offsets, p) })
@@ -1128,6 +1186,9 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 		partitionStartSeqs, err := a.determineStartSeq(ctx, addedPartitions)
 		if err != nil {
 			return err
+		}
+		if lost { // 登记也已丢失，其后的消息可能已投递过，不能再从最新的开始
+			maps.Copy(partitionStartSeqs, lo.PickByKeys(a.startSeqs, addedPartitions))
 		}
 		initial := make(map[types.PartitionInfo]consumerprogress.ProgressWithWatermark)
 		for p, startSeq := range partitionStartSeqs {
@@ -1138,10 +1199,29 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 			return errors.Wrap(err, "batch commit initial watermark")
 		}
 		// 以数据库中的为准：上一个持有者可能刚登记了更早的位置，它已投递而未提交的消息须重新投递
-		if _, err := fetchOffsets(addedPartitions, offsets); err != nil {
+		registered, id, err := a.progressRepo.GetCommittedOffsets(ctx, a.config.GroupID, addedPartitions)
+		if err != nil {
 			return errors.Wrap(err, "get registered offsets")
 		}
+		if id != serverID {
+			return errors.New("database server changed while registering consumer progress")
+		}
+		record(registered)
 	}
+
+	// 其他实例持有过的分区，此前投递的消息可能已由它处理
+	taken := utils.Subtract(newPartitions, a.assignment)
+	for _, c := range current {
+		if p := c.PartitionInfo(); c.GenerationID > a.generationID && slices.Contains(a.assignment, p) {
+			taken = append(taken, p)
+		}
+	}
+	a.invalidate(taken)
+	ownedSince := lo.PickByKeys(a.ownedSince, newPartitions)
+	for _, p := range taken {
+		ownedSince[p] = newGenerationID
+	}
+	a.ownedSince = ownedSince
 
 	// 清理被撤销分区的状态
 	for _, p := range revokedPartitions {
@@ -1150,8 +1230,20 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 		delete(a.consumedSeqs, p)
 	}
 
+	if lost {
+		a.logger().Warn("数据库实例已变化或消费进度已回退，可能刚发生故障切换并丢失了最近的事务，数据库中的进度之后的消息将重新投递",
+			"consumer-id", a.id, "group-id", a.config.GroupID, "old-server", a.serverID, "new-server", serverID)
+		a.epoch++
+		a.lostEpoch = a.epoch
+		clear(a.offsetsToCommit)
+		clear(a.unconfirmed)
+	}
+	if serverID != "" {
+		a.serverID = serverID
+	}
+
 	// 更新各分区的消费位置
-	a.rewind(a.rewoundOf(current))
+	a.startSeqs = startSeqs
 	a.committedSeqs = maps.Clone(offsets)
 	maps.Copy(a.consumedSeqs, offsets)
 	if a.config.EnableAutoCommit { // 已确认而未能写入的不再投递，留待之后写入
@@ -1258,7 +1350,11 @@ const lockedForgetAfter = time.Second
 
 var errProgressLocked = errors.Wrap(context.DeadlineExceeded, "consumer progress is locked by another transaction")
 
-var errProgressRewound = errors.New("consumer progress in the database went back, possibly after a failover: the messages will be redelivered")
+var (
+	errOutdated         = errors.New("consumer progress was reloaded after these messages were delivered: they will be redelivered unless already processed by another consumer")
+	errPartitionRevoked = errors.New("partition was reassigned during rebalance: the messages will be redelivered")
+	errAdvanced         = errors.New("some of the messages were already processed by the previous owner of the partition: the rest will be redelivered")
+)
 
 // lockedRetryDelay 返回进度已被其他事务锁住 elapsed 时，多久之后重试
 func lockedRetryDelay(elapsed time.Duration) time.Duration {
@@ -1270,13 +1366,13 @@ func lockedRetryDelay(elapsed time.Duration) time.Duration {
 func (a *ConsumerActor) commitInLoop(ctx context.Context, partitions []types.PartitionInfo, wait time.Duration) error {
 	for start := time.Now(); len(a.offsetsToCommit) > 0; {
 		commitCtx, cancel := context.WithTimeout(ctx, commitTimeout)
-		locked, rewound, err := a.progressRepo.Commit(commitCtx, a.config.GroupID, a.generationID, a.offsetsToCommit, a.committedSeqs, false)
+		skipped, err := a.progressRepo.Commit(commitCtx, a.config.GroupID, a.generationID, a.serverID, a.offsetsToCommit, a.known(a.offsetsToCommit), false)
 		cancel()
 		if err != nil {
 			return errors.Wrap(err, "batch commit offsets")
 		}
-		a.handleCommitted(PendingCommit{GenerationID: a.generationID, Offsets: omit(a.offsetsToCommit, locked), Rewound: rewound, Epoch: a.epoch})
-		if !lo.SomeBy(partitions, func(p types.PartitionInfo) bool { return locked[p] }) {
+		a.handleCommitted(PendingCommit{GenerationID: a.generationID, Offsets: omit(a.offsetsToCommit, skipped.Locked), Epoch: a.epoch})
+		if !lo.SomeBy(partitions, func(p types.PartitionInfo) bool { return skipped.Locked[p] }) {
 			return nil
 		}
 		elapsed := time.Since(start)
@@ -1295,16 +1391,13 @@ func omit(offsets map[types.PartitionInfo]int64, excluded map[types.PartitionInf
 // handleCommitted 登记已写入数据库的位置
 func (a *ConsumerActor) handleCommitted(c PendingCommit) struct{} {
 	// 写入期间已重新均衡的，分区可能已撤销，旧代际的写入也可能被忽略，以重新均衡时读取的进度为准
-	if c.GenerationID == a.generationID && c.Epoch == a.epoch {
-		for p, seq := range c.Offsets {
-			if lo.HasKey(c.Rewound, p) {
-				continue
-			}
+	if c.GenerationID == a.generationID {
+		offsets := lo.OmitBy(c.Offsets, func(p types.PartitionInfo, _ int64) bool { return a.outdated(p, c.Epoch) })
+		for p, seq := range offsets {
 			a.consumedSeqs[p] = max(seq, a.consumedSeqs[p])
 			a.committedSeqs[p] = max(seq, a.committedSeqs[p])
 		}
-		a.dropCommitted(c.Offsets)
-		a.rewind(c.Rewound)
+		a.dropCommitted(offsets)
 	}
 	a.signalProgress()
 	return struct{}{}
@@ -1315,23 +1408,28 @@ func (a *ConsumerActor) dropCommitted(offsets map[types.PartitionInfo]int64) {
 	maps.DeleteFunc(a.offsetsToCommit, func(p types.PartitionInfo, seq int64) bool { return seq <= offsets[p] })
 }
 
+// known 返回 offsets 中各分区已知的状态
+func (a *ConsumerActor) known(offsets map[types.PartitionInfo]int64) map[types.PartitionInfo]consumerprogress.Known {
+	known := make(map[types.PartitionInfo]consumerprogress.Known, len(offsets))
+	for p := range offsets {
+		if seq, ok := a.committedSeqs[p]; ok {
+			known[p] = consumerprogress.Known{Seq: seq, OwnedSince: a.ownedSince[p]}
+		}
+	}
+	return known
+}
+
 // handlePrepareCommit 返回需要写入数据库的位置
 func (a *ConsumerActor) handlePrepareCommit(inTx bool, requested acked) PendingCommit {
-	if a.outdated(requested) {
-		return PendingCommit{}
+	offsets, omitted := a.valid(requested)
+	if inTx && lo.SomeBy(lo.Keys(requested), func(k ackedKey) bool { return !slices.Contains(a.assignment, k.PartitionInfo) }) {
+		return PendingCommit{Rejected: errPartitionRevoked}
 	}
-	offsets := requested.seqs
-	knownOf := func(offsets map[types.PartitionInfo]int64) map[types.PartitionInfo]int64 {
-		known := make(map[types.PartitionInfo]int64, len(offsets))
-		for p := range offsets {
-			if seq, ok := a.committedSeqs[p]; ok {
-				known[p] = seq
-			}
-		}
-		return known
+	if inTx && omitted {
+		return PendingCommit{Rejected: errOutdated}
 	}
 	if !inTx {
-		if offsets == nil {
+		if requested == nil {
 			offsets = a.offsetsToCommit
 		}
 		wanted := lo.PickBy(offsets, func(p types.PartitionInfo, seq int64) bool {
@@ -1344,10 +1442,10 @@ func (a *ConsumerActor) handlePrepareCommit(inTx bool, requested acked) PendingC
 		for p, seq := range wanted { // 排队期间可能已被同分区在事务中的提交移除，而该事务可能回滚
 			pending[p] = max(seq, pending[p])
 		}
-		return PendingCommit{GenerationID: a.generationID, Offsets: pending, Wanted: wanted, Known: knownOf(pending), Epoch: a.epoch}
+		return PendingCommit{GenerationID: a.generationID, ServerID: a.serverID, Offsets: pending, Wanted: wanted, Known: a.known(pending), Epoch: a.epoch}
 	}
 	// 使用方的事务可能回滚，因此不推进消费位置，也不能留到之后再提交，否则回滚后消息会被越过
-	if offsets != nil {
+	if requested != nil {
 		offsets = lo.PickBy(offsets, a.acceptOffset)
 	} else {
 		offsets = maps.Clone(a.offsetsToCommit)
@@ -1360,7 +1458,7 @@ func (a *ConsumerActor) handlePrepareCommit(inTx bool, requested acked) PendingC
 	}
 	a.unconfirmedAt = time.Now()
 	a.signalProgress()
-	return PendingCommit{GenerationID: a.generationID, Offsets: offsets, Known: knownOf(offsets), Epoch: a.epoch}
+	return PendingCommit{GenerationID: a.generationID, ServerID: a.serverID, Offsets: offsets, Known: a.known(offsets), Epoch: a.epoch}
 }
 
 // acceptOffset 判断是否接受对某个分区的确认
@@ -1376,10 +1474,8 @@ func (a *ConsumerActor) acceptOffset(partition types.PartitionInfo, seq int64) b
 
 // handleUpdateOffsets 处理更新偏移量命令
 func (a *ConsumerActor) handleUpdateOffsets(offsets acked) struct{} {
-	if a.outdated(offsets) {
-		return struct{}{}
-	}
-	for partition, offset := range offsets.seqs {
+	seqs, _ := a.valid(offsets)
+	for partition, offset := range seqs {
 		if !a.acceptOffset(partition, offset) {
 			continue
 		}
@@ -1582,19 +1678,19 @@ func (a *ConsumerActor) Close() {
 // ctx 用于控制超时，因为提交涉及数据库操作
 func (a *ConsumerActor) CommitSync(ctx context.Context) error {
 	if a.inUserTx(ctx) {
-		return a.commitInTx(ctx, acked{})
+		return a.commitInTx(ctx, nil)
 	}
 	return a.commitAcknowledged(ctx)
 }
 
 // commitAcknowledged 提交已确认的全部位置
 func (a *ConsumerActor) commitAcknowledged(ctx context.Context) error {
-	cmd := NewPrepareCommitCmd(ctx, false, acked{})
+	cmd := NewPrepareCommitCmd(ctx, false, nil)
 	pending, err := sendCmd(a, cmd, cmd.ResultChan())
 	if err != nil {
 		return err
 	}
-	return a.commit(ctx, acked{pending.Wanted, pending.Epoch})
+	return a.commit(ctx, lo.MapKeys(pending.Wanted, func(_ int64, p types.PartitionInfo) ackedKey { return ackedKey{p, pending.Epoch} }))
 }
 
 // commit 提交 offsets，返回 nil 时均已写入数据库；分区已移走的忽略。
@@ -1603,7 +1699,7 @@ func (a *ConsumerActor) commitAcknowledged(ctx context.Context) error {
 // 被锁住的分区不影响其他分区，只由提交它的调用者等待，并且不占用连接
 func (a *ConsumerActor) commit(ctx context.Context, offsets acked) error {
 	count, deadline := a.commitCount.Load(), time.Now().Add(commitTimeout)
-	for len(offsets.seqs) > 0 {
+	for len(offsets) > 0 {
 		retryAt, err := a.tryCommit(ctx, offsets, count)
 		if err != nil || retryAt.IsZero() {
 			return err
@@ -1641,9 +1737,9 @@ func (a *ConsumerActor) tryCommit(ctx context.Context, offsets acked, count int6
 	if err != nil {
 		return retryAt, err
 	}
-	for p := range offsets.seqs {
-		if _, ok := pending.Wanted[p]; !ok { // 等待期间已由使用方的事务写入，此前的锁已释放
-			delete(a.lockedProgress, p)
+	for k := range offsets {
+		if _, ok := pending.Wanted[k.PartitionInfo]; !ok { // 等待期间已由使用方的事务写入，此前的锁已释放
+			delete(a.lockedProgress, k.PartitionInfo)
 		}
 	}
 	if len(pending.Wanted) == 0 {
@@ -1655,7 +1751,12 @@ func (a *ConsumerActor) tryCommit(ctx context.Context, offsets acked, count int6
 	if len(pending.Offsets) > 0 {
 		commitCtx, cancel := context.WithTimeout(ctx, commitTimeout)
 		defer cancel()
-		locked, rewound, err := a.progressRepo.Commit(commitCtx, a.config.GroupID, pending.GenerationID, pending.Offsets, pending.Known, false)
+		skipped, err := a.progressRepo.Commit(commitCtx, a.config.GroupID, pending.GenerationID, pending.ServerID, pending.Offsets, pending.Known, false)
+		if errors.Is(err, consumerprogress.ErrLost) {
+			a.commitFailing = 0
+			a.reload(pending, nil)
+			return retryAt, errors.Wrap(err, "the messages will be redelivered")
+		}
 		if err != nil {
 			if ctx.Err() == nil {
 				// 按累计的耗时判断：DSN 设置了 readTimeout 等时，驱动会先于 commitCtx 超时；而只是偶尔超时，不应使排队的也失败
@@ -1668,7 +1769,7 @@ func (a *ConsumerActor) tryCommit(ctx context.Context, offsets acked, count int6
 		a.commitFailing = 0
 		now := time.Now()
 		for p := range pending.Offsets {
-			if !locked[p] {
+			if !skipped.Locked[p] {
 				delete(a.lockedProgress, p)
 				continue
 			}
@@ -1680,15 +1781,10 @@ func (a *ConsumerActor) tryCommit(ctx context.Context, offsets acked, count int6
 			a.lockedProgress[p] = l
 		}
 		// 已写入，ctx 到期也须登记。不等待处理：之后的命令都排在它后面，而主循环可能正在等待数据库
-		pending.Offsets, pending.Rewound = omit(pending.Offsets, locked), rewound
+		pending.Offsets = omit(pending.Offsets, skipped.Locked)
 		select {
 		case a.cmdCh <- NewCommittedCmd(context.Background(), pending):
 		case <-a.stopCh:
-		}
-		for p := range rewound {
-			if lo.HasKey(pending.Wanted, p) {
-				return time.Time{}, errProgressRewound
-			}
 		}
 	}
 	for p := range pending.Wanted {
@@ -1720,7 +1816,7 @@ func (a *ConsumerActor) inUserTx(ctx context.Context) bool {
 // 事务结束后，由 pollSnapshot 根据数据库中的进度推进消费位置
 func (a *ConsumerActor) commitInTx(ctx context.Context, offsets acked) error {
 	cmdCtx := ctx
-	if offsets.seqs == nil {
+	if offsets == nil {
 		// ctx 已到期也须送达，否则已确认的位置会留到之后再提交，而使用方会因此回滚事务，消息会被越过
 		cmdCtx = context.WithoutCancel(ctx)
 	}
@@ -1729,29 +1825,39 @@ func (a *ConsumerActor) commitInTx(ctx context.Context, offsets acked) error {
 	if err != nil {
 		return err
 	}
-	_, rewound, err := a.progressRepo.Commit(ctx, a.config.GroupID, pending.GenerationID, pending.Offsets, pending.Known, true)
-	if err != nil {
-		return errors.Wrap(err, "batch commit offsets")
+	// 进度没有写入时必须报错，使业务一并回滚：消息还会投递，否则业务会重复执行
+	if pending.Rejected != nil {
+		return pending.Rejected
 	}
-	if len(rewound) > 0 {
-		pending.Offsets, pending.Rewound = nil, rewound // 其余分区的进度随事务提交，不能登记
-		select {
-		case a.cmdCh <- NewCommittedCmd(context.Background(), pending):
-		case <-a.stopCh:
-		}
-		return errProgressRewound
+	skipped, err := a.progressRepo.Commit(ctx, a.config.GroupID, pending.GenerationID, pending.ServerID, pending.Offsets, pending.Known, true)
+	switch {
+	case errors.Is(err, consumerprogress.ErrLost):
+		a.reload(pending, nil)
+		return errors.Wrap(err, "the messages will be redelivered")
+	case err != nil:
+		return errors.Wrap(err, "batch commit offsets")
+	case len(skipped.Stale) > 0:
+		return errPartitionRevoked
+	case len(skipped.Advanced) > 0:
+		a.reload(pending, skipped.Advanced)
+		return errAdvanced
 	}
 	return nil
 }
 
 // State 返回消费者当前的状态
 func (a *ConsumerActor) State() ConsumerState {
-	cmd := NewGetStateCmd(context.Background())
+	return a.getState(context.Background()).State
+}
+
+// getState 消费者已停止或 ctx 到期时，State 为 StateStopped
+func (a *ConsumerActor) getState(ctx context.Context) GetStateResult {
+	cmd := NewGetStateCmd(ctx)
 	result, err := sendCmd(a, cmd, cmd.ResultChan())
 	if err != nil {
-		return StateStopped
+		return GetStateResult{State: StateStopped}
 	}
-	return result.State
+	return result
 }
 
 // ID 返回消费者 ID
@@ -1761,20 +1867,7 @@ func (a *ConsumerActor) ID() string {
 
 // IsReady 如果消费者处于 Ready 状态且有分配的分区，返回 true
 func (a *ConsumerActor) IsReady() bool {
-	return a.isReady(context.Background())
-}
-
-func (a *ConsumerActor) isReady(ctx context.Context) bool {
-	cmd := NewGetStateCmd(ctx)
-	result, err := sendCmd(a, cmd, cmd.ResultChan())
-	if err != nil {
-		return false
-	}
-	if result.State != StateReady {
-		return false
-	}
-	// 检查是否有分配的分区
-	return len(result.Assignment) > 0
+	return a.getState(context.Background()).ready()
 }
 
 // Acknowledge 确认一批消息已经成功处理
@@ -1787,7 +1880,7 @@ func (a *ConsumerActor) Acknowledge(messages ...ConsumerMessage) {
 		}
 	}
 	offsets := ackedOf(messages)
-	if len(offsets.seqs) == 0 {
+	if len(offsets) == 0 {
 		return
 	}
 

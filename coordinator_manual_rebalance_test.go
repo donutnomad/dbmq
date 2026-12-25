@@ -182,8 +182,8 @@ func (m *rebalanceGroupRepo) Delete(_ context.Context, _ string) error {
 
 type rebalanceProgressRepo struct{}
 
-func (rebalanceProgressRepo) GetCommittedOffsets(context.Context, string, []types.PartitionInfo) ([]*consumerprogress.Progress, error) {
-	return nil, nil
+func (rebalanceProgressRepo) GetCommittedOffsets(context.Context, string, []types.PartitionInfo) ([]*consumerprogress.Progress, string, error) {
+	return nil, "", nil
 }
 func (rebalanceProgressRepo) CommitOffset(context.Context, string, uint, types.PartitionInfo, int64) error {
 	return nil
@@ -191,8 +191,8 @@ func (rebalanceProgressRepo) CommitOffset(context.Context, string, uint, types.P
 func (rebalanceProgressRepo) BatchCommitOffsets(context.Context, string, uint, map[types.PartitionInfo]int64) error {
 	return nil
 }
-func (rebalanceProgressRepo) Commit(context.Context, string, uint, map[types.PartitionInfo]int64, map[types.PartitionInfo]int64, bool) (map[types.PartitionInfo]bool, map[types.PartitionInfo]int64, error) {
-	return nil, nil, nil
+func (rebalanceProgressRepo) Commit(context.Context, string, uint, string, map[types.PartitionInfo]int64, map[types.PartitionInfo]consumerprogress.Known, bool) (consumerprogress.Skipped, error) {
+	return consumerprogress.Skipped{}, nil
 }
 func (rebalanceProgressRepo) BatchCommitOffsetsWithWatermark(context.Context, string, uint, map[types.PartitionInfo]consumerprogress.ProgressWithWatermark) error {
 	return nil

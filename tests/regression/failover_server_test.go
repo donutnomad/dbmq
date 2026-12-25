@@ -1,0 +1,348 @@
+//go:build integration
+
+package regression
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/donutnomad/dbmq"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+// primary 模拟可以切换的主库：经 db 执行的 SQL 中，@@server_uuid 为当前实例的标识。
+// 切换时丢失的事务由用例直接改动数据来模拟
+type primary struct {
+	db *gorm.DB
+	id *atomic.Int64
+}
+
+func newPrimary(t *testing.T, db *gorm.DB) primary {
+	t.Helper()
+	pool, err := db.DB()
+	require.NoError(t, err)
+	p := primary{id: new(atomic.Int64)}
+	p.db, err = gorm.Open(mysql.New(mysql.Config{Conn: primaryPool{pool, p.id}, SkipInitializeWithVersion: true}),
+		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	return p
+}
+
+func (p primary) failover() { p.id.Add(1) }
+
+type primaryPool struct {
+	gorm.ConnPool
+	id *atomic.Int64
+}
+
+func (p primaryPool) rewrite(query string) string {
+	return strings.ReplaceAll(query, "@@server_uuid", fmt.Sprintf("'server-%d'", p.id.Load()))
+}
+
+func (p primaryPool) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return p.ConnPool.ExecContext(ctx, p.rewrite(query), args...)
+}
+
+func (p primaryPool) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return p.ConnPool.QueryContext(ctx, p.rewrite(query), args...)
+}
+
+func (p primaryPool) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return p.ConnPool.QueryRowContext(ctx, p.rewrite(query), args...)
+}
+
+func (p primaryPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	tx, err := p.ConnPool.(*sql.DB).BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &primaryTx{primaryPool{tx, p.id}, tx}, nil
+}
+
+type primaryTx struct {
+	primaryPool
+	tx *sql.Tx
+}
+
+func (t *primaryTx) Commit() error   { return t.tx.Commit() }
+func (t *primaryTx) Rollback() error { return t.tx.Rollback() }
+
+// ledger 记录每条消息的处理次数，与队列在同一个库
+type ledger struct {
+	t  *testing.T
+	db *gorm.DB
+}
+
+func newLedger(t *testing.T, db *gorm.DB) ledger {
+	t.Helper()
+	require.NoError(t, db.Exec("CREATE TABLE biz (id BIGINT PRIMARY KEY, times INT NOT NULL)").Error)
+	return ledger{t, db}
+}
+
+func (l ledger) record(db *gorm.DB, ms ...dbmq.ConsumerMessage) error {
+	for _, m := range ms {
+		if err := db.Exec("INSERT INTO biz VALUES (?, 1) ON DUPLICATE KEY UPDATE times = times + 1", m.ID).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// inTx 在同一个事务中处理并提交进度
+func (l ledger) inTx(db *gorm.DB, c *dbmq.Consumer, ms ...dbmq.ConsumerMessage) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := l.record(tx, ms...); err != nil {
+			return err
+		}
+		return c.CommitMessages(context.WithValue(bg, txKey{}, tx), ms...)
+	})
+}
+
+// waitAll 反复调用 work，直到 want 条消息都有处理结果
+func (l ledger) waitAll(want int64, work func()) {
+	l.t.Helper()
+	var n int64
+	for end := time.Now().Add(8 * time.Second); time.Now().Before(end); {
+		work()
+		require.NoError(l.t, l.db.Raw("SELECT COUNT(*) FROM biz").Scan(&n).Error)
+		if n >= want {
+			return
+		}
+	}
+	assert.Equal(l.t, want, n, "有消息没有处理结果")
+}
+
+// 异步复制的故障切换丢失了处理结果，而进度本就尚未写入，因此没有回退：同样须重新投递，不能让此前投递或确认的位置越过它们。
+func TestFailover_ResultsLostBeforeCommit(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"自动提交", "手动提交", "确认后提交", "业务事务"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", 1, nil)
+			biz, p := newLedger(t, db), newPrimary(t, db)
+			startCoordinator(t, db)
+			c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{p.db}, GroupID: "g", EnableAutoCommit: mode == "自动提交", AutoCommitInterval: time.Minute}, "t")
+			waitReady(t, c)
+			producer := newProducer(t, db)
+			send(t, producer, "t", 5)
+			ms := pollBatch(t, c, 5)
+			start := committed(t, db, "g", "t", 0)
+			switch mode {
+			case "自动提交", "确认后提交":
+				require.NoError(t, biz.record(db, ms...))
+				c.Acknowledge(ms...)
+			case "手动提交":
+				require.NoError(t, biz.record(db, ms...))
+			case "业务事务": // 尚未经 Poll 确认该事务是否提交
+				require.NoError(t, biz.inTx(p.db, c, ms[:3]...))
+			}
+
+			require.NoError(t, db.Exec("DELETE FROM biz").Error)
+			require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress SET last_consumed_seq = ?", start).Error)
+			p.failover()
+
+			switch mode {
+			case "手动提交":
+				require.Error(t, c.CommitMessages(bg, ms...))
+			case "确认后提交":
+				require.Error(t, c.CommitSync(bg))
+			case "业务事务":
+				require.Error(t, biz.inTx(p.db, c, ms[3:]...))
+			}
+			require.Equal(t, start, committed(t, db, "g", "t", 0))
+			send(t, producer, "t", 1)
+			biz.waitAll(6, func() {
+				ms, _ := c.Poll(bg, 200*time.Millisecond)
+				switch mode {
+				case "业务事务":
+					_ = biz.inTx(p.db, c, ms...)
+				case "自动提交":
+					require.NoError(t, biz.record(db, ms...))
+					c.Acknowledge(ms...)
+				default:
+					require.NoError(t, biz.record(db, ms...))
+					_ = c.CommitMessages(bg, ms...)
+				}
+			})
+		})
+	}
+}
+
+// 在业务事务中提交时，进度没有写入就必须报错，否则业务随事务提交，而消息还会投递，业务重复执行。
+func TestFailover_CommitInTxRejected(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 2, nil)
+	biz, p := newLedger(t, db), newPrimary(t, db)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{p.db}, GroupID: "g"}, "t")
+	waitReady(t, c)
+	send(t, newProducer(t, db), "t", 10)
+	ms := pollBatch(t, c, 10)
+	split := func(ms []dbmq.ConsumerMessage) (parts [2][]dbmq.ConsumerMessage) {
+		for _, m := range ms {
+			parts[m.Partition] = append(parts[m.Partition], m)
+		}
+		require.NotEmpty(t, parts[0])
+		require.NotEmpty(t, parts[1])
+		return parts
+	}
+	before := split(ms)
+	p.failover()
+	// 第一次由提交发现，之后已重新投递，旧的一批不得再提交
+	for range 3 {
+		require.Error(t, biz.inTx(p.db, c, before[0]...))
+		require.Error(t, biz.inTx(p.db, c, before[1]...))
+	}
+	again := split(pollBatch(t, c, 10))
+	require.Error(t, biz.inTx(p.db, c, append(before[0][:1:1], again[1]...)...), "混有旧的消息")
+	require.NoError(t, biz.inTx(p.db, c, again[0]...))
+	require.NoError(t, biz.inTx(p.db, c, again[1]...))
+	biz.waitAll(10, func() {})
+	var times int64
+	require.NoError(t, db.Raw("SELECT SUM(times) FROM biz").Scan(&times).Error)
+	assert.EqualValues(t, 10, times, "业务重复执行")
+	assert.Empty(t, poll(t, c))
+}
+
+// 消费组刚登记进度就发生切换，整行进度丢失：从登记时的位置重新投递。
+func TestFailover_ProgressRowLost(t *testing.T) {
+	t.Parallel()
+	for _, latest := range []bool{false, true} {
+		for _, commit := range []bool{false, true} { // 由提交发现，或由心跳发现
+			t.Run(fmt.Sprintf("latest=%v/提交=%v", latest, commit), func(t *testing.T) {
+				t.Parallel()
+				db := newDB(t)
+				createTopic(t, db, "t", 1, nil)
+				biz, p := newLedger(t, db), newPrimary(t, db)
+				startCoordinator(t, db)
+				producer := newProducer(t, db)
+				cfg := dbmq.ConsumerConfig{DB: p.db, GroupID: "g", ConsumeStrategy: dbmq.ConsumeFromEarliest}
+				if latest {
+					send(t, producer, "t", 3)
+					require.Eventually(t, func() bool { return len(seqsOf(t, db, "t", 0)) == 3 }, 10*time.Second, 20*time.Millisecond)
+					cfg.ConsumeStrategy = dbmq.ConsumeFromLatest
+				}
+				c := startConsumer(t, cfg, "t")
+				waitReady(t, c)
+				send(t, producer, "t", 4)
+				ms := pollBatch(t, c, 4)
+				require.NoError(t, biz.record(db, ms[:2]...))
+				require.NoError(t, c.CommitMessages(bg, ms[:2]...))
+
+				require.NoError(t, db.Exec("DELETE FROM biz").Error)
+				require.NoError(t, db.Exec("DELETE FROM mq_consumer_group_progress").Error)
+				p.failover()
+				if commit {
+					require.Error(t, c.CommitMessages(bg, ms[2:]...))
+				}
+				biz.waitAll(4, func() {
+					ms, _ := c.Poll(bg, 200*time.Millisecond)
+					require.NoError(t, biz.record(db, ms...))
+					_ = c.CommitMessages(bg, ms...)
+				})
+				var n int64
+				require.NoError(t, db.Raw("SELECT COUNT(*) FROM biz").Scan(&n).Error)
+				assert.EqualValues(t, 4, n, "latest 策略不得投递登记之前的消息")
+			})
+		}
+	}
+}
+
+// 分区已在重新均衡中移走时，在业务事务中提交必须报错：消息会由新的持有者处理，业务不得随事务提交。
+func TestCommit_InUserTransactionRevoked(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 2, nil)
+	biz := newLedger(t, db)
+	startCoordinator(t, db)
+	cfg := dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}
+	c1 := startConsumer(t, cfg, "t")
+	waitReady(t, c1)
+	send(t, newProducer(t, db), "t", 10)
+	ms := pollBatch(t, c1, 10)
+
+	// 新的持有者已提交，而本实例尚未得知重新均衡
+	require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress SET generation_id = generation_id + 1").Error)
+	require.Error(t, biz.inTx(db, c1, ms...))
+	require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress SET generation_id = generation_id - 1").Error)
+
+	c2 := startConsumer(t, cfg, "t")
+	waitReady(t, c2)
+	waitOwned(t, c1, 1)
+	kept := partitionsOf(poll(t, c1))
+	for _, m := range ms {
+		err := biz.inTx(db, c1, m)
+		if !kept[m.Partition] {
+			require.Error(t, err)
+			require.NoError(t, c1.CommitMessage(bg, m), "不在事务中时忽略")
+		} else {
+			require.NoError(t, err)
+		}
+	}
+	biz.waitAll(10, func() {
+		for _, c := range []*dbmq.Consumer{c1, c2} {
+			if ms, _ := c.Poll(bg, pollWait); len(ms) > 0 {
+				require.NoError(t, biz.inTx(db, c, ms...))
+			}
+		}
+	})
+	var times int64
+	require.NoError(t, db.Raw("SELECT SUM(times) FROM biz").Scan(&times).Error)
+	assert.EqualValues(t, 10, times, "业务重复执行")
+}
+
+// 重新均衡时，新的持有者先读取进度，原持有者随后才在事务中提交：新的持有者处理同一批消息后不能再提交成功，否则业务重复执行
+func TestCommit_InUserTransactionAdvanced(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 2, nil)
+	biz := newLedger(t, db)
+	startCoordinator(t, db)
+	c1, err := dbmq.NewConsumer(dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g", HeartbeatInterval: 4 * time.Second}) // 晚得知重新均衡
+	require.NoError(t, err)
+	t.Cleanup(c1.Close)
+	c1.SubscribeTopics("t")
+	waitReady(t, c1)
+	send(t, newProducer(t, db), "t", 20)
+	ms := pollBatch(t, c1, 20)
+	beats := func() (at time.Time) {
+		require.NoError(t, db.Raw("SELECT last_heartbeat FROM mq_consumer_heartbeats WHERE consumer_id = ?", c1.ID()).Scan(&at).Error)
+		return at
+	}
+	first := beats()
+	require.Eventually(t, func() bool { return beats() != first }, 10*time.Second, 20*time.Millisecond)
+	last := beats()
+
+	c2 := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+	waitReady(t, c2)
+	err = biz.inTx(db, c1, ms[:15]...)
+	if beats() != last {
+		t.Skip("机器过慢，c2 就绪前 c1 已得知重新均衡")
+	}
+	require.NoError(t, err, "尚未得知重新均衡")
+	moved := poll(t, c2) // 从此前读取的位置拉取
+	require.NotEmpty(t, moved)
+	require.Error(t, biz.inTx(db, c2, moved[0]), "原持有者已提交")
+	require.Error(t, biz.inTx(db, c2, moved...), "此前投递的消息")
+	biz.waitAll(20, func() {
+		for _, c := range []*dbmq.Consumer{c1, c2} {
+			if ms, _ := c.Poll(bg, pollWait); len(ms) > 0 {
+				_ = biz.inTx(db, c, ms...)
+			}
+		}
+	})
+	var times int64
+	require.NoError(t, db.Raw("SELECT SUM(times) FROM biz").Scan(&times).Error)
+	assert.EqualValues(t, 20, times, "业务重复执行")
+}

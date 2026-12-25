@@ -3,9 +3,11 @@
 package regression
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq"
+	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/types"
 	mysqldriver "github.com/go-sql-driver/mysql"
@@ -265,6 +268,61 @@ func TestFetch_SlowNetwork(t *testing.T) {
 		require.NoError(t, c.CommitSync(bg))
 	}
 	assert.Len(t, received, 40)
+}
+
+// 关闭时恰有心跳已发出而尚未执行：若它晚于标记离线执行，会把本实例改回在线，其分区要等到心跳超时才移交。
+func TestClose_DuringHeartbeat(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	startCoordinator(t, db)
+	proxy, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = proxy.Close() })
+	var armed atomic.Bool
+	sent := make(chan struct{})
+	slow := openWith(t, db, func(cfg *mysqldriver.Config) {
+		target := cfg.Addr
+		cfg.Addr, cfg.InterpolateParams = proxy.Addr().String(), true
+		go func() {
+			for {
+				client, err := proxy.Accept()
+				if err != nil {
+					return
+				}
+				server, err := net.Dial("tcp", target)
+				if err != nil {
+					_ = client.Close()
+					continue
+				}
+				go func() { _, _ = io.Copy(client, server); _ = client.Close() }()
+				go func() {
+					defer server.Close()
+					buf := make([]byte, 64<<10)
+					for {
+						n, err := client.Read(buf)
+						if err != nil {
+							return
+						}
+						if bytes.Contains(buf[:n], []byte("INSERT INTO mq_consumer_heartbeats")) && armed.CompareAndSwap(true, false) {
+							close(sent)
+							time.Sleep(300 * time.Millisecond)
+						}
+						_, _ = server.Write(buf[:n])
+					}
+				}()
+			}
+		}()
+	})
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: slow, GroupID: "g"}, "t")
+	waitReady(t, c)
+	armed.Store(true)
+	<-sent
+	c.Close()
+	time.Sleep(500 * time.Millisecond)
+	var online int64
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM mq_consumer_heartbeats WHERE NOT offline").Scan(&online).Error)
+	assert.Zero(t, online, "已关闭的消费者仍为在线")
 }
 
 // Close 等待进行中的回调时，须保持心跳与自动提交：否则回调较长时分区会被移交，剩余的消息由两个消费者同时处理。
@@ -708,50 +766,76 @@ func TestProgress_Commit(t *testing.T) {
 			at := func(p uint) types.PartitionInfo { return types.PartitionInfo{Topic: "t", Partition: p} }
 			ctx, cancel := context.WithTimeout(bg, 10*time.Second)
 			defer cancel()
+			var server string
+			require.NoError(t, db.Raw("SELECT @@server_uuid").Scan(&server).Error)
+			commit := func(repo consumerprogress.Repo, generation uint, seqs, known map[types.PartitionInfo]int64, wait bool) (locked, stale map[types.PartitionInfo]bool, err error) {
+				skipped, err := repo.Commit(ctx, "g", generation, server, seqs, lo.MapValues(known, func(seq int64, _ types.PartitionInfo) consumerprogress.Known {
+					return consumerprogress.Known{Seq: seq}
+				}), wait)
+				assert.Empty(t, skipped.Advanced)
+				return skipped.Locked, skipped.Stale, err
+			}
 
 			// 表只有几行时，优化器倾向于全表扫描，会等待其他事务锁住的行
 			require.NoError(t, repo.BatchCommitOffsets(bg, "g", 5, map[types.PartitionInfo]int64{at(0): 1, at(1): 1}))
 			require.NoError(t, db.Exec("ANALYZE TABLE mq_consumer_group_progress").Error)
 			release := lockProgress(t, db, 0)
 			start := time.Now()
-			locked, rewound, err := repo.Commit(ctx, "g", 5, map[types.PartitionInfo]int64{at(0): 2, at(1): 2}, nil, false)
+			locked, stale, err := commit(repo, 5, map[types.PartitionInfo]int64{at(0): 2, at(1): 2}, nil, false)
 			require.NoError(t, err)
 			assert.Equal(t, map[types.PartitionInfo]bool{at(0): true}, locked)
-			assert.Empty(t, rewound)
+			assert.Empty(t, stale)
 			assert.Less(t, time.Since(start), time.Second)
 			release()
 
 			require.NoError(t, repo.BatchCommitOffsets(bg, "g", 5, map[types.PartitionInfo]int64{at(3): 1, at(4): 9}))
 			require.NoError(t, repo.BatchCommitOffsets(bg, "g", 9, map[types.PartitionInfo]int64{at(1): 2}))
 			release = lockProgress(t, db, 0)
-			locked, rewound, err = repo.Commit(ctx, "g", 6, map[types.PartitionInfo]int64{at(0): 7}, nil, false)
+			locked, stale, err = commit(repo, 6, map[types.PartitionInfo]int64{at(0): 7}, nil, false)
 			require.NoError(t, err)
 			assert.Equal(t, map[types.PartitionInfo]bool{at(0): true}, locked)
-			locked, rewound, err = repo.Commit(ctx, "g", 6, map[types.PartitionInfo]int64{at(0): 7, at(1): 7, at(2): 7, at(3): 7, at(4): 7}, nil, false)
+			locked, stale, err = commit(repo, 6, map[types.PartitionInfo]int64{at(0): 7, at(1): 7, at(2): 7, at(3): 7, at(4): 7}, nil, false)
 			require.NoError(t, err)
 			assert.Equal(t, map[types.PartitionInfo]bool{at(0): true}, locked)
+			assert.Equal(t, map[types.PartitionInfo]bool{at(1): true}, stale)
 			for p, want := range []int64{1, 2, 7, 7, 9} {
 				assert.Equal(t, want, committed(t, db, "g", "t", uint(p)), "分区 %d", p)
 			}
 
 			release()
-			locked, rewound, err = repo.Commit(ctx, "g", 6, map[types.PartitionInfo]int64{at(0): 7}, nil, false)
+			locked, stale, err = commit(repo, 6, map[types.PartitionInfo]int64{at(0): 7}, nil, false)
 			require.NoError(t, err)
 			assert.Empty(t, locked)
 			assert.EqualValues(t, 7, committed(t, db, "g", "t", 0))
 
 			// 数据库中的位置小于已知写入过的位置时不写入；已有新代际进度的除外
-			seqs := map[types.PartitionInfo]int64{at(0): 20, at(1): 20, at(2): 20, at(3): 20}
-			known := map[types.PartitionInfo]int64{at(0): 8, at(1): 8, at(2): 7}
+			_, _, err = commit(repo, 6, map[types.PartitionInfo]int64{at(0): 20, at(3): 20}, map[types.PartitionInfo]int64{at(0): 8, at(3): 8}, false)
+			require.ErrorIs(t, err, consumerprogress.ErrLost)
 			release = lockProgress(t, db, 2)
-			locked, rewound, err = repo.Commit(ctx, "g", 6, seqs, known, false)
+			locked, stale, err = commit(repo, 6, map[types.PartitionInfo]int64{at(1): 20, at(2): 20, at(3): 20}, map[types.PartitionInfo]int64{at(1): 8, at(2): 7}, false)
 			require.NoError(t, err)
 			release()
 			assert.Equal(t, map[types.PartitionInfo]bool{at(2): true}, locked)
-			assert.Equal(t, map[types.PartitionInfo]int64{at(0): 7}, rewound)
-			for p, want := range []int64{7, 2, 7, 20} {
+			assert.Equal(t, map[types.PartitionInfo]bool{at(1): true}, stale)
+			// 实例已变化时不写入，即使进度没有变小或整行丢失
+			for _, p := range []uint{0, 5} {
+				for _, wait := range []bool{false, true} {
+					_, err = repo.Commit(ctx, "g", 6, "another", map[types.PartitionInfo]int64{at(p): 20}, nil, wait)
+					require.ErrorIs(t, err, consumerprogress.ErrLost)
+				}
+			}
+			for p, want := range []int64{7, 2, 7, 20, 9} {
 				assert.Equal(t, want, committed(t, db, "g", "t", uint(p)), "分区 %d", p)
 			}
+			progress, id, err := repo.GetCommittedOffsets(ctx, "g", []types.PartitionInfo{at(5)})
+			require.NoError(t, err)
+			assert.Empty(t, progress)
+			assert.Equal(t, server, id)
+			require.NoError(t, repo.BatchCommitOffsets(bg, "", 5, map[types.PartitionInfo]int64{at(0): 1}))
+			progress, _, err = repo.GetCommittedOffsets(ctx, "", []types.PartitionInfo{at(0)})
+			require.NoError(t, err)
+			assert.Len(t, progress, 1, "消费组名可以为空")
+			require.NoError(t, repo.DeleteByGroup(ctx, ""))
 
 			// 在事务中：等待锁；事务的快照早于数据库中的进度时，不得误判为回退
 			tx := openDB(t, dbName(t, db), "transaction_isolation", "'"+level+"'").Begin()
@@ -760,12 +844,11 @@ func TestProgress_Commit(t *testing.T) {
 			release = lockProgress(t, db, 3)
 			time.AfterFunc(300*time.Millisecond, release)
 			txRepo := consumerprogressrepo.New(tx)
-			_, rewound, err = txRepo.Commit(ctx, "g", 6, map[types.PartitionInfo]int64{at(0): 11, at(1): 11, at(3): 21}, map[types.PartitionInfo]int64{at(0): 10, at(1): 10, at(3): 20}, true)
+			_, stale, err = commit(txRepo, 6, map[types.PartitionInfo]int64{at(0): 11, at(1): 11, at(3): 21}, map[types.PartitionInfo]int64{at(0): 10, at(1): 10, at(3): 20}, true)
 			require.NoError(t, err)
-			assert.Empty(t, rewound)
-			_, rewound, err = txRepo.Commit(ctx, "g", 6, map[types.PartitionInfo]int64{at(0): 13, at(3): 22}, map[types.PartitionInfo]int64{at(0): 12, at(3): 21}, true)
-			require.NoError(t, err)
-			assert.Equal(t, map[types.PartitionInfo]int64{at(0): 11}, rewound)
+			assert.Equal(t, map[types.PartitionInfo]bool{at(1): true}, stale)
+			_, _, err = commit(txRepo, 6, map[types.PartitionInfo]int64{at(0): 13, at(3): 22}, map[types.PartitionInfo]int64{at(0): 12, at(3): 21}, true)
+			require.ErrorIs(t, err, consumerprogress.ErrLost)
 			require.NoError(t, tx.Commit().Error)
 			for p, want := range []int64{11, 2, 7, 22} {
 				assert.Equal(t, want, committed(t, db, "g", "t", uint(p)), "分区 %d", p)
@@ -780,13 +863,56 @@ func TestProgress_Commit(t *testing.T) {
 			for p := range many {
 				many[p] = 30
 			}
-			locked, rewound, err = repo.Commit(ctx, "g", 9, many, nil, false)
+			locked, stale, err = commit(repo, 9, many, nil, false)
 			require.NoError(t, err)
 			assert.Equal(t, map[types.PartitionInfo]bool{at(700): true}, locked)
 			var n int64
 			require.NoError(t, db.Raw("SELECT COUNT(*) FROM mq_consumer_group_progress WHERE last_consumed_seq = 30").Scan(&n).Error)
 			assert.EqualValues(t, 1199, n)
+
+			// 在事务中分多条语句写入时，各条互不影响
+			tx = openDB(t, dbName(t, db)).Begin()
+			defer tx.Rollback()
+			require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress SET generation_id = 10 WHERE group_id = 'g' AND topic = 't' AND `partition` IN (100, 1100)").Error)
+			for p := range many {
+				many[p] = 40
+			}
+			delete(many, at(700))
+			_, stale, err = commit(consumerprogressrepo.New(tx), 9, many, nil, true)
+			require.NoError(t, err)
+			assert.Equal(t, map[types.PartitionInfo]bool{at(100): true, at(1100): true}, stale)
 		})
+	}
+}
+
+// 在事务中提交时，识别出得知位置之后又由原持有者推进的分区，不写入它们。
+func TestProgress_CommitAdvanced(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	at := func(p uint) types.PartitionInfo { return types.PartitionInfo{Topic: "t", Partition: p} }
+	var server string
+	require.NoError(t, db.Raw("SELECT @@server_uuid").Scan(&server).Error)
+	repo := consumerprogressrepo.New(db)
+	require.NoError(t, repo.BatchCommitOffsets(bg, "g", 5, map[types.PartitionInfo]int64{at(0): 10, at(1): 10, at(2): 10, at(3): 40}))
+	require.NoError(t, repo.BatchCommitOffsets(bg, "g", 6, map[types.PartitionInfo]int64{at(4): 10}))
+
+	seqs := map[types.PartitionInfo]int64{at(0): 30, at(1): 30, at(2): 30, at(3): 30, at(4): 30}
+	known := map[types.PartitionInfo]consumerprogress.Known{
+		at(0): {Seq: 10, OwnedSince: 6}, // 没有推进
+		at(1): {Seq: 9, OwnedSince: 6},
+		at(2): {Seq: 9, OwnedSince: 5}, // 由自己推进
+		at(3): {Seq: 9, OwnedSince: 6}, // 已超过要提交的位置
+		at(4): {Seq: 9, OwnedSince: 6},
+	}
+	tx := db.Begin()
+	defer tx.Rollback()
+	skipped, err := consumerprogressrepo.New(tx).Commit(bg, "g", 7, server, seqs, known, true)
+	require.NoError(t, err)
+	assert.Equal(t, map[types.PartitionInfo]bool{at(1): true, at(3): true}, skipped.Advanced)
+	assert.Empty(t, skipped.Stale)
+	require.NoError(t, tx.Commit().Error)
+	for p, want := range []int64{30, 10, 30, 40, 30} {
+		assert.Equal(t, want, committed(t, db, "g", "t", uint(p)), "分区 %d", p)
 	}
 }
 

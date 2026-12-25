@@ -438,3 +438,32 @@ func TestAPI_StaleDaysOverflow(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, stale)
 }
+
+// 各接口返回的同一个成员，其内容应当一致。
+func TestAPI_GroupMembers(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g"}, "t")
+	waitReady(t, c)
+	type member struct {
+		MemberID, Status string
+		GenerationID     int
+		SubscribedTopics []string
+		Assignment       map[string][]int
+	}
+	type group struct{ Members []member }
+	var groups []group
+	var extended group
+	call := newAPI(t, db)
+	call("GET", "/topics/t/consumer-groups", "", &groups)
+	call("GET", "/consumer-groups/g/extended", "", &extended)
+	require.Len(t, groups, 1)
+	require.Len(t, extended.Members, 1)
+	require.Equal(t, extended.Members, groups[0].Members)
+	m := groups[0].Members[0]
+	require.NotZero(t, m.GenerationID)
+	m.GenerationID = 0
+	require.Equal(t, member{MemberID: c.ID(), Status: "online", SubscribedTopics: []string{"t"}, Assignment: map[string][]int{"t": {0}}}, m)
+}

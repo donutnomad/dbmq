@@ -86,10 +86,8 @@ export interface ConsumerGroupMetrics {
   generationId?: string | number;
   assignedTopics?: string[];
   partitionLags?: PartitionLag[];
-  commitMode?: 'auto' | 'manual' | string;
   coordinator?: string;
   lastActivity?: string;
-  assignmentStrategy?: string;
   createdAt?: number;
 }
 

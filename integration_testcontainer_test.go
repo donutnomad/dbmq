@@ -594,20 +594,20 @@ func TestTC_AutoCommitVsManualCommit(t *testing.T) {
 
 	// 消费但不提交
 	pollCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	var consumedCount int
+	consumed := map[int64]bool{} // 未提交的消息会反复投递，次数取决于时间
 	for {
 		msgs, err := manualConsumer.Poll(pollCtx, 500*time.Millisecond)
 		if err != nil {
 			break
 		}
 		for _, msg := range msgs {
-			consumedCount++
+			consumed[msg.ID] = true
 			manualConsumer.Acknowledge(msg)
 		}
 		// 故意不调用 CommitSync
 	}
 	cancel()
-	t.Logf("Manual consumer consumed %d messages without commit", consumedCount)
+	t.Logf("Manual consumer consumed %d messages without commit", len(consumed))
 	manualConsumer.Close()
 
 	// 新消费者加入同一组，应该能重新消费
@@ -623,22 +623,23 @@ func TestTC_AutoCommitVsManualCommit(t *testing.T) {
 	defer newConsumer.Close()
 
 	pollCtx2, cancel2 := context.WithTimeout(ctx, 2*time.Second)
-	var reConsumedCount int
+	reConsumed := map[int64]bool{}
 	for {
 		msgs, err := newConsumer.Poll(pollCtx2, 500*time.Millisecond)
 		if err != nil {
 			break
 		}
 		for _, msg := range msgs {
-			reConsumedCount++
+			reConsumed[msg.ID] = true
 			newConsumer.Acknowledge(msg)
 		}
 	}
 	cancel2()
-	t.Logf("New consumer re-consumed %d messages", reConsumedCount)
+	t.Logf("New consumer re-consumed %d messages", len(reConsumed))
 
 	// 因为没提交，应该能重新消费到
-	assert.Equal(t, consumedCount, reConsumedCount)
+	assert.Len(t, consumed, 5)
+	assert.Equal(t, consumed, reConsumed)
 }
 
 // =============================================================================

@@ -325,11 +325,14 @@ func newGroupMetrics(groupID string, heartbeats []heartbeatrepo.HeartbeatPO, top
 			}
 		}
 		metrics.Members = append(metrics.Members, ConsumerMemberMetrics{
-			ConsumerID:    item.ConsumerID,
-			ClientID:      item.ConsumerID,
-			Host:          "localhost",
-			LastHeartbeat: item.LastHeartbeat,
-			Assignment:    assignment,
+			ConsumerID:       item.ConsumerID,
+			ClientID:         item.ConsumerID,
+			Host:             "localhost",
+			GenerationID:     int(item.GenerationID),
+			Status:           "online",
+			LastHeartbeat:    item.LastHeartbeat,
+			SubscribedTopics: item.SubscribedTopics,
+			Assignment:       assignment,
 		})
 		metrics.State = "Active"
 		metrics.LastHeartbeat = item.LastHeartbeat

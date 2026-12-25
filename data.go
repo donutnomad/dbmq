@@ -116,7 +116,9 @@ func (s ConsumeStrategy) String() string {
 type ConsumerConfig struct {
 	// DB 数据库连接，用于消息拉取和偏移量提交。
 	// 在业务事务中提交进度时，连接池的上限须大于同时进行的业务事务数：全部连接都被事务占用时，
-	// 事务等待消费者处理提交，消费者的心跳又在等待空闲连接，每次最长停顿 HeartbeatOperationTimeout
+	// 事务等待消费者处理提交，消费者的心跳又在等待空闲连接，每次最长停顿 HeartbeatOperationTimeout。
+	// 还应在 DSN 中设置 readTimeout（须长于最慢的语句）：事务的 COMMIT 不受 ctx 限制，数据库主机挂起时会一直等待，
+	// 而心跳照常进行，分区不会移交，消费随之停住
 	DB                        repo.DB
 	Redis                     redis.UniversalClient // Redis连接，用于实时通知（可选），支持单机、Sentinel、Cluster。不要使用 redis.Ring：分片全部宕机时它会 panic
 	GroupID                   string                // 消费组ID，同一消费组内的消费者共同消费Topic。各组的名称不能只有大小写、重音、尾部空格或表情不同：数据库会视为同一个

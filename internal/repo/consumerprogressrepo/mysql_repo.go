@@ -3,6 +3,8 @@ package consumerprogressrepo
 import (
 	"cmp"
 	"context"
+	"errors"
+	"fmt"
 	"maps"
 	"math"
 	"slices"
@@ -18,7 +20,6 @@ import (
 	"github.com/samber/lo"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 type mysqlRepo struct {
@@ -30,38 +31,44 @@ func New(db interfaces.DB) consumerprogress.Repo {
 	return &mysqlRepo{db: db}
 }
 
-func (r *mysqlRepo) GetCommittedOffsets(ctx context.Context, groupID string, partitions []types.PartitionInfo) ([]*consumerprogress.Progress, error) {
-	return r.getCommittedOffsets(r.db.WithContext(ctx), groupID, partitions)
+func (r *mysqlRepo) GetCommittedOffsets(ctx context.Context, groupID string, partitions []types.PartitionInfo) (progress []*consumerprogress.Progress, serverID string, err error) {
+	for chunk := range slices.Chunk(partitions, commitChunkSize) {
+		rows, id, err := r.read(ctx, groupID, chunk, false)
+		if err != nil {
+			return nil, "", err
+		}
+		if serverID != "" && id != serverID { // 切换期间，连接池中可能同时有新旧实例的连接
+			return nil, "", errors.New("database server changed while reading consumer progress")
+		}
+		progress, serverID = append(progress, rows...), id
+	}
+	return progress, serverID, nil
 }
 
-func (r *mysqlRepo) getCommittedOffsets(db *gorm.DB, groupID string, partitions []types.PartitionInfo) ([]*consumerprogress.Progress, error) {
-	if len(partitions) == 0 {
-		return nil, nil
+// read 同 GetCommittedOffsets，用一条语句读取，没有进度时也返回所在的实例。lock 为 true 时等待并锁住这些分区
+func (r *mysqlRepo) read(ctx context.Context, groupID string, partitions []types.PartitionInfo, lock bool) ([]*consumerprogress.Progress, string, error) {
+	columns := []string{
+		"`group_id`", "`topic`", "`partition`", "`last_consumed_seq`", "`subscription_registered_at`",
+		"`subscription_start_watermark`", "`generation_id`", "`metadata`", "`updated_at`",
 	}
-
-	var progressRecords []struct {
+	args := make([]any, 0, len(partitions)*3)
+	for _, p := range partitions {
+		args = append(args, groupID, p.Topic, p.Partition)
+	}
+	query := "SELECT " + strings.Join(columns, ", ") + ", TRUE AS `found`, @@server_uuid AS `server_id` FROM " + ProgressPO{}.TableName() + " WHERE (`group_id`, `topic`, `partition`)"
+	if lock { // 须逐个分区读取：分区较多时，优化器会改为扫描整个索引，从而等待其他分区的锁
+		query = strings.Repeat("("+query+" = (?, ?, ?) FOR UPDATE) UNION ALL ", len(partitions))
+	} else {
+		query = "(" + query + " IN (" + strings.TrimSuffix(strings.Repeat("(?, ?, ?), ", len(partitions)), ", ") + ")) UNION ALL "
+	}
+	var rows []struct {
 		ProgressPO
+		Found    bool   `gorm:"column:found"`
 		ServerID string `gorm:"column:server_id"`
 	}
-
-	var conditions []string
-	var args []any
-	args = append(args, groupID)
-
-	for _, p := range partitions {
-		conditions = append(conditions, "(`topic` = ? AND `partition` = ?)")
-		args = append(args, p.Topic, p.Partition)
-	}
-
-	whereClause := "`group_id` = ? AND (" + strings.Join(conditions, " OR ") + ")"
-
-	err := db.Model(&ProgressPO{}).
-		Select("*, @@server_uuid AS `server_id`").
-		Where(whereClause, args...).
-		Find(&progressRecords).Error
-
+	err := r.db.WithContext(ctx).Raw(query+"(SELECT "+strings.Repeat("NULL, ", len(columns))+"FALSE, @@server_uuid)", args...).Scan(&rows).Error
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	// 数据库比较 Topic 时不区分大小写；统一为请求的名称，否则调用方会当作没有进度。
 	// 名称与请求完全相同的除外：区分大小写的库中，可能同时有仅大小写不同的 Topic
@@ -70,18 +77,20 @@ func (r *mysqlRepo) getCommittedOffsets(db *gorm.DB, groupID string, partitions 
 		exact[p.Topic] = true
 		folded[utils.FoldCase(p.Topic)] = p.Topic
 	}
-	for i := range progressRecords {
-		name := progressRecords[i].Topic
-		if requested, ok := folded[utils.FoldCase(name)]; ok && !exact[name] {
-			progressRecords[i].Topic = requested
+	var serverID string
+	progress := make([]*consumerprogress.Progress, 0, len(rows))
+	for i := range rows {
+		serverID = rows[i].ServerID
+		if !rows[i].Found { // 只含实例标识的一行
+			continue
 		}
+		name := rows[i].Topic
+		if requested, ok := folded[utils.FoldCase(name)]; ok && !exact[name] {
+			rows[i].Topic = requested
+		}
+		progress = append(progress, ToDomain(&rows[i].ProgressPO))
 	}
-	result := make([]*consumerprogress.Progress, len(progressRecords))
-	for i := range progressRecords {
-		result[i] = ToDomain(&progressRecords[i].ProgressPO)
-		result[i].ServerID = progressRecords[i].ServerID
-	}
-	return result, nil
+	return progress, serverID, nil
 }
 
 func (r *mysqlRepo) CommitOffset(ctx context.Context, groupID string, generationID uint, p types.PartitionInfo, lastConsumedSeq int64) error {
@@ -103,48 +112,54 @@ func (r *mysqlRepo) BatchCommitOffsets(ctx context.Context, groupID string, gene
 	})
 }
 
-func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uint, consumedSeqs, known map[types.PartitionInfo]int64, wait bool) (map[types.PartitionInfo]bool, map[types.PartitionInfo]int64, error) {
+func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uint, serverID string, consumedSeqs map[types.PartitionInfo]int64, known map[types.PartitionInfo]consumerprogress.Known, wait bool) (consumerprogress.Skipped, error) {
 	table := ProgressPO{}.TableName()
 	db := r.db.WithContext(ctx)
 	lock := " FOR UPDATE SKIP LOCKED)"
-	current := db
 	if wait {
-		lock = " FOR UPDATE)"
-		current = db.Clauses(clause.Locking{Strength: "UPDATE"}) // 事务的快照可能早于数据库中的进度
+		lock = " AND (`generation_id` >= ? OR `last_consumed_seq` <= ?) FOR UPDATE)"
 	}
 	lowest := func(p types.PartitionInfo) int64 {
-		if seq, ok := known[p]; ok {
-			return seq
+		if k, ok := known[p]; ok {
+			return k.Seq
 		}
 		return math.MinInt64
 	}
-	locked := make(map[types.PartitionInfo]bool)
-	rewound := make(map[types.PartitionInfo]int64)
+	skipped := consumerprogress.Skipped{
+		Locked: make(map[types.PartitionInfo]bool), Stale: make(map[types.PartitionInfo]bool), Advanced: make(map[types.PartitionInfo]bool),
+	}
 	missing := make(map[types.PartitionInfo]int64)
 	for chunk := range slices.Chunk(sortedPartitions(consumedSeqs), commitChunkSize) {
 		selects := make([]string, len(chunk))
-		args := make([]any, 0, len(chunk)*6+2)
+		args := make([]any, 0, len(chunk)*8+3)
 		for i, p := range chunk {
 			selects[i] = "(SELECT `group_id`, `topic`, `partition`, GREATEST(`last_consumed_seq`, ?) AS `seq` FROM " + table +
 				" WHERE `group_id` = ? AND `topic` = ? AND `partition` = ? AND `generation_id` <= ? AND `last_consumed_seq` >= ?" + lock
 			args = append(args, consumedSeqs[p], groupID, p.Topic, p.Partition, generationID, lowest(p))
+			if wait {
+				args = append(args, known[p].OwnedSince, known[p].Seq)
+			}
 		}
 		// NO_MERGE 避免只有一个分区时派生表并入外层，SKIP LOCKED 随之失效；
 		// STRAIGHT_JOIN 与 FORCE INDEX 避免表只有几行时优化器先扫描全表，锁住所有分区
 		result := db.Exec("UPDATE /*+ NO_MERGE(`free`) */ ("+strings.Join(selects, " UNION ALL ")+") AS `free`"+
 			" STRAIGHT_JOIN "+table+" AS `p` FORCE INDEX (PRIMARY)"+
 			" ON `p`.`group_id` = `free`.`group_id` AND `p`.`topic` = `free`.`topic` AND `p`.`partition` = `free`.`partition`"+
-			" SET `p`.`last_consumed_seq` = `free`.`seq`, `p`.`generation_id` = ?, `p`.`updated_at` = ?", append(args, generationID, time.Now())...)
+			" SET `p`.`last_consumed_seq` = `free`.`seq`, `p`.`generation_id` = ?, `p`.`updated_at` = ?"+
+			" WHERE @@server_uuid = ?", append(args, generationID, time.Now(), serverID)...)
 		if result.Error != nil {
-			return nil, nil, result.Error
+			return skipped, result.Error
 		}
 		if result.RowsAffected == int64(len(chunk)) {
 			continue
 		}
-		// 有分区没有写入：被锁住、已有新代际的进度（忽略本次写入）、进度已回退或被删除
-		rows, err := r.getCommittedOffsets(current, groupID, chunk)
+		// 有分区没有写入：实例已变化、进度已回退、见 consumerprogress.Skipped 或进度被删除
+		rows, id, err := r.read(ctx, groupID, chunk, wait) // 在事务中须加锁读取：事务的快照可能早于数据库中的进度
 		if err != nil {
-			return nil, nil, err
+			return skipped, err
+		}
+		if id != serverID { // 写明实例：连接被代理分发到多个实例时，会一直如此
+			return skipped, fmt.Errorf("%w: connected to server %s instead of %s", consumerprogress.ErrLost, id, serverID)
 		}
 		progress := lo.SliceToMap(rows, func(c *consumerprogress.Progress) (types.PartitionInfo, *consumerprogress.Progress) {
 			return c.PartitionInfo(), c
@@ -154,17 +169,20 @@ func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uin
 			case c == nil:
 				missing[p] = consumedSeqs[p]
 			case c.GenerationID > generationID:
+				skipped.Stale[p] = true
 			case c.LastConsumedSeq < lowest(p):
-				rewound[p] = c.LastConsumedSeq
+				return skipped, fmt.Errorf("%w: progress of %s-%d went back from %d to %d", consumerprogress.ErrLost, p.Topic, p.Partition, lowest(p), c.LastConsumedSeq)
+			case wait && c.GenerationID < known[p].OwnedSince && c.LastConsumedSeq > known[p].Seq:
+				skipped.Advanced[p] = true
 			case c.LastConsumedSeq < consumedSeqs[p]:
-				locked[p] = true
+				skipped.Locked[p] = true
 			}
 		}
 	}
-	return locked, rewound, r.BatchCommitOffsets(ctx, groupID, generationID, missing)
+	return skipped, r.BatchCommitOffsets(ctx, groupID, generationID, missing)
 }
 
-const commitChunkSize = 500 // 单条语句写入的分区数
+const commitChunkSize = 500 // 单条语句读写的分区数
 
 // upsert 每条语句写入多个分区的进度并自动提交，锁不跨越网络往返：
 // 若在多语句事务中途主机断电，进度行会一直被锁住，接手的消费者无法提交。

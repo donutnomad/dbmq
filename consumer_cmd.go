@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
 	"github.com/donutnomad/dbmq/internal/types"
 )
 
@@ -48,12 +49,13 @@ type PollSnapshotResult struct {
 	Unconfirmed   map[types.PartitionInfo]int64
 	UnconfirmedAt time.Time
 
-	Epoch int64 // 见 ConsumerActor.epoch
+	Epoch    int64  // 见 ConsumerActor.epoch
+	ServerID string // 见 ConsumerActor.serverID
 }
 type PollSnapshotCmd struct {
 	BaseCmd[PollSnapshotResult]
 	Committed map[types.PartitionInfo]int64 // 从数据库读到的进度，先据此推进消费位置，可为空
-	Epoch     int64                         // 读取时的 ConsumerActor.epoch，之后已 rewind 的不能再推进
+	Epoch     int64                         // 读取时的 ConsumerActor.epoch，之后已变化的不能再推进
 }
 
 func NewPollSnapshotCmd(ctx context.Context, committed map[types.PartitionInfo]int64, epoch int64) PollSnapshotCmd {
@@ -85,6 +87,10 @@ type GetStateResult struct {
 	GenerationID uint
 	Assignment   []types.PartitionInfo
 }
+
+// ready 可以消费：处于 Ready 状态，且有分配的分区
+func (r GetStateResult) ready() bool { return r.State == StateReady && len(r.Assignment) > 0 }
+
 type GetStateCmd struct{ BaseCmd[GetStateResult] }
 
 func NewGetStateCmd(ctx context.Context) GetStateCmd {
@@ -103,21 +109,21 @@ func NewSubscribeCmd(topics []string) SubscribeCmd {
 	return SubscribeCmd{BaseCmd: NewBaseCmd[SubscribeResult](context.Background()), Topics: topics}
 }
 
-// acked 使用方确认的一批消息
-type acked struct {
-	seqs  map[types.PartitionInfo]int64 // 各分区最大的 seq
-	epoch int64                         // 这些消息是在哪个 ConsumerActor.epoch 投递的；0 表示未知，即手工构造的消息
+// acked 使用方确认的一批消息中最大的 seq
+type acked map[ackedKey]int64
+
+type ackedKey struct {
+	types.PartitionInfo
+	epoch int64 // 投递时的 ConsumerActor.epoch；0 表示未知，即手工构造的消息
 }
 
-// ackedOf 忽略没有 Seq 的消息。包含不同 epoch 的消息时只取最近的
+// ackedOf 忽略没有 Seq 的消息
 func ackedOf(messages []ConsumerMessage) acked {
-	a := acked{seqs: make(map[types.PartitionInfo]int64)}
+	a := make(acked)
 	for _, m := range messages {
-		a.epoch = max(a.epoch, m.epoch)
-	}
-	for _, m := range messages {
-		if m.Seq > 0 && (m.epoch == a.epoch || m.epoch == 0) {
-			a.seqs[m.PartitionInfo()] = max(m.Seq, a.seqs[m.PartitionInfo()])
+		if m.Seq > 0 {
+			k := ackedKey{m.PartitionInfo(), m.epoch}
+			a[k] = max(m.Seq, a[k])
 		}
 	}
 	return a
@@ -127,16 +133,17 @@ func ackedOf(messages []ConsumerMessage) acked {
 type PrepareCommitCmd struct {
 	BaseCmd[PendingCommit]
 	InTx    bool  // 是否在使用方的事务中提交
-	Offsets acked // 要提交的位置；Offsets.seqs 为 nil 时提交此前确认的全部位置
+	Offsets acked // 要提交的位置；为 nil 时提交此前确认的全部位置
 }
 
 type PendingCommit struct {
+	Rejected     error // 在事务中时，不能提交的原因；不在事务中时忽略，此时其余字段为空
 	GenerationID uint
-	Offsets      map[types.PartitionInfo]int64 // 需要写入的位置；不在事务中时，还包括此前确认而未写入的
-	Wanted       map[types.PartitionInfo]int64 // 不在事务中时，要提交的位置中尚未写入的
-	Known        map[types.PartitionInfo]int64 // 已知写入过的位置，见 consumerprogress.Repo.Commit
-	Rewound      map[types.PartitionInfo]int64 // 写入时发现数据库中的位置已回退的分区
-	Epoch        int64                         // 见 ConsumerActor.epoch
+	ServerID     string                                         // 见 ConsumerActor.serverID
+	Offsets      map[types.PartitionInfo]int64                  // 需要写入的位置；不在事务中时，还包括此前确认而未写入的
+	Wanted       map[types.PartitionInfo]int64                  // 不在事务中时，要提交的位置中尚未写入的
+	Known        map[types.PartitionInfo]consumerprogress.Known // 见 consumerprogress.Repo.Commit
+	Epoch        int64                                          // 见 ConsumerActor.epoch
 }
 
 func NewPrepareCommitCmd(ctx context.Context, inTx bool, offsets acked) PrepareCommitCmd {
@@ -151,6 +158,18 @@ type CommittedCmd struct {
 
 func NewCommittedCmd(ctx context.Context, c PendingCommit) CommittedCmd {
 	return CommittedCmd{BaseCmd: NewBaseCmd[struct{}](ctx), PendingCommit: c}
+}
+
+// ReloadCmd 重新读取进度，见 ConsumerActor.handleReload
+type ReloadCmd struct {
+	BaseCmd[error]
+	GenerationID uint
+	Epoch        int64
+	Advanced     []types.PartitionInfo
+}
+
+func NewReloadCmd(ctx context.Context, generationID uint, epoch int64, advanced []types.PartitionInfo) ReloadCmd {
+	return ReloadCmd{BaseCmd: NewBaseCmd[error](ctx), GenerationID: generationID, Epoch: epoch, Advanced: advanced}
 }
 
 type UpdateOffsetsCmd struct {

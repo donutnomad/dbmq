@@ -206,11 +206,14 @@ type ConsumerGroupMetrics struct {
 
 // ConsumerMemberMetrics 消费者成员 DTO
 type ConsumerMemberMetrics struct {
-	ConsumerID    string          `json:"consumerId"`
-	ClientID      string          `json:"clientId"`
-	Host          string          `json:"host"`
-	LastHeartbeat time.Time       `json:"lastHeartbeat"`
-	Assignment    []PartitionInfo `json:"assignment"`
+	ConsumerID       string          `json:"consumerId"`
+	ClientID         string          `json:"clientId"`
+	Host             string          `json:"host"`
+	GenerationID     int             `json:"generationId"`
+	Status           string          `json:"status"`
+	LastHeartbeat    time.Time       `json:"lastHeartbeat"`
+	SubscribedTopics []string        `json:"subscribedTopics"`
+	Assignment       []PartitionInfo `json:"assignment"`
 }
 
 // ConsumerMetrics 所有消费者监控指标 DTO

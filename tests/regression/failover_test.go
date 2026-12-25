@@ -72,7 +72,7 @@ func TestFailover_NewMessagesNotSkippedAfterCounterRollback(t *testing.T) {
 // 异步复制的故障切换丢失了最近的事务：消息已复制，而处理结果与进度没有。
 // 运行中的消费者须从数据库中的进度重新投递，不能从内存中的位置继续。
 //
-// 用直接改小进度来模拟。切换后没有新消息时靠 server_uuid 发现，见 TestConsumerActor_Heartbeat_ServerChanged。
+// 用直接改小进度来模拟。切换后没有新消息时靠 server_uuid 发现，见 TestConsumerActor_ProgressLost。
 func TestFailover_ProgressLost(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"业务事务", "手动提交", "自动提交"} {

@@ -1,9 +1,12 @@
 package dbmq
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"maps"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +17,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/domain/topic"
 	"github.com/donutnomad/dbmq/internal/types"
+	"github.com/donutnomad/dbmq/logger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -140,6 +144,7 @@ type mockProgressRepo struct {
 
 	// Return value controls
 	committedOffsets    []*consumerprogress.Progress
+	serverID            string
 	getCommittedErr     error
 	batchCommitErr      error
 	batchCommitWaterErr error
@@ -162,16 +167,16 @@ func newMockProgressRepo() *mockProgressRepo {
 	return &mockProgressRepo{}
 }
 
-func (m *mockProgressRepo) GetCommittedOffsets(ctx context.Context, groupID string, partitions []types.PartitionInfo) ([]*consumerprogress.Progress, error) {
+func (m *mockProgressRepo) GetCommittedOffsets(ctx context.Context, groupID string, partitions []types.PartitionInfo) ([]*consumerprogress.Progress, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.getCommittedOffsetsCalls = append(m.getCommittedOffsetsCalls, getCommittedOffsetsCall{groupID: groupID, partitions: partitions})
 	if m.onGetCommitted != nil {
 		if err := m.onGetCommitted(ctx); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	}
-	return m.committedOffsets, m.getCommittedErr
+	return m.committedOffsets, m.serverID, m.getCommittedErr
 }
 
 func (m *mockProgressRepo) CommitOffset(ctx context.Context, groupID string, generationID uint, partition types.PartitionInfo, lastConsumedSeq int64) error {
@@ -185,13 +190,19 @@ func (m *mockProgressRepo) BatchCommitOffsets(ctx context.Context, groupID strin
 	return m.batchCommitErr
 }
 
-func (m *mockProgressRepo) Commit(ctx context.Context, groupID string, generationID uint, consumedSeqs, _ map[types.PartitionInfo]int64, _ bool) (map[types.PartitionInfo]bool, map[types.PartitionInfo]int64, error) {
+func (m *mockProgressRepo) Commit(ctx context.Context, groupID string, generationID uint, serverID string, consumedSeqs map[types.PartitionInfo]int64, _ map[types.PartitionInfo]consumerprogress.Known, _ bool) (consumerprogress.Skipped, error) {
+	m.mu.Lock()
+	lost := serverID != m.serverID
+	m.mu.Unlock()
+	if lost {
+		return consumerprogress.Skipped{}, consumerprogress.ErrLost
+	}
 	if m.onCommit != nil {
 		if err := m.onCommit(); err != nil {
-			return nil, nil, err
+			return consumerprogress.Skipped{}, err
 		}
 	}
-	return nil, nil, m.BatchCommitOffsets(ctx, groupID, generationID, consumedSeqs)
+	return consumerprogress.Skipped{}, m.BatchCommitOffsets(ctx, groupID, generationID, consumedSeqs)
 }
 
 func (m *mockProgressRepo) BatchCommitOffsetsWithWatermark(ctx context.Context, groupID string, generationID uint, progressWithWatermarks map[types.PartitionInfo]consumerprogress.ProgressWithWatermark) error {
@@ -684,7 +695,7 @@ func TestConsumerActor_CloseCancelsBlockedHeartbeat(t *testing.T) {
 	}()
 	select {
 	case <-closeDone:
-	case <-time.After(time.Second):
+	case <-time.After(3 * time.Second): // 语句可能已发出，先等待片刻，见 handleHeartbeat
 		t.Fatal("Close 未取消阻塞的心跳")
 	}
 	require.Equal(t, 1, mocks.heartbeat.getMarkOfflineCallCount())
@@ -1099,13 +1110,16 @@ func TestConsumerActor_Acknowledge(t *testing.T) {
 	})
 }
 
-// 所在的数据库实例变化时，须核对进度：异步复制的故障切换可能丢失最近的事务，而没有新消息时不会有提交，无从察觉。
-func TestConsumerActor_Heartbeat_ServerChanged(t *testing.T) {
+// 数据库可能丢失了最近的事务时，内存中的位置不再可信，一律退回数据库中的进度。没有新消息时不会有提交，因此心跳时也须核对。
+func TestConsumerActor_ProgressLost(t *testing.T) {
 	p := types.PartitionInfo{Topic: "t"}
 	mocks := newMockConsumerRepos()
 	server := func(id string, generation uint, seq int64) {
 		mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 5, AssignedPartitions: []types.PartitionInfo{p}, ServerID: id})
-		mocks.progress.setCommittedOffsets([]*consumerprogress.Progress{{Topic: "t", LastConsumedSeq: seq, GenerationID: generation, ServerID: id}})
+		mocks.progress.setCommittedOffsets([]*consumerprogress.Progress{{Topic: "t", LastConsumedSeq: seq, GenerationID: generation}})
+		mocks.progress.mu.Lock()
+		defer mocks.progress.mu.Unlock()
+		mocks.progress.serverID = id
 	}
 	server("a", 5, 100)
 	actor := NewConsumerActor(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Hour, EnableAutoCommit: true, AutoCommitInterval: time.Hour}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
@@ -1115,6 +1129,11 @@ func TestConsumerActor_Heartbeat_ServerChanged(t *testing.T) {
 	require.Eventually(t, actor.IsReady, time.Second, 5*time.Millisecond)
 	beat := func() {
 		cmd := NewHeartbeatCmd(context.Background())
+		result, err := sendCmd(actor, cmd, cmd.ResultChan())
+		require.NoError(t, errors.Join(result, err))
+	}
+	rebalance := func(partitions ...types.PartitionInfo) {
+		cmd := NewRebalanceCmd(context.Background(), 5, partitions)
 		result, err := sendCmd(actor, cmd, cmd.ResultChan())
 		require.NoError(t, errors.Join(result, err))
 	}
@@ -1129,37 +1148,100 @@ func TestConsumerActor_Heartbeat_ServerChanged(t *testing.T) {
 		defer mocks.progress.mu.Unlock()
 		return len(mocks.progress.getCommittedOffsetsCalls)
 	}
-	beat()
+	message := func(seq int64) ConsumerMessage { return ConsumerMessage{Topic: "t", Seq: seq, epoch: snapshot().Epoch} }
+
 	before := reads()
 	beat()
-	require.Equal(t, before, reads(), "数据库实例不变时不应重复读取进度")
-	message := func(seq int64) ConsumerMessage { return ConsumerMessage{Topic: "t", Seq: seq, epoch: snapshot().Epoch} }
-	actor.Acknowledge(message(110))
-	late := message(120)
-	stale := snapshot()
+	require.Equal(t, before, reads(), "实例不变时不应重复读取进度")
 
-	server("b", 6, 60) // 由之后的持有者写入，不是回退
+	actor.Acknowledge(message(110)) // 尚未写入，其处理结果可能已随切换丢失
+	late, stale := message(120), snapshot()
+	server("b", 5, 100)
 	beat()
-	require.EqualValues(t, 110, snapshot().Offsets[p])
-	server("a", 5, 100)
-	beat()
-	require.EqualValues(t, 110, snapshot().Offsets[p])
-
-	server("b", 5, 60)
-	beat()
-	require.EqualValues(t, 60, snapshot().Offsets[p])
+	require.EqualValues(t, 100, snapshot().Offsets[p])
 	actor.Acknowledge(late)
-	require.EqualValues(t, 60, snapshot().Offsets[p], "切换之前投递的消息不能再确认")
-	cmd := NewPollSnapshotCmd(context.Background(), map[types.PartitionInfo]int64{p: 100}, stale.Epoch)
+	require.EqualValues(t, 100, snapshot().Offsets[p], "切换之前投递的消息不能再确认")
+	cmd := NewPollSnapshotCmd(context.Background(), map[types.PartitionInfo]int64{p: 110}, stale.Epoch)
 	snap, err := sendCmd(actor, cmd, cmd.ResultChan())
 	require.NoError(t, err)
-	require.EqualValues(t, 60, snap.Offsets[p], "切换之前读到的进度不能再使用")
+	require.EqualValues(t, 100, snap.Offsets[p], "切换之前读到的进度不能再使用")
 	require.NoError(t, actor.CommitSync(context.Background()))
 	mocks.progress.mu.Lock()
 	require.Empty(t, mocks.progress.batchCommitCalls)
 	mocks.progress.mu.Unlock()
-	actor.Acknowledge(message(70), ConsumerMessage{Topic: "t", Seq: 80, epoch: late.epoch})
-	require.EqualValues(t, 70, snapshot().Offsets[p])
+	actor.Acknowledge(message(130), ConsumerMessage{Topic: "t", Seq: 140, epoch: late.epoch})
+	require.EqualValues(t, 130, snapshot().Offsets[p])
+
+	server("c", 5, 100) // 由提交发现，即使数据库中的进度没有变小
+	require.ErrorIs(t, actor.CommitSync(context.Background()), consumerprogress.ErrLost)
+	require.EqualValues(t, 100, snapshot().Offsets[p])
+	require.NoError(t, actor.CommitSync(context.Background()))
+
+	// 同一实例上进度变小，如崩溃后丢失了最近的事务
+	epoch := snapshot().Epoch
+	server("c", 5, 50)
+	rebalance(p)
+	require.Equal(t, epoch+1, snapshot().Epoch)
+
+	// 没有分区时不核对，但之后分到分区时须能发现
+	rebalance()
+	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 5, ServerID: "d"})
+	before = reads()
+	beat()
+	beat()
+	require.LessOrEqual(t, reads(), before)
+	server("d", 5, 50)
+	beat()
+	epoch = snapshot().Epoch
+	actor.Stop()
+	require.Equal(t, epoch, actor.lostEpoch)
+}
+
+// 其他实例持有过的分区，此前投递的消息可能已由它处理，不能再提交；不影响其他分区。
+func TestConsumerActor_PartitionTaken(t *testing.T) {
+	p, q := types.PartitionInfo{Topic: "t"}, types.PartitionInfo{Topic: "t", Partition: 1}
+	mocks := newMockConsumerRepos()
+	actor := NewConsumerActor(ConsumerConfig{GroupID: "g"}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+	assign := func(generation, writtenBy uint, partitions ...types.PartitionInfo) {
+		mocks.progress.setCommittedOffsets([]*consumerprogress.Progress{
+			{Topic: "t", LastConsumedSeq: 20, GenerationID: writtenBy},
+			{Topic: "t", Partition: 1, LastConsumedSeq: 20, GenerationID: 1},
+		})
+		require.NoError(t, actor.clearAndFetchOffsetsForNewAssignment(context.Background(), generation, partitions))
+	}
+	delivered := func() acked { return acked{{p, actor.epoch}: 30, {q, actor.epoch}: 30} }
+	check := func(offsets acked, valid bool) {
+		t.Helper()
+		pending := actor.handlePrepareCommit(true, offsets)
+		if !valid {
+			require.ErrorIs(t, pending.Rejected, errOutdated)
+			seqs, _ := actor.valid(offsets)
+			require.Equal(t, map[types.PartitionInfo]int64{q: 30}, seqs)
+			return
+		}
+		require.NoError(t, pending.Rejected)
+		require.Len(t, pending.Offsets, 2)
+	}
+
+	assign(5, 1, p, q)
+	first := delivered()
+	check(first, true)
+	assign(6, 5, p, q) // 一直持有
+	check(first, true)
+	require.EqualValues(t, 5, actor.known(map[types.PartitionInfo]int64{p: 0})[p].OwnedSince)
+
+	assign(7, 5, q) // 移走后又回来
+	require.ErrorIs(t, actor.handlePrepareCommit(true, first).Rejected, errPartitionRevoked)
+	assign(8, 5, p, q)
+	check(first, false)
+	second := delivered()
+	check(second, true)
+
+	assign(10, 9, p, q) // 其间曾移走，而本实例没有察觉
+	check(second, false)
+	check(delivered(), true)
+	require.EqualValues(t, 10, actor.known(map[types.PartitionInfo]int64{p: 0})[p].OwnedSince)
+	require.EqualValues(t, 5, actor.known(map[types.PartitionInfo]int64{q: 0})[q].OwnedSince)
 }
 
 // 数据库只是偶尔很慢时，前面的写入失败不得使其他排队的提交也失败。
@@ -1186,7 +1268,7 @@ func TestConsumerActor_Commit_QueuedAfterSlowFailures(t *testing.T) {
 	defer actor.Stop()
 	var failed atomic.Int32
 	commit := func(p uint) {
-		if actor.commitOffsets(context.Background(), acked{seqs: map[types.PartitionInfo]int64{{Topic: "t", Partition: p}: 1}}) != nil {
+		if actor.commitOffsets(context.Background(), ackedOf([]ConsumerMessage{{Topic: "t", Partition: p, Seq: 1}})) != nil {
 			failed.Add(1)
 		}
 	}
@@ -2004,7 +2086,7 @@ func TestConsumerActor_Poll_CloseWhileConfirming(t *testing.T) {
 		mocks := newMockConsumerRepos()
 		actor := startReadyActorWithWaiter(t, mocks, NewFakeClock(time.Now()), newBlockingWaiter())
 		p := types.PartitionInfo{Topic: "test-topic", Partition: 0}
-		cmd := NewPrepareCommitCmd(context.Background(), true, acked{seqs: map[types.PartitionInfo]int64{p: 5}})
+		cmd := NewPrepareCommitCmd(context.Background(), true, ackedOf([]ConsumerMessage{{Topic: p.Topic, Partition: p.Partition, Seq: 5}}))
 		_, err := sendCmd(actor, cmd, cmd.ResultChan())
 		require.NoError(t, err)
 
@@ -2912,4 +2994,54 @@ func TestConsumerActor_InitialPositionRegisteredByOther(t *testing.T) {
 	snap, err := actor.pollSnapshot(context.Background())
 	require.NoError(t, err)
 	assert.EqualValues(t, 100, snap.Offsets[partition])
+}
+
+// 忘记启动协调器或忘记订阅时，消费者一直收不到消息，须有提示。
+func TestConsumer_WarnWhenIdle(t *testing.T) {
+	logs := new(syncBuffer)
+	logger.SetLogger(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer logger.SetLogger(nil)
+	mocks := newMockConsumerRepos()
+	clock := NewFakeClock(time.Now())
+	c, err := NewConsumer(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Second},
+		WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), WithConsumerClock(clock))
+	require.NoError(t, err)
+	defer c.Close()
+	go func() {
+		_ = c.PollLoopTimeout(context.Background(), func(*Consumer, int64) time.Duration { return 0 }, func([]ConsumerMessage) {})
+	}()
+	require.Eventually(t, func() bool { return strings.Contains(logs.String(), "SubscribeTopics") }, 5*time.Second, 10*time.Millisecond)
+
+	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{})
+	c.SubscribeTopics("t")
+	beat := func() {
+		cmd := NewHeartbeatCmd(context.Background())
+		result, err := sendCmd(c.actor, cmd, cmd.ResultChan())
+		require.NoError(t, errors.Join(err, result))
+	}
+	beat()
+	clock.Advance(unassignedWarnAfter - time.Second)
+	beat()
+	require.NotContains(t, logs.String(), "Coordinator")
+	clock.Advance(time.Second)
+	beat()
+	beat()
+	require.Equal(t, 1, strings.Count(logs.String(), "Coordinator"))
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

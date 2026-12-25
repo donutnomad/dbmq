@@ -64,6 +64,7 @@ func (c *Consumer) PollLoopTimeout(ctx context.Context, fn func(c *Consumer, las
 	var lastMessageCount int64 = 0
 	var pollImmediately bool
 	var consecutiveFetchFailures int
+	var warned bool
 	for {
 		select {
 		case <-ctx.Done():
@@ -72,7 +73,11 @@ func (c *Consumer) PollLoopTimeout(ctx context.Context, fn func(c *Consumer, las
 			return context.Canceled
 		case <-timeA.C:
 		}
-		if !c.actor.isReady(ctx) {
+		if current := c.actor.getState(ctx); !current.ready() {
+			if current.State == StateUninitialized && !warned {
+				warned = true
+				c.logger().Warn("尚未调用 SubscribeTopics，不会收到消息", "group-id", c.config.GroupID, "consumer-id", c.ID())
+			}
 			c.logger().Debug(fmt.Sprintf("[CONSUMER-%s] PollLoop: not ready", c.config.GroupID))
 			timeA.Reset(1 * time.Second)
 			continue

@@ -296,13 +296,11 @@ func (a *dbmqAPI) GetConsumerGroupExtended(ctx context.Context, groupId string) 
 	}
 
 	return ConsumerGroupExtendedResp{
-		Members:            enhancedMembers,
-		PartitionLags:      enhancedLags,
-		GenerationID:       extended.GenerationID,
-		LastActivity:       extended.UpdatedAt.Format(time.RFC3339),
-		Coordinator:        "coordinator",
-		CommitMode:         "manual",
-		AssignmentStrategy: "range",
+		Members:       enhancedMembers,
+		PartitionLags: enhancedLags,
+		GenerationID:  extended.GenerationID,
+		LastActivity:  extended.UpdatedAt.Format(time.RFC3339),
+		Coordinator:   "coordinator",
 	}, nil
 }
 

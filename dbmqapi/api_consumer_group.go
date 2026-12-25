@@ -81,11 +81,14 @@ func buildConsumerMemberResponses(members []query.ConsumerMemberMetrics, include
 		}
 
 		result[i] = ConsumerMemberDTO{
-			MemberID:      member.ConsumerID,
-			ClientID:      member.ClientID,
-			Host:          member.Host,
-			LastHeartbeat: member.LastHeartbeat.Format(time.RFC3339),
-			Assignment:    assignment,
+			MemberID:         member.ConsumerID,
+			ClientID:         member.ClientID,
+			Host:             member.Host,
+			GenerationID:     member.GenerationID,
+			Status:           member.Status,
+			LastHeartbeat:    member.LastHeartbeat.Format(time.RFC3339),
+			SubscribedTopics: member.SubscribedTopics,
+			Assignment:       assignment,
 		}
 	}
 	return result

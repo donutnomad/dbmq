@@ -240,13 +240,11 @@ type ConsumerResp struct {
 
 // ConsumerGroupExtendedResp 消费组扩展响应
 type ConsumerGroupExtendedResp struct {
-	Members            []ConsumerMemberDTO `json:"members"`
-	PartitionLags      []PartitionLagExt   `json:"partitionLags"`
-	GenerationID       int                 `json:"generationId"`
-	LastActivity       string              `json:"lastActivity"`
-	Coordinator        string              `json:"coordinator"`
-	CommitMode         string              `json:"commitMode"`
-	AssignmentStrategy string              `json:"assignmentStrategy"`
+	Members       []ConsumerMemberDTO `json:"members"`
+	PartitionLags []PartitionLagExt   `json:"partitionLags"`
+	GenerationID  int                 `json:"generationId"`
+	LastActivity  string              `json:"lastActivity"`
+	Coordinator   string              `json:"coordinator"`
 }
 
 // PartitionLagExt 分区延迟扩展信息

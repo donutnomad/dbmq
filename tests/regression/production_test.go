@@ -321,7 +321,7 @@ func TestTopics_CaseSensitiveDatabase(t *testing.T) {
 	upper, lower := types.PartitionInfo{Topic: "Orders"}, types.PartitionInfo{Topic: "orders"}
 	progress := consumerprogressrepo.New(db)
 	require.NoError(t, progress.BatchCommitOffsets(bg, "g", 1, map[types.PartitionInfo]int64{upper: 10, lower: 20}))
-	got, err := progress.GetCommittedOffsets(bg, "g", []types.PartitionInfo{upper, lower})
+	got, _, err := progress.GetCommittedOffsets(bg, "g", []types.PartitionInfo{upper, lower})
 	require.NoError(t, err)
 	assert.Equal(t, map[string]int64{"Orders": 10, "orders": 20}, lo.SliceToMap(got, func(p *consumerprogress.Progress) (string, int64) { return p.Topic, p.LastConsumedSeq }))
 
