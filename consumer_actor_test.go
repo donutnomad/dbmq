@@ -1212,7 +1212,7 @@ func TestConsumerActor_RejectedCommit(t *testing.T) {
 		require.NoError(t, actor.clearAndFetchOffsetsForNewAssignment(context.Background(), generation, partitions))
 	}
 	deliver := func() *delivery { return &delivery{id: rand.Int64(), epoch: actor.epoch} }
-	rejected := func(offsets acked) error { return actor.handlePrepareCommit(true, offsets).Rejected }
+	rejected := func(offsets acked) error { return actor.handlePrepareCommit(prepare(true, offsets)).Rejected }
 	assign(5, q, r)
 	dp, dq, dr := deliver(), deliver(), deliver()
 	require.NoError(t, rejected(acked{{q, dq}: 5}))
@@ -1241,22 +1241,54 @@ func TestConsumerActor_RejectedCommit(t *testing.T) {
 	require.ErrorIs(t, rejected(acked{{r, dr}: 20}), errOutdated, "曾移走")
 }
 
+// 分区已移走而无法得知新的分配时（如心跳写不进去），被拒绝的消息不得立即重新投递，否则会不停地处理、被拒绝
+func TestConsumerActor_StaleCommitThrottled(t *testing.T) {
+	p := types.PartitionInfo{Topic: "t"}
+	for name, unreachable := range map[string]bool{"无法得知": true, "已得知": false} {
+		t.Run(name, func(t *testing.T) {
+			mocks := newMockConsumerRepos()
+			actor := NewConsumerActor(ConsumerConfig{GroupID: "g"}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+			require.NoError(t, actor.stateMachine.Transition(StateJoining))
+			actor.topics = []string{"t"}
+			mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 5, AssignedPartitions: []types.PartitionInfo{p}})
+			require.NoError(t, actor.handleHeartbeat(context.Background()))
+			require.True(t, actor.stateMachine.Is(StateReady))
+			d := &delivery{id: 1, epoch: actor.epoch}
+			actor.delivered[p] = deliveredState{maxSeq: 10, last: d}
+			offsets := acked{{p, d}: 10}
+			pending := actor.handlePrepareCommit(prepare(true, offsets))
+			require.NoError(t, pending.Rejected)
+
+			mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 6, AssignedPartitions: []types.PartitionInfo{p}})
+			if unreachable {
+				mocks.heartbeat.upsertErr = errors.New("心跳写入失败")
+			}
+			cmd := NewCommitFailedCmd(context.Background(), pending, offsets)
+			cmd.Stale = true
+			_ = actor.handleCommitFailed(context.Background(), cmd)
+			require.ErrorIs(t, actor.handlePrepareCommit(prepare(true, offsets)).Rejected, errOutdated)
+			_, waiting := actor.uncommitted(actor.handlePollSnapshot(nil, 0), p)
+			require.Equal(t, unreachable, waiting)
+		})
+	}
+}
+
 // 同一次投递中较早的消息较晚处理完，此时进度已由它自己写入，必须接受，否则业务会丢失；已由其他投递写入的则须由数据库判断。
 func TestConsumerActor_LateCommitInTx(t *testing.T) {
 	p := types.PartitionInfo{Topic: "t"}
 	for name, advance := range map[string]func(*ConsumerActor, *delivery, int64){
 		"事务中提交": func(actor *ConsumerActor, d *delivery, seq int64) {
-			require.Contains(t, actor.handlePrepareCommit(true, acked{{p, d}: seq}).Offsets, p)
+			require.Contains(t, actor.handlePrepareCommit(prepare(true, acked{{p, d}: seq})).Offsets, p)
 			actor.handlePollSnapshot([]*consumerprogress.Progress{{Topic: "t", LastConsumedSeq: seq, LastDelivery: d.id}}, actor.epoch)
 		},
 		"重新均衡时读到": func(actor *ConsumerActor, d *delivery, seq int64) {
-			require.Contains(t, actor.handlePrepareCommit(true, acked{{p, d}: seq}).Offsets, p)
+			require.Contains(t, actor.handlePrepareCommit(prepare(true, acked{{p, d}: seq})).Offsets, p)
 			actor.progressRepo.(*mockProgressRepo).setCommittedOffsets([]*consumerprogress.Progress{{Topic: "t", LastConsumedSeq: seq, LastDelivery: d.id}})
 			require.NoError(t, actor.clearAndFetchOffsetsForNewAssignment(context.Background(), actor.generationID+1, []types.PartitionInfo{p}))
 		},
 		"事务外提交": func(actor *ConsumerActor, d *delivery, seq int64) {
 			actor.handleUpdateOffsets(acked{{p, d}: seq})
-			actor.handleCommitted(actor.handlePrepareCommit(false, acked{{p, d}: seq}))
+			actor.handleCommitted(actor.handlePrepareCommit(prepare(false, acked{{p, d}: seq})))
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1271,11 +1303,11 @@ func TestConsumerActor_LateCommitInTx(t *testing.T) {
 			require.EqualValues(t, 20, actor.consumedSeqs[p])
 
 			for d, seq := range map[*delivery]int64{redelivered: 5, next: 15} {
-				pending := actor.handlePrepareCommit(true, acked{{p, d}: seq})
+				pending := actor.handlePrepareCommit(prepare(true, acked{{p, d}: seq}))
 				require.NoError(t, pending.Rejected)
 				require.Empty(t, pending.Offsets)
 			}
-			pending := actor.handlePrepareCommit(true, acked{{p, slow}: 5})
+			pending := actor.handlePrepareCommit(prepare(true, acked{{p, slow}: 5}))
 			require.NoError(t, pending.Rejected)
 			require.EqualValues(t, 5, pending.Offsets[p].seq, "须由数据库判断")
 		})
@@ -1306,7 +1338,7 @@ func TestConsumerActor_Commit_QueuedAfterSlowFailures(t *testing.T) {
 	defer actor.Stop()
 	var failed atomic.Int32
 	commit := func(p uint) {
-		if actor.commitOffsets(context.Background(), ackedOf([]ConsumerMessage{{Topic: "t", Partition: p, Seq: 1}})) != nil {
+		if actor.commitMessages(context.Background(), []ConsumerMessage{{Topic: "t", Partition: p, Seq: 1}}) != nil {
 			failed.Add(1)
 		}
 	}
@@ -3082,4 +3114,8 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+func prepare(inTx bool, offsets acked) PrepareCommitCmd {
+	return NewPrepareCommitCmd(context.Background(), inTx, offsets)
 }

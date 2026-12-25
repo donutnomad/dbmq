@@ -4,8 +4,10 @@ package regression
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -317,12 +319,11 @@ func TestCommit_InUserTransactionRedelivered(t *testing.T) {
 		return ms
 	}
 	first := pollBatch(t, c, 10)
+	second := redeliver(10)
 
-	// 先投递的事务正在提交，或者应答丢失，此时已重新投递
 	tx := db.Begin()
 	require.NoError(t, biz.record(tx, first[:5]...))
 	require.NoError(t, c.CommitMessages(context.WithValue(bg, txKey{}, tx), first[:5]...))
-	second := redeliver(10)
 	done := make(chan error, 1)
 	go func() { done <- biz.inTx(db, c, second...) }()
 	time.Sleep(200 * time.Millisecond) // 等待行锁
@@ -439,4 +440,149 @@ func TestPoll_AdvancedWithoutCommit(t *testing.T) {
 			}, 10*time.Second, 10*time.Millisecond, "分区不再前进")
 		})
 	}
+}
+
+// 攒几次 Poll 的消息，去重后在一个事务中处理并提交：其中任何一次投递的消息已由其他投递处理过，都必须报错，不能只看最后一次投递
+func TestCommit_InUserTransactionAccumulated(t *testing.T) {
+	t.Parallel()
+	accumulate := func(batches ...[]dbmq.ConsumerMessage) []dbmq.ConsumerMessage {
+		return lo.UniqBy(slices.Concat(batches...), func(m dbmq.ConsumerMessage) int64 { return m.ID })
+	}
+	t.Run("原持有者较晚提交", func(t *testing.T) {
+		t.Parallel()
+		h, ms := newHandover(t, 2, 20)
+		fresh := h.join("fresh", 500*time.Millisecond)
+		waitReady(t, fresh)
+		first := poll(t, fresh)
+		require.NotEmpty(t, first)
+		err := h.biz.inTx(h.db, h.slow, ms...)
+		h.unaware()
+		require.NoError(t, err)
+		send(t, newProducer(t, h.db), "t", 10)
+		var next []dbmq.ConsumerMessage
+		require.Eventually(t, func() bool { next = poll(t, fresh); return len(next) > 0 && next[0].Seq > first[0].Seq }, readyTimeout, 10*time.Millisecond)
+		require.Error(t, h.biz.inTx(h.db, fresh, accumulate(first, next)...))
+		h.finish(30, h.slow, fresh)
+	})
+	t.Run("同一消费者", func(t *testing.T) {
+		t.Parallel()
+		db := newDB(t)
+		createTopic(t, db, "t", 1, nil)
+		biz := newLedger(t, db)
+		startCoordinator(t, db)
+		c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+		waitReady(t, c)
+		p := newProducer(t, db)
+		send(t, p, "t", 10)
+		first, second := pollBatch(t, c, 10), pollBatch(t, c, 10)
+		require.NoError(t, biz.inTx(db, c, second...))
+		send(t, p, "t", 10)
+		require.Error(t, biz.inTx(db, c, accumulate(first, pollBatch(t, c, 10))...), "first 已由另一次投递处理")
+
+		// 没有被处理过的可以一起提交
+		third := pollBatch(t, c, 10)
+		require.NoError(t, biz.inTx(db, c, third[:5]...))
+		require.NoError(t, biz.inTx(db, c, accumulate(third[5:], pollBatch(t, c, 5))...))
+		(&handover{t: t, db: db, biz: biz}).finish(20, c)
+	})
+}
+
+// 一次 Poll 的消息分几个事务处理，前一个没有生效时，后一个必须报错，否则前面的消息会被越过、永久丢失；重新提交前一批则可以成功
+func TestCommit_InUserTransactionAfterFailure(t *testing.T) {
+	t.Parallel()
+	errBiz := errors.New("业务失败")
+	for name, fail := range map[string]func(db *gorm.DB, biz ledger, c *dbmq.Consumer, ms []dbmq.ConsumerMessage) error{
+		"提交进度时 ctx 到期": func(db *gorm.DB, biz ledger, c *dbmq.Consumer, ms []dbmq.ConsumerMessage) error {
+			return db.Transaction(func(tx *gorm.DB) error {
+				ctx, cancel := context.WithCancel(context.WithValue(bg, txKey{}, tx))
+				cancel()
+				return c.CommitMessages(ctx, ms...)
+			})
+		},
+		"锁等待超时": func(db *gorm.DB, biz ledger, c *dbmq.Consumer, ms []dbmq.ConsumerMessage) error {
+			other := db.Begin()
+			defer other.Rollback()
+			if err := other.Exec("UPDATE mq_consumer_group_progress SET metadata = 'x'").Error; err != nil {
+				return nil
+			}
+			return db.Transaction(func(tx *gorm.DB) error {
+				tx.Exec("SET SESSION innodb_lock_wait_timeout = 1")
+				defer tx.Exec("SET SESSION innodb_lock_wait_timeout = DEFAULT")
+				return c.CommitMessages(context.WithValue(bg, txKey{}, tx), ms...)
+			})
+		},
+		"提交进度后业务失败": func(db *gorm.DB, biz ledger, c *dbmq.Consumer, ms []dbmq.ConsumerMessage) error {
+			return db.Transaction(func(tx *gorm.DB) error {
+				if err := c.CommitMessages(context.WithValue(bg, txKey{}, tx), ms...); err != nil {
+					return nil
+				}
+				return errBiz
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", 1, nil)
+			biz := newLedger(t, db)
+			startCoordinator(t, db)
+			c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+			waitReady(t, c)
+			p := newProducer(t, db)
+			send(t, p, "t", 10)
+			ms := pollBatch(t, c, 10)
+			require.Error(t, fail(db, biz, c, ms[:5]))
+			require.NoError(t, biz.inTx(db, c, ms[:5]...), "没有生效的一批可以重新提交")
+			require.NoError(t, biz.inTx(db, c, ms[5:]...))
+
+			send(t, p, "t", 10)
+			ms = pollBatch(t, c, 10)
+			require.Error(t, fail(db, biz, c, ms[:5]))
+			require.Error(t, biz.inTx(db, c, ms[5:]...), "会越过前面的 5 条")
+			(&handover{t: t, db: db, biz: biz}).finish(20, c)
+		})
+	}
+}
+
+// 一个事务中多次 Poll 并提交进度：事务结束之前不得再次投递其中的消息，否则提交会因消息已处理过而报错，每个事务都回滚
+func TestPoll_NotRedeliveredDuringTransaction(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	biz := newLedger(t, db)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+	waitReady(t, c)
+	p := newProducer(t, db)
+	total := 0
+	for range 5 {
+		require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+			ctx := context.WithValue(bg, txKey{}, tx)
+			for range 6 {
+				send(t, p, "t", 2)
+				total += 2
+				ms, err := c.Poll(ctx, pollWait)
+				require.NoError(t, err)
+				if err := biz.record(tx, ms...); err != nil {
+					return err
+				}
+				if err := c.CommitMessages(ctx, ms...); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+	}
+	h := &handover{t: t, db: db, biz: biz}
+	h.finish(int64(total), c)
+
+	// 事务回滚后重新投递
+	send(t, p, "t", 5)
+	ms := pollBatch(t, c, 5)
+	tx := db.Begin()
+	require.NoError(t, c.CommitMessages(context.WithValue(bg, txKey{}, tx), ms...))
+	require.Empty(t, poll(t, c))
+	require.Empty(t, poll(t, c))
+	require.NoError(t, tx.Rollback().Error)
+	h.finish(int64(total)+5, c)
 }

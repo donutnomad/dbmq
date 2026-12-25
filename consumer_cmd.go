@@ -2,11 +2,11 @@ package dbmq
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
 	"github.com/donutnomad/dbmq/internal/types"
-	"github.com/samber/lo"
 )
 
 // Command 表示发送给 Consumer Actor 的命令
@@ -47,14 +47,16 @@ type PollSnapshotResult struct {
 	Offsets      map[types.PartitionInfo]int64
 
 	// 在使用方的事务中提交、尚不知该事务是否回滚的位置，及最近一次提交的时间
-	Unconfirmed   map[types.PartitionInfo]int64
+	Unconfirmed   map[types.PartitionInfo]unconfirmed
 	UnconfirmedAt time.Time
 
 	Epoch      int64                         // 见 ConsumerActor.epoch
 	ValidEpoch map[types.PartitionInfo]int64 // 见 ConsumerActor.validEpoch
 	ServerID   string                        // 见 ConsumerActor.serverID
 
-	Redeliver map[types.PartitionInfo]bool // 可以重新投递未提交消息的分区，由 ConsumerActor.pollSnapshot 填入
+	// 由 ConsumerActor.pollSnapshot 填入
+	Redeliver map[types.PartitionInfo]bool // 可以重新投递未提交消息的分区
+	InTx      map[types.PartitionInfo]bool // 有未提交的消息，且其中有的所在的事务尚未结束，见 unconfirmed.open
 }
 type PollSnapshotCmd struct {
 	BaseCmd[PollSnapshotResult]
@@ -133,15 +135,34 @@ func ackedOf(messages []ConsumerMessage) acked {
 	return a
 }
 
+// firstsOf 返回其中每次投递最小的 seq
+func firstsOf(messages []ConsumerMessage) acked {
+	a := make(acked)
+	for _, m := range messages {
+		k := ackedKey{m.PartitionInfo(), m.delivery}
+		if first, ok := a[k]; !ok || m.Seq < first {
+			a[k] = m.Seq
+		}
+	}
+	return a
+}
+
 func ackedPositions(positions map[types.PartitionInfo]position) acked {
-	return lo.MapEntries(positions, func(p types.PartitionInfo, pos position) (ackedKey, int64) { return ackedKey{p, pos.from}, pos.seq })
+	a := make(acked)
+	for p, pos := range positions {
+		for _, d := range pos.deliveries() {
+			a[ackedKey{p, d}] = pos.seq
+		}
+	}
+	return a
 }
 
 // PrepareCommitCmd 取出需要写入数据库的位置。写入在调用者 goroutine 中进行，见 ConsumerActor.commit
 type PrepareCommitCmd struct {
 	BaseCmd[PendingCommit]
-	InTx    bool  // 是否在使用方的事务中提交
-	Offsets acked // 要提交的位置；为 nil 时提交此前确认的全部位置
+	InTx    bool    // 是否在使用方的事务中提交
+	Tx      *sql.Tx // 使用方的事务，无法得知时为 nil
+	Offsets acked   // 要提交的位置；为 nil 时提交此前确认的全部位置
 }
 
 type PendingCommit struct {
@@ -172,6 +193,7 @@ type CommitFailedCmd struct {
 	BaseCmd[error]
 	PendingCommit
 	Rejected acked // 在使用方的事务中提交时被拒绝的位置，见 ConsumerActor.reject
+	Undone   bool  // 此前的提交已随事务回滚，见 consumerprogress.Offset.Floor
 	Lost     bool  // 进度可能已丢失，见 consumerprogress.ErrLost
 	Stale    bool  // 有分区已有新代际的进度，即已移走而本实例尚未得知
 }

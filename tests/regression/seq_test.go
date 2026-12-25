@@ -1139,6 +1139,13 @@ func TestMigration_Guards(t *testing.T) {
 		assertContinues(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, seqsOf(t, db, "t", 0))
 	})
 
+	t.Run("由较早版本的工具回滚过", func(t *testing.T) {
+		db := newLegacyDB(t, 5, 5)
+		require.NoError(t, db.Exec("ALTER TABLE mq_consumer_group_consumption_progress ADD COLUMN last_delivery BIGINT NOT NULL DEFAULT 0 AFTER generation_id").Error)
+		require.NoError(t, dbmq.NewAdminClient(db).MigrateToSeq(bg, false))
+		assertNoDDL(t, db)
+	})
+
 	t.Run("消息已清理时不回退", func(t *testing.T) {
 		db := newLegacyDB(t, 0, 5000)
 		require.NoError(t, dbmq.NewAdminClient(db).MigrateToSeq(bg, false))

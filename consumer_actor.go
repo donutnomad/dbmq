@@ -3,6 +3,7 @@ package dbmq
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -132,28 +133,73 @@ type delivery struct {
 	epoch int64 // 投递时的 ConsumerActor.epoch
 
 	voidAt atomic.Int64 // 从哪个 epoch 起不能再提交，0 表示没有，见 reject。只在主循环中写入
+	held   atomic.Bool  // 作废后仍等满 timeout 才重新投递，见 reject。只在主循环中写入
 	done   int64        // 起点之后、到此为止的进度是由它写入的，只在主循环中访问
+
+	mu       sync.Mutex
+	attempts []int64 // 在使用方的事务中提交过的位置，无论成败，见 floor
+}
+
+// attempt 登记在使用方的事务中提交过 seq
+func (d *delivery) attempt(seq int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !slices.Contains(d.attempts, seq) { // 同一批可能反复重试
+		d.attempts = append(d.attempts, seq)
+	}
+}
+
+// floor 返回 first 之前最近一次在使用方的事务中提交过的位置，没有时为 0。
+//
+// 从 first 开始提交时，数据库中的进度须不小于它：否则那次提交失败，或其事务已回滚，写入会越过那些消息，使它们不再投递。
+// 事务尚未结束的，提交会等待它的行锁，因此也能得知结果
+func (d *delivery) floor(first int64) (floor int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, seq := range d.attempts {
+		if seq < first {
+			floor = max(floor, seq)
+		}
+	}
+	return floor
 }
 
 // position 一个分区确认到的位置
 type position struct {
-	seq   int64
-	from  *delivery // 确认的是哪次投递的消息，手工构造的为 nil
-	known int64     // 已知写入数据库的位置，在写入前填入
+	seq    int64
+	from   *delivery   // 确认的是哪次投递的消息，手工构造的为 nil
+	others []*delivery // 一起确认的其他投递，不含手工构造的
+	known  int64       // 已知写入数据库的位置，在写入前填入
+	floor  int64       // 见 delivery.floor
 }
 
+// max 合并同一分区的两个位置
 func (p position) max(other position) position {
 	if other.seq > p.seq {
-		return other
+		p, other = other, p
+	}
+	p.others = slices.Clone(p.others)
+	for _, d := range other.deliveries() {
+		if d != nil && d != p.from && !slices.Contains(p.others, d) {
+			p.others = append(p.others, d)
+		}
 	}
 	return p
 }
 
+func (p position) deliveries() []*delivery { return append([]*delivery{p.from}, p.others...) }
+
 func (p position) offset() consumerprogress.Offset {
-	if p.from == nil {
-		return consumerprogress.Offset{Seq: p.seq, Known: p.known, Base: math.MaxInt64}
+	ref := func(d *delivery) consumerprogress.Delivery {
+		if d == nil {
+			return consumerprogress.Delivery{Base: math.MaxInt64}
+		}
+		return consumerprogress.Delivery{ID: d.id, Base: d.base}
 	}
-	return consumerprogress.Offset{Seq: p.seq, Known: p.known, Base: p.from.base, Delivery: p.from.id}
+	return consumerprogress.Offset{
+		Seq: p.seq, Known: p.known, Floor: p.floor, Delivery: ref(p.from),
+		Others: lo.Map(p.others, func(d *delivery, _ int) consumerprogress.Delivery { return ref(d) }),
+	}
 }
 
 func offsetsOf(positions map[types.PartitionInfo]position) map[types.PartitionInfo]consumerprogress.Offset {
@@ -163,7 +209,17 @@ func offsetsOf(positions map[types.PartitionInfo]position) map[types.PartitionIn
 // unconfirmed 在使用方的事务中提交、尚不知该事务是否回滚的位置，见 commitInTx
 type unconfirmed struct {
 	seq  int64
-	from []*delivery // 提交过的投递，只保留最近的 maxUnconfirmed 次
+	from [][]*delivery // 提交过的投递，一起提交的为一组，第一个的标识会写入进度。只保留最近的 maxUnconfirmed 组
+	txs  []*sql.Tx     // 所在的事务，同样只保留最近的
+}
+
+// open 其中是否有事务尚未结束。此时进度行被它锁住，其他事务无法提交，因此不必重新投递；
+// 在这个事务中重新投递并提交，则会因消息已处理过而被拒绝，使它总是回滚
+func (u unconfirmed) open() bool { return slices.ContainsFunc(u.txs, interfaces.TxOpen) }
+
+// appendRecent 追加后只保留最近的 maxUnconfirmed 个，不修改 s
+func appendRecent[T any](s []T, v T) []T {
+	return append(slices.Clone(s[max(0, len(s)-maxUnconfirmed+1):]), v)
 }
 
 const maxUnconfirmed = 16
@@ -363,7 +419,7 @@ func (a *ConsumerActor) handleCommand(cmd Command) {
 	case SubscribeCmd:
 		sendResult(c.Result(), a.handleSubscribe(c.Topics))
 	case PrepareCommitCmd:
-		sendResult(c.Result(), a.handlePrepareCommit(c.InTx, c.Offsets))
+		sendResult(c.Result(), a.handlePrepareCommit(c))
 	case CommittedCmd:
 		sendResult(c.Result(), a.handleCommitted(c.PendingCommit))
 	case CommitFailedCmd:
@@ -543,12 +599,16 @@ func (a *ConsumerActor) progressLost(progress []*consumerprogress.Progress, serv
 
 // handleCommitFailed 处理没有写入的提交：作废被拒绝的投递，并在需要时重新读取进度或分配
 func (a *ConsumerActor) handleCommitFailed(ctx context.Context, c CommitFailedCmd) error {
-	a.reject(c.Rejected)
+	a.reject(c.Rejected, c.Undone)
 	if c.GenerationID != a.generationID || !a.stateMachine.Is(StateReady) {
 		return nil
 	}
 	if c.Stale { // 立即得知新的分配，否则会从原来的位置重新投递已移走的分区
-		return a.handleHeartbeat(ctx)
+		err := a.handleHeartbeat(ctx)
+		if c.GenerationID == a.generationID { // 没能得知，如心跳写入失败：立即重新投递只会反复被拒绝
+			a.hold(c.Rejected)
+		}
+		return err
 	}
 	reloaded := lo.SomeBy(lo.Keys(c.Offsets), func(p types.PartitionInfo) bool { return c.Epoch < a.validEpoch[p] })
 	if !c.Lost || reloaded {
@@ -571,18 +631,29 @@ func (a *ConsumerActor) commitFailed(cmd CommitFailedCmd) {
 
 // reject 在使用方的事务中提交被拒绝后，使涉及的投递作废，其中尚未处理的消息立即重新投递。
 // 作废的不能再提交：处理在另一个 goroutine 中进行时，紧接着的下一批会越过随事务回滚的这一批。
-// 同分区此前或之后的其他投递不受影响，它们可能正在处理
-func (a *ConsumerActor) reject(offsets acked) {
+// 同分区此前或之后的其他投递不受影响，它们可能正在处理。
+//
+// held 表示仍等满 timeout 才重新投递：处理持续失败时，立即重新投递会使使用方不停地重试
+func (a *ConsumerActor) reject(offsets acked, held bool) {
 	if len(offsets) == 0 {
 		return
 	}
 	a.epoch++
 	for k := range offsets {
-		if k.delivery != nil {
-			k.voidAt.CompareAndSwap(0, a.epoch)
+		if k.delivery != nil && k.voidAt.Load() == 0 {
+			k.held.Store(held)
+			k.voidAt.Store(a.epoch)
 		}
 	}
 	a.signalProgress()
+}
+
+func (a *ConsumerActor) hold(offsets acked) {
+	for k := range offsets {
+		if k.delivery != nil {
+			k.held.Store(true)
+		}
+	}
 }
 
 // invalidate 使这些分区此前投递的消息不能再提交
@@ -604,8 +675,11 @@ func (a *ConsumerActor) outdated(p types.PartitionInfo, d *delivery) bool {
 
 // credit 记录读到的进度是由哪次投递写入的，见 delivery.done
 func (a *ConsumerActor) credit(c *consumerprogress.Progress) {
-	for _, d := range a.unconfirmed[c.PartitionInfo()].from {
-		if d.id == c.LastDelivery {
+	for _, group := range a.unconfirmed[c.PartitionInfo()].from {
+		if group[0].id != c.LastDelivery {
+			continue
+		}
+		for _, d := range group {
 			d.done = max(d.done, c.LastConsumedSeq)
 		}
 	}
@@ -646,7 +720,7 @@ func (a *ConsumerActor) handlePollSnapshot(committed []*consumerprogress.Progres
 		Assignment:   slices.Clone(a.assignment),
 		Offsets:      maps.Clone(a.consumedSeqs),
 
-		Unconfirmed:   lo.MapValues(a.unconfirmed, func(u unconfirmed, _ types.PartitionInfo) int64 { return u.seq }),
+		Unconfirmed:   maps.Clone(a.unconfirmed),
 		UnconfirmedAt: a.unconfirmedAt,
 
 		Epoch:      a.epoch,
@@ -679,13 +753,17 @@ func (a *ConsumerActor) pollSnapshot(ctx context.Context, redeliverAfter time.Du
 	if err != nil {
 		return snap, err
 	}
-	redeliver := make(map[types.PartitionInfo]bool)
+	redeliver, inTx := make(map[types.PartitionInfo]bool), make(map[types.PartitionInfo]bool)
 	for _, p := range snap.Assignment {
-		if at, ok := a.uncommitted(snap, p); ok && time.Since(at) >= redeliverAfter {
+		if at, ok := a.uncommitted(snap, p); !ok {
+			continue
+		} else if snap.Unconfirmed[p].open() {
+			inTx[p] = true
+		} else if time.Since(at) >= redeliverAfter {
 			redeliver[p] = true
 		}
 	}
-	snap.Redeliver = redeliver
+	snap.Redeliver, snap.InTx = redeliver, inTx
 	partitions := lo.Filter(snap.Assignment, func(p types.PartitionInfo, _ int) bool { return redeliver[p] || lo.HasKey(snap.Unconfirmed, p) })
 	if len(partitions) == 0 {
 		return snap, nil
@@ -707,7 +785,7 @@ func (a *ConsumerActor) pollSnapshot(ctx context.Context, redeliverAfter time.Du
 	}
 	cmd = NewPollSnapshotCmd(ctx, progress, snap.Epoch)
 	snap, err = sendCmd(a, cmd, cmd.ResultChan())
-	snap.Redeliver = redeliver
+	snap.Redeliver, snap.InTx = redeliver, inTx
 	return snap, err
 }
 
@@ -891,7 +969,7 @@ func (a *ConsumerActor) deliveredTo(snap PollSnapshotResult, p types.PartitionIn
 		return deliveredState{}, false
 	}
 	voidAt := d.last.voidAt.Load()
-	if voidAt != 0 && voidAt <= snap.Epoch { // 快照之后才作废的，留待下次快照，以便先读取进度
+	if voidAt != 0 && voidAt <= snap.Epoch && !d.last.held.Load() { // 快照之后才作废的，留待下次快照，以便先读取进度
 		return deliveredState{}, false
 	}
 	return d, true
@@ -903,11 +981,11 @@ func (a *ConsumerActor) uncommitted(snap PollSnapshotResult, p types.PartitionIn
 	return d.at, ok && d.maxSeq > snap.Offsets[p]
 }
 
-// awaitingTx 是否有分区已投递的消息全部在使用方的事务中提交，只等事务结束
+// awaitingTx 是否有分区只等使用方的事务结束：事务尚未结束，或已投递的消息全部在事务中提交
 func (a *ConsumerActor) awaitingTx(snap PollSnapshotResult) bool {
-	return lo.SomeBy(snap.Assignment, func(p types.PartitionInfo) bool {
+	return len(snap.InTx) > 0 || lo.SomeBy(snap.Assignment, func(p types.PartitionInfo) bool {
 		_, ok := a.uncommitted(snap, p)
-		return ok && snap.Unconfirmed[p] >= a.delivered[p].maxSeq
+		return ok && snap.Unconfirmed[p].seq >= a.delivered[p].maxSeq
 	})
 }
 
@@ -917,7 +995,7 @@ func (a *ConsumerActor) awaitingTx(snap PollSnapshotResult) bool {
 // 否则下一次 Poll 会赶在提交之前立即重投整批
 func (a *ConsumerActor) redeliverIn(snap PollSnapshotResult, timeout time.Duration) (left time.Duration, ok bool) {
 	for _, p := range snap.Assignment {
-		if _, uncommitted := a.uncommitted(snap, p); uncommitted {
+		if _, uncommitted := a.uncommitted(snap, p); uncommitted && !snap.InTx[p] {
 			l := timeout - (a.pollClock() - a.delivered[p].clock)
 			if !snap.Redeliver[p] { // 刚好在快照之后等满的，由下次快照先读取进度
 				l = max(l, 10*time.Millisecond)
@@ -1441,6 +1519,7 @@ var (
 	errOutdated         = errors.New("consumer progress was reloaded after these messages were delivered: they will be redelivered unless already processed by another consumer")
 	errPartitionRevoked = errors.New("partition was reassigned during rebalance: the messages will be redelivered")
 	errAdvanced         = errors.New("some of the messages were already processed by another delivery: the rest will be redelivered")
+	errUndone           = errors.New("earlier messages of the partition were not committed or were rolled back: they will be redelivered together with these messages")
 )
 
 // lockedRetryDelay 返回进度已被其他事务锁住 elapsed 时，多久之后重试
@@ -1511,14 +1590,15 @@ func (a *ConsumerActor) withKnown(offsets map[types.PartitionInfo]position) map[
 }
 
 // handlePrepareCommit 返回需要写入数据库的位置
-func (a *ConsumerActor) handlePrepareCommit(inTx bool, requested acked) PendingCommit {
+func (a *ConsumerActor) handlePrepareCommit(c PrepareCommitCmd) PendingCommit {
+	inTx, requested := c.InTx, c.Offsets
 	offsets, omitted := a.valid(requested)
 	if inTx && lo.SomeBy(lo.Keys(requested), func(k ackedKey) bool { return !slices.Contains(a.assignment, k.PartitionInfo) }) {
-		a.reject(requested)
+		a.reject(requested, false)
 		return PendingCommit{Rejected: errPartitionRevoked}
 	}
 	if inTx && omitted {
-		a.reject(requested)
+		a.reject(requested, false)
 		return PendingCommit{Rejected: errOutdated}
 	}
 	if !inTx {
@@ -1539,14 +1619,14 @@ func (a *ConsumerActor) handlePrepareCommit(inTx bool, requested acked) PendingC
 	}
 	// 使用方的事务可能回滚，因此不推进消费位置，也不能留到之后再提交，否则回滚后消息会被越过
 	if requested != nil {
-		offsets = lo.PickBy(offsets, func(p types.PartitionInfo, pos position) bool {
-			if pos.from == nil {
-				return a.acceptOffset(p, pos.seq)
+		offsets, _ = a.valid(lo.PickBy(requested, func(k ackedKey, seq int64) bool {
+			if k.delivery == nil {
+				return a.acceptOffset(k.PartitionInfo, seq)
 			}
 			// 同一次投递中较晚处理完的较早的消息：进度已由它自己写入，不会再投递，必须成功。
 			// 除此之外，即使不大于消费位置也要由数据库判断：可能已由其他投递处理过
-			return pos.seq > pos.from.done
-		})
+			return seq > k.done
+		}))
 	} else {
 		offsets = maps.Clone(a.offsetsToCommit)
 	}
@@ -1556,8 +1636,11 @@ func (a *ConsumerActor) handlePrepareCommit(inTx bool, requested acked) PendingC
 	for p, pos := range offsets {
 		u := a.unconfirmed[p]
 		u.seq = max(pos.seq, u.seq)
-		if pos.from != nil && !slices.Contains(u.from, pos.from) {
-			u.from = append(slices.Clone(u.from[max(0, len(u.from)-maxUnconfirmed+1):]), pos.from)
+		if group := pos.deliveries(); pos.from != nil && !slices.ContainsFunc(u.from, func(g []*delivery) bool { return slices.Equal(g, group) }) {
+			u.from = appendRecent(u.from, group)
+		}
+		if c.Tx != nil && !slices.Contains(u.txs, c.Tx) {
+			u.txs = appendRecent(u.txs, c.Tx)
 		}
 		a.unconfirmed[p] = u
 	}
@@ -1584,7 +1667,11 @@ func (a *ConsumerActor) handleUpdateOffsets(offsets acked) struct{} {
 		if !a.acceptOffset(partition, pos.seq) {
 			continue
 		}
-		a.offsetsToCommit[partition] = pos.max(a.offsetsToCommit[partition])
+		if a.config.EnableAutoCommit { // 只在事务之外提交，不需要核对其他投递
+			a.offsetsToCommit[partition] = pos
+		} else {
+			a.offsetsToCommit[partition] = pos.max(a.offsetsToCommit[partition])
+		}
 		if a.config.EnableAutoCommit {
 			// 自动提交模式下确认即视为已消费，拉取位置立即前进，不等待后台提交
 			a.consumedSeqs[partition] = pos.seq
@@ -1651,6 +1738,8 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 		expired := !first && (a.customWaiter && a.notifier == nil || time.Until(deadline) <= 0)
 		if expired {
 			redeliverAfter = 0
+		} else if timeout <= 0 { // 第一轮不拉取
+			redeliverAfter = math.MaxInt64
 		}
 		snap, err := a.pollSnapshot(pollCtx, redeliverAfter)
 		if err != nil {
@@ -1791,7 +1880,7 @@ func (a *ConsumerActor) Close() {
 // ctx 用于控制超时，因为提交涉及数据库操作
 func (a *ConsumerActor) CommitSync(ctx context.Context) error {
 	if a.inUserTx(ctx) {
-		return a.commitInTx(ctx, nil)
+		return a.commitInTx(ctx, nil, nil)
 	}
 	return a.commitAcknowledged(ctx)
 }
@@ -1910,10 +1999,19 @@ func (a *ConsumerActor) tryCommit(ctx context.Context, offsets acked, count int6
 	return retryAt, nil
 }
 
-// commitOffsets 确认 offsets 并提交
-func (a *ConsumerActor) commitOffsets(ctx context.Context, offsets acked) error {
+// commitMessages 确认 messages 并提交
+func (a *ConsumerActor) commitMessages(ctx context.Context, messages []ConsumerMessage) error {
+	offsets := ackedOf(messages)
 	if a.inUserTx(ctx) {
-		return a.commitInTx(ctx, offsets)
+		floors := make(map[types.PartitionInfo]int64)
+		for k, first := range firstsOf(messages) {
+			if k.delivery != nil {
+				floors[k.PartitionInfo] = max(floors[k.PartitionInfo], k.floor(first))
+				// 无论成败都登记。须在返回前、写入后：并行提交同一次投递的多批时，否则较晚的一批可能先执行，误以为较早的已回滚
+				defer k.attempt(offsets[k])
+			}
+		}
+		return a.commitInTx(ctx, offsets, floors)
 	}
 	cmd := NewUpdateOffsetsCmd(ctx, offsets)
 	if _, err := sendCmd(a, cmd, cmd.ResultChan()); err != nil {
@@ -1927,15 +2025,16 @@ func (a *ConsumerActor) inUserTx(ctx context.Context) bool {
 	return a.config.DB != nil && interfaces.InTransaction(a.config.DB.WithContext(ctx))
 }
 
-// commitInTx 在使用方的事务中提交；offsets 为 nil 时提交此前确认的全部位置。
+// commitInTx 在使用方的事务中提交；offsets 为 nil 时提交此前确认的全部位置。floors 见 delivery.floor。
 // 事务结束后，由 pollSnapshot 根据数据库中的进度推进消费位置
-func (a *ConsumerActor) commitInTx(ctx context.Context, offsets acked) error {
+func (a *ConsumerActor) commitInTx(ctx context.Context, offsets acked, floors map[types.PartitionInfo]int64) error {
 	cmdCtx := ctx
 	if offsets == nil {
 		// ctx 已到期也须送达，否则已确认的位置会留到之后再提交，而使用方会因此回滚事务，消息会被越过
 		cmdCtx = context.WithoutCancel(ctx)
 	}
 	cmd := NewPrepareCommitCmd(cmdCtx, true, offsets)
+	cmd.Tx = interfaces.SQLTx(a.config.DB.WithContext(ctx))
 	pending, err := sendCmd(a, cmd, cmd.ResultChan())
 	if err != nil {
 		return err
@@ -1944,6 +2043,10 @@ func (a *ConsumerActor) commitInTx(ctx context.Context, offsets acked) error {
 	if pending.Rejected != nil {
 		return pending.Rejected
 	}
+	pending.Offsets = lo.MapValues(pending.Offsets, func(pos position, p types.PartitionInfo) position {
+		pos.floor = floors[p]
+		return pos
+	})
 	skipped, err := a.progressRepo.Commit(ctx, a.config.GroupID, pending.GenerationID, pending.ServerID, offsetsOf(pending.Offsets), true)
 	if offsets == nil {
 		offsets = ackedPositions(pending.Offsets)
@@ -1960,6 +2063,9 @@ func (a *ConsumerActor) commitInTx(ctx context.Context, offsets acked) error {
 		err = errPartitionRevoked
 	case len(skipped.Advanced) > 0:
 		err = errAdvanced
+	case len(skipped.Undone) > 0:
+		failed.Undone = true
+		err = errUndone
 	default:
 		return nil
 	}

@@ -168,7 +168,9 @@ func (c *Consumer) CommitMessage(ctx context.Context, msg ConsumerMessage) error
 	return c.CommitMessages(ctx, msg)
 }
 
-// CommitMessages 确认并提交一批消息，以及各分区在它们之前的消息
+// CommitMessages 确认并提交一批消息，以及各分区在它们之前的消息，可以包含多次 Poll 返回的。
+// 同一分区的消息应按顺序提交：较晚的提交后，较早的即使处理失败也不会再投递，因此处理失败后不要继续提交同分区其后的消息
+//
 // 分区已在重新均衡中移走时忽略并返回 nil：其消息会由新的持有者再次处理
 // 所在的数据库实例变化（主库切换）或进度回退后的首次提交返回错误：最近的事务可能已丢失，尚未写入进度的消息会重新投递；
 // 在重新投递之前再次提交这些消息，则忽略并返回 nil
@@ -176,7 +178,9 @@ func (c *Consumer) CommitMessage(ctx context.Context, msg ConsumerMessage) error
 // 其他情况下，返回 nil 表示这批消息的进度已写入。此前由 Acknowledge 确认的通常会一并写入，但不保证，需要时调用 CommitSync
 //
 // ctx 用于控制超时。ConsumerConfig.DB 按 ctx 返回事务时，进度随该事务提交；事务回滚后，消息会重新投递。
-// 此时，上述忽略的情况，以及其中有消息已由其他投递处理的（重新均衡，或处理过慢而重新投递），都返回错误，应回滚该事务，否则业务会重复执行。
+// 事务结束之前，这些分区不再投递任何消息，因此不要在事务中等待 Poll 凑满一定数量的消息。
+// 此时，上述忽略的情况，其中有消息已由其他投递处理的（重新均衡，或处理过慢而重新投递），以及同分区较早的一批提交后没有生效的（如事务已回滚），
+// 都返回错误，应回滚该事务，否则业务会重复执行或遗漏。
 // 不要重试同一批，应继续 Poll：同一次 Poll 返回的、这批消息所在分区的消息不能再提交，其中尚未处理的会立即重新投递
 // 在事务中应使用本方法或 CommitMessage，不要用 Acknowledge 加 CommitSync：
 // 自动提交模式下，消息确认后不会再次投递；手动提交模式下，若确认后没有调用 CommitSync 就回滚，消息仍会随之后的提交被越过
@@ -190,7 +194,7 @@ func (c *Consumer) CommitMessages(ctx context.Context, messages ...ConsumerMessa
 	if len(messages) == 0 {
 		return nil
 	}
-	return c.actor.commitOffsets(ctx, ackedOf(messages))
+	return c.actor.commitMessages(ctx, messages)
 }
 
 func (c *Consumer) logger() *slog.Logger {

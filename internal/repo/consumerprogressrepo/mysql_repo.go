@@ -115,7 +115,7 @@ func (r *mysqlRepo) commitMissing(ctx context.Context, groupID string, generatio
 		" `updated_at` = IF(VALUES(`generation_id`) >= `generation_id`, VALUES(`updated_at`), `updated_at`)," +
 		" `generation_id` = GREATEST(VALUES(`generation_id`), `generation_id`)"
 	return r.upsert(ctx, "`group_id`, `topic`, `partition`, `last_consumed_seq`, `last_delivery`, `generation_id`, `updated_at`", updates, sortedPartitions(offsets), func(p types.PartitionInfo) []any {
-		return []any{groupID, p.Topic, p.Partition, offsets[p].Seq, offsets[p].Delivery, generationID, now}
+		return []any{groupID, p.Topic, p.Partition, offsets[p].Seq, offsets[p].ID, generationID, now}
 	})
 }
 
@@ -126,23 +126,28 @@ func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uin
 	if wait {
 		lock = " FOR UPDATE)"
 	}
-	const untouched = "(`last_consumed_seq` <= ? OR `last_delivery` = ?)" // 没有被其他投递处理过，见 consumerprogress.Offset
+	const untouched = "(`last_consumed_seq` <= ? OR `last_delivery` = ?)" // 见 consumerprogress.Delivery.Untouched
 	skipped := consumerprogress.Skipped{
-		Locked: make(map[types.PartitionInfo]bool), Stale: make(map[types.PartitionInfo]bool), Advanced: make(map[types.PartitionInfo]bool),
+		Locked: make(map[types.PartitionInfo]bool), Stale: make(map[types.PartitionInfo]bool),
+		Advanced: make(map[types.PartitionInfo]bool), Undone: make(map[types.PartitionInfo]bool),
 	}
 	missing := make(map[types.PartitionInfo]consumerprogress.Offset)
 	for chunk := range slices.Chunk(sortedPartitions(offsets), commitChunkSize) {
 		selects := make([]string, len(chunk))
 		args := make([]any, 0, len(chunk)*11+3)
 		for i, p := range chunk {
-			// 不在事务中时照常写入，但清除标识：否则之后在事务中提交时，会把其他投递处理过的当作自己的
+			// 不在事务中时照常写入，但清除标识：否则之后在事务中提交时，会把其他投递处理过的当作自己的。
+			// 没有推进进度的不改变标识：否则同一次投递中较早的消息较晚提交时会被拒绝，却不会再投递
 			o := offsets[p]
-			selects[i] = "(SELECT `group_id`, `topic`, `partition`, GREATEST(`last_consumed_seq`, ?) AS `seq`, IF(" + untouched + ", ?, 0) AS `delivery` FROM " + table +
+			selects[i] = "(SELECT `group_id`, `topic`, `partition`, GREATEST(`last_consumed_seq`, ?) AS `seq`," +
+				" IF(? > `last_consumed_seq`, IF(" + untouched + ", ?, 0), `last_delivery`) AS `delivery` FROM " + table +
 				" WHERE `group_id` = ? AND `topic` = ? AND `partition` = ? AND `generation_id` <= ? AND `last_consumed_seq` >= ?"
-			args = append(args, o.Seq, o.Base, o.Delivery, o.Delivery, groupID, p.Topic, p.Partition, generationID, o.Known)
+			args = append(args, o.Seq, o.Seq, o.Base, o.ID, o.ID, groupID, p.Topic, p.Partition, generationID, lowest(o, wait))
 			if wait {
-				selects[i] += " AND " + untouched
-				args = append(args, o.Base, o.Delivery)
+				for _, d := range append([]consumerprogress.Delivery{o.Delivery}, o.Others...) {
+					selects[i] += " AND " + untouched
+					args = append(args, d.Base, d.ID)
+				}
 			}
 			selects[i] += lock
 		}
@@ -179,14 +184,38 @@ func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uin
 				skipped.Stale[p] = true
 			case c.LastConsumedSeq < o.Known:
 				return skipped, fmt.Errorf("%w: progress of %s-%d went back from %d to %d", consumerprogress.ErrLost, p.Topic, p.Partition, o.Known, c.LastConsumedSeq)
-			case wait && c.LastConsumedSeq > o.Base && c.LastDelivery != o.Delivery:
+			case wait && !(o.Untouched(c) && lo.EveryBy(o.Others, func(d consumerprogress.Delivery) bool { return d.Untouched(c) })):
 				skipped.Advanced[p] = true
+			case c.LastConsumedSeq < lowest(o, wait):
+				skipped.Undone[p] = true
 			case c.LastConsumedSeq < o.Seq:
 				skipped.Locked[p] = true
 			}
 		}
 	}
-	return skipped, r.commitMissing(ctx, groupID, generationID, missing)
+	if !wait || len(missing) == 0 {
+		return skipped, r.commitMissing(ctx, groupID, generationID, missing)
+	}
+	// 其他事务可能刚刚插入了这些行，因此先补上行，再同样核对
+	err := r.upsert(ctx, "`group_id`, `topic`, `partition`, `last_consumed_seq`, `last_delivery`, `generation_id`, `updated_at`", "`group_id` = `group_id`", sortedPartitions(missing), func(p types.PartitionInfo) []any {
+		return []any{groupID, p.Topic, p.Partition, lowest(missing[p], wait), missing[p].ID, generationID, time.Now()}
+	})
+	if err != nil {
+		return skipped, err
+	}
+	again, err := r.Commit(ctx, groupID, generationID, serverID, missing, wait)
+	maps.Copy(skipped.Stale, again.Stale)
+	maps.Copy(skipped.Advanced, again.Advanced)
+	maps.Copy(skipped.Undone, again.Undone)
+	return skipped, err
+}
+
+// lowest 数据库中的位置小于它时不能写入
+func lowest(o consumerprogress.Offset, wait bool) int64 {
+	if wait && o.Floor > 0 {
+		return max(o.Known, o.Floor)
+	}
+	return o.Known
 }
 
 const commitChunkSize = 500 // 单条语句读写的分区数

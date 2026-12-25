@@ -15,6 +15,7 @@ import (
 
 	"github.com/donutnomad/dbmq"
 	"github.com/donutnomad/dbmq/internal/repo/consumergrouprepo"
+	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/types"
 	"github.com/stretchr/testify/assert"
@@ -129,6 +130,31 @@ func TestInitDB_NoDDLWhenComplete(t *testing.T) {
 		assert.Equal(t, columns(initialized), columns(db))
 		assert.Equal(t, indexes(t, initialized, "mq_consumer_heartbeats"), indexes(t, db, "mq_consumer_heartbeats"))
 	})
+}
+
+// 服务运行时升级表结构，而有业务事务提交过进度、长时间没有结束：初始化须尽快放弃，否则排在它后面的所有提交都会一直等待
+func TestInitDB_BlockedByTransaction(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	repo := consumerprogressrepo.New(db)
+	commit := func(group string) error {
+		ctx, cancel := context.WithTimeout(bg, 10*time.Second)
+		defer cancel()
+		return repo.BatchCommitOffsets(ctx, group, 1, map[types.PartitionInfo]int64{{Topic: "t"}: 1})
+	}
+	require.NoError(t, commit("g"))
+	require.NoError(t, commit("other"))
+	require.NoError(t, db.Exec("ALTER TABLE mq_consumer_group_progress DROP COLUMN metadata").Error)
+	tx := db.Begin()
+	defer tx.Rollback()
+	require.NoError(t, tx.Exec("UPDATE mq_consumer_group_progress SET last_consumed_seq = 2 WHERE group_id = 'g' AND topic = 't' AND `partition` = 0").Error)
+	done := make(chan error, 1)
+	go func() { done <- dbmq.NewAdminClient(db).InitDB() }()
+	time.Sleep(time.Second)
+	require.NoError(t, commit("other"))
+	require.ErrorContains(t, <-done, "未结束的事务")
+	require.NoError(t, tx.Rollback().Error)
+	require.NoError(t, dbmq.NewAdminClient(db).InitDB())
 }
 
 func assertNoDDL(t *testing.T, db *gorm.DB) {

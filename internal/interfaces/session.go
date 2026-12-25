@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -89,6 +90,18 @@ type noPool struct{ gorm.ConnPool }
 func InTransaction(db *gorm.DB) bool {
 	_, ok := db.Statement.ConnPool.(gorm.TxCommitter)
 	return ok
+}
+
+// SQLTx 返回 db 所在的事务，db 须来自 Plain。不在事务中，或不是由 database/sql 开启的，返回 nil
+func SQLTx(db *gorm.DB) *sql.Tx {
+	tx, _ := db.Statement.ConnPool.(*sql.Tx)
+	return tx
+}
+
+// TxOpen 事务是否尚未结束，不访问数据库
+func TxOpen(tx *sql.Tx) bool {
+	// database/sql 没有直接的方法：事务已结束时，由它得到的 Stmt 报 ErrTxDone；否则报告语句不属于该连接池
+	return !errors.Is(tx.StmtContext(context.Background(), new(sql.Stmt)).Close(), sql.ErrTxDone)
 }
 
 // OutsideTx 返回事务之外的连接，db 须来自 Plain。使用方直接用 sql.Tx 创建 gorm 实例时没有

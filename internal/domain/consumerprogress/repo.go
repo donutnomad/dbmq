@@ -17,16 +17,29 @@ var ErrLost = errors.New("consumer progress may have been lost in a database fai
 // 因此进度仍不超过起点，或标识是自己的，就说明这次投递的消息没有被其他投递处理过，无论后者是其他实例的，还是本实例超时后重新投递的
 type Offset struct {
 	Seq      int64
-	Known    int64 // 已知写入过的位置，数据库中的小于它说明已经回退；-1 表示未知
-	Base     int64 // 投递的起点，不得在起点之后投递过其他消息。未知时为 math.MaxInt64，不检查是否已被其他投递处理
-	Delivery int64 // 投递的标识；0 表示未知
+	Known    int64      // 已知写入过的位置，数据库中的小于它说明已经回退；-1 表示未知
+	Floor    int64      // 此前在事务中提交过的位置，数据库中的小于它说明该事务已回滚；0 表示没有。只在 wait 为 true 时检查
+	Delivery            // Seq 所属的投递
+	Others   []Delivery // 一起提交的同分区的其他投递，只在 wait 为 true 时检查
 }
 
-// Skipped Commit 没有写入的分区
+// Delivery 见 Offset
+type Delivery struct {
+	ID   int64 // 0 表示未知
+	Base int64 // 投递的起点。未知时为 math.MaxInt64，不检查是否已被其他投递处理
+}
+
+// Untouched 这次投递的消息是否没有被其他投递处理过
+func (d Delivery) Untouched(p *Progress) bool {
+	return p.LastConsumedSeq <= d.Base || p.LastDelivery == d.ID
+}
+
+// Skipped Commit 没有写入的分区。wait 为 true 时，只要不为空就应回滚，其中也可能包括已写入的分区
 type Skipped struct {
 	Locked   map[types.PartitionInfo]bool // 被其他事务锁住，只在 wait 为 false 时有
 	Stale    map[types.PartitionInfo]bool // 已有新代际的进度
-	Advanced map[types.PartitionInfo]bool // 起点之后的消息已有其他投递处理过，见 Offset。只在 wait 为 true 时检查
+	Advanced map[types.PartitionInfo]bool // 其中有消息已由其他投递处理过，见 Offset。只在 wait 为 true 时检查
+	Undone   map[types.PartitionInfo]bool // 此前的提交已随事务回滚，写入会越过那些消息，见 Offset.Floor
 }
 
 // Repo 消费进度仓储接口
