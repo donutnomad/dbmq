@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sort"
 	"strings"
@@ -79,7 +80,11 @@ func canRebalance(ctx context.Context, snapshot *groupSnapshot, manualAssignment
 	// "无变化"而永久死锁（消费者空 assignment，需重启才恢复）。
 	for _, consumer := range consumers {
 		if consumer.GenerationID != currentGenerationID {
-			log.Warn("[LEADER] 消费者心跳行 generation 与组 generation 不一致，强制触发 rebalance",
+			level := slog.LevelWarn
+			if consumer.GenerationID == 0 { // 新成员
+				level = slog.LevelInfo
+			}
+			log.Log(ctx, level, "[LEADER] 消费者心跳行 generation 与组 generation 不一致，强制触发 rebalance",
 				"group_id", groupID, "consumer_id", consumer.ConsumerID,
 				"consumer_generation", consumer.GenerationID, "current_generation", currentGenerationID)
 			return true

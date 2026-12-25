@@ -2,6 +2,7 @@ package dbmq
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -92,6 +93,9 @@ func NewConsumer(config ConsumerConfig, opts ...ConsumerOption) (*Consumer, erro
 	}
 
 	actor := NewConsumerActor(config, actorOpts...)
+	if actor.heartbeatRepo == nil || actor.progressRepo == nil || actor.messageRepo == nil {
+		return nil, errors.New("ConsumerConfig.DB is required")
+	}
 
 	consumer := &Consumer{
 		config: config,
@@ -105,7 +109,7 @@ func NewConsumer(config ConsumerConfig, opts ...ConsumerOption) (*Consumer, erro
 	return consumer, nil
 }
 
-// SubscribeTopics 注册消费者要监听的Topic列表
+// SubscribeTopics 注册消费者要监听的Topic列表。再次调用会替换之前的列表，而不是追加
 // 必须在第一次调用Poll之前调用, 同时触发消费者加入消费组并开始心跳
 func (c *Consumer) SubscribeTopics(topics ...string) {
 	c.actor.SubscribeTopics(slices.Clone(topics)...) // 调用方可能复用传入的切片

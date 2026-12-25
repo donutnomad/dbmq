@@ -77,6 +77,14 @@ func TestAPI_InvalidInput(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, call("GET", "/topics/t/messages?from_time=yesterday", "", nil))
 	assert.Equal(t, http.StatusNotFound, call("GET", "/topics/missing", "", nil))
 	assert.Equal(t, http.StatusNotFound, call("POST", "/consumer-groups/missing/rebalance", "", nil))
+	for _, path := range []string{"/topics/missing/messages", "/topics/missing/consumer-groups", "/topics/missing/partitions/0/stats", "/topics/t/partitions/1/stats",
+		"/topics/t/messages?partition=1", "/consumer-groups/missing", "/consumer-groups/missing/extended"} {
+		assert.Equal(t, http.StatusNotFound, call("GET", path, "", nil), path)
+	}
+	assert.Equal(t, http.StatusNotFound, call("DELETE", "/consumer-groups/missing", "", nil))
+	for _, path := range []string{"/topics/t/messages?partition=0", "/topics/t/consumer-groups", "/topics/t/partitions/0/stats", "/consumer-groups/g", "/consumer-groups/G/extended"} {
+		assert.Equal(t, http.StatusOK, call("GET", path, "", nil), path)
+	}
 	assert.EqualValues(t, 0, countRows(t, db, "mq_consumer_group_generations"), "不存在的消费组不能被新建")
 	assert.EqualValues(t, 1, countRows(t, db, "mq_manual_partition_assignments"))
 

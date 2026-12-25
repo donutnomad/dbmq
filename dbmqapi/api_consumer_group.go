@@ -119,6 +119,9 @@ func (a *consumerGroupAPI) List(ctx context.Context) ([]ConsumerGroupResp, error
 }
 
 func (a *consumerGroupAPI) Get(ctx context.Context, groupId string) (ConsumerGroupResp, error) {
+	if err := a.deps.checkGroup(ctx, groupId); err != nil {
+		return ConsumerGroupResp{}, err
+	}
 	group, err := a.deps.ConsumerQuery.GetConsumerGroupMetrics(ctx, groupId)
 	if err != nil {
 		return ConsumerGroupResp{}, err
@@ -173,6 +176,9 @@ func (a *consumerGroupAPI) checkInactive(ctx context.Context, groupId, topic str
 }
 
 func (a *consumerGroupAPI) Delete(ctx context.Context, groupId string) (MessageResp, error) {
+	if err := a.deps.checkGroup(ctx, groupId); err != nil {
+		return MessageResp{}, err
+	}
 	if err := a.checkInactive(ctx, groupId, ""); err != nil {
 		return MessageResp{}, err
 	}

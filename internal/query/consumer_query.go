@@ -28,6 +28,8 @@ type ConsumerQuery interface {
 	GetPartitionLagStats(ctx context.Context, topic string, partition uint, currentOffset int64, watermark int64) (*PartitionLag, error)
 	// GetConsumerGroupExtended 获取消费组扩展信息
 	GetConsumerGroupExtended(ctx context.Context, groupID string) (*ConsumerGroupExtended, error)
+	// GroupExists 消费组是否存在：有代际、成员、消费进度或手动分配规则
+	GroupExists(ctx context.Context, groupID string) (exists bool, err error)
 	// GetConsumerGroupMetrics 获取消费组完整监控指标
 	GetConsumerGroupMetrics(ctx context.Context, groupID string) (*ConsumerGroupMetrics, error)
 	// GetAllConsumerGroupsMetrics 获取所有消费组监控指标
@@ -79,6 +81,15 @@ const PossiblyOnlineTimeout = 2 * time.Minute
 // NewConsumerQuery 创建消费组查询实例
 func NewConsumerQuery(db interfaces.DB) ConsumerQuery {
 	return &consumerQueryMySQL{db: db}
+}
+
+func (q *consumerQueryMySQL) GroupExists(ctx context.Context, groupID string) (exists bool, err error) {
+	tables := []string{"mq_consumer_group_generations", "mq_consumer_heartbeats", "mq_consumer_group_progress", "mq_manual_partition_assignments"}
+	checks := lo.Map(tables, func(table string, _ int) string {
+		return "EXISTS (SELECT 1 FROM " + table + " WHERE group_id = @group)"
+	})
+	err = q.db.WithContext(ctx).Raw("SELECT "+strings.Join(checks, " OR "), sql.Named("group", groupID)).Scan(&exists).Error
+	return exists, err
 }
 
 // GetSubscribedTopics 获取消费组订阅的 Topic 列表

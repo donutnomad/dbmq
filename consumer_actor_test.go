@@ -3119,3 +3119,17 @@ func (b *syncBuffer) String() string {
 func prepare(inTx bool, offsets acked) PrepareCommitCmd {
 	return NewPrepareCommitCmd(context.Background(), inTx, offsets)
 }
+
+// 漏配数据库时须在创建时报错，否则到发送或心跳时才因空指针崩溃
+func TestNew_RequiresDB(t *testing.T) {
+	_, err := NewProducer(ProducerConfig{})
+	require.ErrorContains(t, err, "ProducerConfig.DB")
+	_, err = NewConsumer(ConsumerConfig{GroupID: "g"})
+	require.ErrorContains(t, err, "ConsumerConfig.DB")
+	require.Panics(t, func() { NewCoordinator(CoordinatorConfig{LockTable: "t", NodeAddr: "a"}) })
+
+	mocks := newMockConsumerRepos()
+	c, err := NewConsumer(ConsumerConfig{GroupID: "g"}, ConsumerOption(WithHeartbeatRepo(mocks.heartbeat)), ConsumerOption(WithProgressRepo(mocks.progress)), ConsumerOption(WithMessageRepo(mocks.message)))
+	require.NoError(t, err, "已注入全部仓储")
+	c.Close()
+}

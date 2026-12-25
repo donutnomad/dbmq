@@ -9,6 +9,7 @@ import (
 
 	"github.com/donutnomad/dbmq"
 	"github.com/donutnomad/dbmq/internal/query"
+	"github.com/samber/lo"
 )
 
 // defaultHeartbeatTimeout 心跳超时时间，用于判断消费者在线状态。
@@ -143,6 +144,9 @@ func (a *dbmqAPI) GetTopicMessages(ctx context.Context, topicName string, req Ge
 		searchReq.Partition = req.Partition
 	}
 
+	if err := a.deps.checkTopic(ctx, topicName, req.Partition); err != nil {
+		return TopicMessagesResp{}, err
+	}
 	result, err := a.deps.MessageQuery.Search(ctx, searchReq)
 	if err != nil {
 		return TopicMessagesResp{}, err
@@ -185,6 +189,9 @@ func (a *dbmqAPI) GetPartitionStats(ctx context.Context, topicName string, parti
 	if err != nil {
 		return PartitionStats{}, badRequest("invalid partition: %q", partitionId)
 	}
+	if err := a.deps.checkTopic(ctx, topicName, lo.ToPtr(uint(partition))); err != nil {
+		return PartitionStats{}, err
+	}
 	stats, err := a.deps.TopicQuery.GetPartitionStats(ctx, topicName, uint(partition))
 	if err != nil {
 		return PartitionStats{}, err
@@ -201,6 +208,9 @@ func (a *dbmqAPI) GetPartitionStats(ctx context.Context, topicName string, parti
 }
 
 func (a *dbmqAPI) GetConsumerGroupExtended(ctx context.Context, groupId string) (ConsumerGroupExtendedResp, error) {
+	if err := a.deps.checkGroup(ctx, groupId); err != nil {
+		return ConsumerGroupExtendedResp{}, err
+	}
 	group, err := a.deps.ConsumerQuery.GetConsumerGroupMetrics(ctx, groupId)
 	if err != nil {
 		return ConsumerGroupExtendedResp{}, err

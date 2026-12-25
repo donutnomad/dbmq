@@ -177,6 +177,9 @@ func (a *topicAPI) GetMetrics(ctx context.Context, topicName string) (TopicResp,
 }
 
 func (a *topicAPI) ListConsumerGroups(ctx context.Context, topicName string) ([]ConsumerGroupResp, error) {
+	if err := a.deps.checkTopic(ctx, topicName, nil); err != nil {
+		return nil, err
+	}
 	groups, err := a.deps.ConsumerQuery.GetConsumerGroupsByTopic(ctx, topicName)
 	if err != nil {
 		return nil, err

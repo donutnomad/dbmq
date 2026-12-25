@@ -1487,6 +1487,9 @@ func (a *ConsumerActor) handleGetState() GetStateResult {
 
 // handleSubscribe 处理订阅命令
 func (a *ConsumerActor) handleSubscribe(topics []string) SubscribeResult {
+	if removed := lo.Without(a.topics, topics...); len(removed) > 0 {
+		a.logger().Warn("再次订阅替换了之前的列表，这些 Topic 不再消费", "consumer-id", a.id, "removed", removed, "topics", topics)
+	}
 	a.topics = topics
 
 	// 状态转换: Uninitialized -> Joining

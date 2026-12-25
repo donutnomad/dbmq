@@ -89,6 +89,7 @@ type Producer struct {
 	topicRepo          topic.Repo            // Topic 仓储
 	messageRepo        message.Repo          // 消息仓储
 	notifying          sync.Map              // notifyTarget -> *atomic.Int64，请求发送通知的次数，0 表示没有在发送
+	notifyFailedAt     atomic.Int64          // 上次记录通知发送失败的时间（Unix 纳秒）
 }
 
 // notifyTarget 通知的对象。uncommitted 表示消息在使用方的事务中写入，尚未提交
@@ -104,6 +105,9 @@ type cachedTopicMetadata struct {
 
 // NewProducer 创建生产者。连接的是只读实例时返回 ErrReadOnly
 func NewProducer(config ProducerConfig) (*Producer, error) {
+	if config.DB == nil {
+		return nil, errors.New("ProducerConfig.DB is required")
+	}
 	config.DB = interfaces.Plain(config.DB)
 	if err := interfaces.CheckWritable(config.DB); err != nil {
 		return nil, err
@@ -325,6 +329,18 @@ func (p *Producer) Flush(ctx context.Context) error {
 	}
 }
 
+// notifyFailedLogInterval 通知持续失败时，记录警告的最短间隔
+const notifyFailedLogInterval = 10 * time.Second
+
+// notifyFailed 记录通知发送失败。消息已写入，只是送达较晚；Redis 失联期间每次发送都会失败，因此限制频率
+func (p *Producer) notifyFailed(channel string, err error) {
+	now := time.Now().UnixNano()
+	if last := p.notifyFailedAt.Load(); now-last < int64(notifyFailedLogInterval) || !p.notifyFailedAt.CompareAndSwap(last, now) {
+		return
+	}
+	p.logger().Warn("Redis 通知发送失败，空闲的消费者最多晚 5 秒收到新消息", "channel", channel, "error", err)
+}
+
 // sendNotification 发送智能通知到Redis
 // 使用Lua脚本确保原子性，实现"智能通知合并"逻辑
 func (p *Producer) sendNotification(ctx context.Context, target notifyTarget) {
@@ -336,7 +352,7 @@ func (p *Producer) sendNotification(ctx context.Context, target notifyTarget) {
 	if target.uncommitted {
 		// 不参与合并：消费者此时查不到消息，会以为通知已处理完并继续等待；收到该内容后则会反复检查一段时间
 		if err := p.redis.Publish(ctx, channelKey, notifyUncommitted).Err(); err != nil {
-			p.logger().Error("❌ [生产者通知] Redis发布通知失败", "channel", channelKey, "error", err)
+			p.notifyFailed(channelKey, err)
 		}
 		return
 	}
@@ -346,7 +362,7 @@ func (p *Producer) sendNotification(ctx context.Context, target notifyTarget) {
 	if err != nil {
 		// 记录错误但不影响消息发送操作
 		// 通知失败不应该影响消息的可靠性
-		p.logger().Error("❌ [生产者通知] Redis通知脚本执行失败", "channel", channelKey, "error", err)
+		p.notifyFailed(channelKey, err)
 		return
 	}
 
@@ -356,9 +372,9 @@ func (p *Producer) sendNotification(ctx context.Context, target notifyTarget) {
 			// PUBLISH 失败时主动删除状态键，避免 TTL 内后续生产者被"合并"掉，
 			// 导致该分区实时通知在 TTL 窗口内静默丢失（正确性仍由 MySQL 轮询兜底）。
 			if delErr := p.redis.Del(ctx, stateKey).Err(); delErr != nil {
-				p.logger().Error("❌ [生产者通知] 回滚通知状态键失败", "stateKey", stateKey, "error", delErr)
+				p.logger().Debug("[生产者通知] 回滚通知状态键失败", "stateKey", stateKey, "error", delErr)
 			}
-			p.logger().Error("❌ [生产者通知] Redis发布通知失败", "channel", channelKey, "error", err)
+			p.notifyFailed(channelKey, err)
 			return
 		}
 		p.logger().Debug("📢 [生产者通知] 成功发送通知到", "channel", channelKey)

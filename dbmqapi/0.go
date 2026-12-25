@@ -46,6 +46,24 @@ func (d *Deps) GetBrokerMetrics(ctx context.Context) (*query.BrokerMetrics, erro
 	return result, nil
 }
 
+// checkGroup 消费组不存在时返回 404，以免写错名称时误以为没有积压或已删除
+func (d *Deps) checkGroup(ctx context.Context, groupID string) error {
+	exists, err := d.ConsumerQuery.GroupExists(ctx, groupID)
+	if err == nil && !exists {
+		err = notFound("consumer group not found: %s", groupID)
+	}
+	return err
+}
+
+// checkTopic Topic 或分区不存在时返回 404，partition 为 nil 时只检查 Topic
+func (d *Deps) checkTopic(ctx context.Context, name string, partition *uint) error {
+	topics, err := d.AdminClient.DescribeTopics(ctx, []string{name})
+	if err == nil && partition != nil && *partition >= uint(topics[name].NumPartitions) {
+		err = notFound("partition %d not found: topic %s has %d partitions", *partition, name, topics[name].NumPartitions)
+	}
+	return err
+}
+
 // onGinBind 绑定请求参数
 func onGinBind(c *gin.Context, val any, typ string) bool {
 	var err error

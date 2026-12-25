@@ -92,6 +92,9 @@ func NewCoordinator(config CoordinatorConfig) *Coordinator {
 	if config.NodeAddr == "" {
 		panic("CoordinatorConfig.NodeAddr is required for leader election")
 	}
+	if config.DB == nil {
+		panic("CoordinatorConfig.DB is required")
+	}
 	config.validate()
 	config.DB = interfaces.Plain(config.DB)
 
