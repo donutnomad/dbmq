@@ -25,6 +25,28 @@ func CheckWritable(db DB) error {
 	if db == nil {
 		return nil
 	}
+	pool, pooled := db.WithContext(context.Background()).Statement.ConnPool.(txPool)
+	if pooled {
+		if _, ok := writable.Load(weak.Make(pool.DB)); ok {
+			return nil
+		}
+		// 可能是业务事务占满了连接池，并在其中新建 Producer：等待空闲连接只会等到超时，期间事务一直持有锁
+		if s := pool.Stats(); s.MaxOpenConnections > 0 && s.InUse >= s.MaxOpenConnections {
+			return nil
+		}
+	}
+	err := ConfirmWritable(db)
+	if errors.Is(err, ErrReadOnly) {
+		return err
+	}
+	if err == nil && pooled {
+		writable.Store(weak.Make(pool.DB), true)
+	}
+	return nil
+}
+
+// ConfirmWritable 同 CheckWritable，但每次都查询，并在查询失败时返回原因
+func ConfirmWritable(db DB) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	session := db.WithContext(ctx)
@@ -34,29 +56,27 @@ func CheckWritable(db DB) error {
 	var readOnly bool
 	pool, ok := session.Statement.ConnPool.(txPool)
 	if !ok {
-		if err := session.Raw(readOnlyQuery).Scan(&readOnly).Error; err == nil && readOnly {
+		if err := session.Raw(readOnlyQuery).Scan(&readOnly).Error; err != nil {
+			return err
+		}
+		if readOnly {
 			return ErrReadOnly
 		}
 		return nil
 	}
 
-	key := weak.Make(pool.DB)
-	if _, ok := writable.Load(key); ok {
-		return nil
-	}
 	conn, err := pool.Conn(ctx)
 	if err != nil {
-		return nil
+		return err
 	}
 	defer conn.Close()
 	if err := conn.QueryRowContext(ctx, readOnlyQuery).Scan(&readOnly); err != nil {
-		return nil
+		return err
 	}
 	if readOnly {
 		// 丢弃该连接：切换主库后它可能仍连着旧主库，若留在连接池中，重试时会一直用它
 		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		return ErrReadOnly
 	}
-	writable.Store(key, true)
 	return nil
 }

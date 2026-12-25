@@ -2,6 +2,7 @@ package dbmq
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync"
 	"time"
@@ -114,38 +115,38 @@ func instanceAddr(nodeAddr string) string {
 	return string(addr[:min(len(addr), 55)]) + "#" + uuid.NewString()[:8]
 }
 
-// Start 启动协调器。连接的是只读实例时记录错误，恢复可写后才开始工作：账号有 SUPER 权限时，写入从库会破坏主从一致
+// Start 启动协调器。确认连接的是主库后才开始工作：账号有 SUPER 权限时，写入从库会破坏主从一致。
+// 连接的是只读实例或无法连接时记录错误，在后台重试
 func (c *Coordinator) Start() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.waiting != nil {
 		return
 	}
-	err := interfaces.CheckWritable(c.config.DB)
+	err := interfaces.ConfirmWritable(c.config.DB)
 	if err == nil {
 		c.start()
 		return
 	}
-	logger.GetLogger().Error("协调器连接的是只读实例，恢复可写之前不会工作", "component", "coordinator", "error", err)
 	stop := make(chan struct{})
 	c.waiting = stop
 	go func() {
-		for {
+		for logged := error(nil); err != nil; err = interfaces.ConfirmWritable(c.config.DB) {
+			if logged == nil || errors.Is(err, interfaces.ErrReadOnly) != errors.Is(logged, interfaces.ErrReadOnly) {
+				logger.GetLogger().Error("协调器尚未工作：无法确认连接的是可写的主库，将持续重试", "component", "coordinator", "error", err)
+				logged = err
+			}
 			select {
 			case <-stop:
 				return
 			case <-time.After(time.Second):
 			}
-			if interfaces.CheckWritable(c.config.DB) != nil {
-				continue
-			}
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			if c.waiting == stop { // 否则已经 Stop
-				c.waiting = nil
-				c.start()
-			}
-			return
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.waiting == stop { // 否则已经 Stop
+			c.waiting = nil
+			c.start()
 		}
 	}()
 }
