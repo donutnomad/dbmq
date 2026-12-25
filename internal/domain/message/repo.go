@@ -8,6 +8,9 @@ import (
 	"github.com/donutnomad/dbmq/internal/types"
 )
 
+// ErrServerChanged 所在的数据库实例不是调用者读取消费进度时的那个
+var ErrServerChanged = errors.New("connected to a different database server")
+
 // ErrTopicChanged 表示写入时 Topic 已不存在或分区数已改变，消息没有写入
 var ErrTopicChanged = errors.New("topic no longer exists or its partition count has changed")
 
@@ -17,8 +20,9 @@ type Repo interface {
 	CreateBatch(ctx context.Context, messages []*Message) error
 	// Fetch 获取单分区消息
 	Fetch(ctx context.Context, topic string, partition uint, afterSeq int64, limit int) ([]*Message, error)
-	// FetchBatch 批量获取多分区消息。总字节数有上限，积压大消息时部分分区可能本次没有返回
-	FetchBatch(ctx context.Context, requests []FetchRequest) ([]*Message, error)
+	// FetchBatch 批量获取多分区消息。总字节数有上限，积压大消息时部分分区可能本次没有返回。
+	// serverID 为读取 AfterSeq 时所在的数据库实例，不符时返回 ErrServerChanged；为空则不核对
+	FetchBatch(ctx context.Context, serverID string, requests []FetchRequest) ([]*Message, error)
 	// HasNew 是否存在 AfterSeq 之后的消息，包括已提交但尚未编号的消息
 	HasNew(ctx context.Context, requests []FetchRequest) (bool, error)
 	// GetLatestSeq 获取单分区最新消费序号

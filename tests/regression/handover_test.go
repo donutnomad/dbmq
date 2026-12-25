@@ -816,3 +816,67 @@ func TestCommit_InUserTransactionAfterReturn(t *testing.T) {
 	}, readyTimeout, 10*time.Millisecond)
 	h.finish(40)
 }
+
+// COMMIT 已生效而应答丢失（如连接恰好断开）时，使用方会以为失败而重试同一批：须报错，使重试的事务回滚，否则业务重复执行。
+// 确实已回滚的，重试须成功
+func TestCommit_InUserTransactionRetried(t *testing.T) {
+	t.Parallel()
+	byMessages := func(c *dbmq.Consumer, ctx context.Context, ms []dbmq.ConsumerMessage) error {
+		return c.CommitMessages(ctx, ms...)
+	}
+	for name, tc := range map[string]struct {
+		partitions int
+		commit     func(c *dbmq.Consumer, ctx context.Context, ms []dbmq.ConsumerMessage) error
+		poll       bool // 重试之前先 Poll，此时消费者已得知进度
+	}{
+		"立即重试":     {1, byMessages, false},
+		"Poll 后重试": {1, byMessages, true},
+		"多个分区":     {3, byMessages, false},
+		"CommitSync": {1, func(c *dbmq.Consumer, ctx context.Context, ms []dbmq.ConsumerMessage) error {
+			c.Acknowledge(ms...)
+			return c.CommitSync(ctx)
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", tc.partitions, nil)
+			biz := newLedger(t, db)
+			startCoordinator(t, db)
+			c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+			waitReady(t, c)
+			send(t, newProducer(t, db), "t", 12)
+			require.Eventually(t, func() bool {
+				var n int64
+				return db.Raw("SELECT COUNT(*) FROM mq_message_batches WHERE last_seq IS NULL").Scan(&n).Error == nil && n == 0
+			}, readyTimeout, 5*time.Millisecond)
+			ms := pollBatch(t, c, 12)
+			errBiz := errors.New("业务失败")
+			work := func(fail error) error {
+				return db.Transaction(func(tx *gorm.DB) error {
+					if err := biz.record(tx, ms...); err != nil {
+						return err
+					}
+					for range 2 { // 同一事务中可以重复提交
+						if err := tc.commit(c, context.WithValue(bg, txKey{}, tx), ms); err != nil {
+							return err
+						}
+					}
+					return fail
+				})
+			}
+			require.ErrorIs(t, work(errBiz), errBiz)
+			require.NoError(t, work(nil), "已回滚的可以重试")
+			if tc.poll {
+				again, err := c.Poll(bg, 0)
+				require.NoError(t, err)
+				require.Empty(t, again)
+			}
+			assert.Error(t, work(nil), "上一个事务已提交，重试的应当回滚")
+			(&handover{t: t, db: db, biz: biz}).finish(12, c)
+			again, err := c.Poll(bg, pollWait)
+			require.NoError(t, err)
+			assert.Empty(t, again)
+		})
+	}
+}

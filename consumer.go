@@ -203,6 +203,8 @@ func (c *Consumer) CommitMessage(ctx context.Context, msg ConsumerMessage) error
 // 事务中的业务语句报错时，也应回滚该事务，不能忽略后继续提交：死锁等错误已使 MySQL 回滚整个事务，其后的语句各自立即生效，
 // 于是业务丢失，进度却已提交
 // 不要重试同一批，应继续 Poll：同一次 Poll 返回的、这批消息所在分区的消息不能再提交，其中尚未处理的会立即重新投递
+// 事务的 COMMIT 报错时（如连接断开）同样应继续 Poll：它可能已生效，只是没有收到应答。此时原样重试同一批，本方法会返回错误；
+// 但拆成几批、与其他消息合并，或其后的消息已提交时，无法识别，业务会重复执行
 // 在事务中应使用本方法或 CommitMessage，不要用 Acknowledge 加 CommitSync：
 // 自动提交模式下，消息确认后不会再次投递；手动提交模式下，无论调用 CommitSync 之前还是之后回滚，其后的一批仍能提交成功，回滚的消息会被越过
 func (c *Consumer) CommitMessages(ctx context.Context, messages ...ConsumerMessage) error {

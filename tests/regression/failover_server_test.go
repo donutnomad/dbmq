@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq"
+	"github.com/donutnomad/dbmq/internal/domain/message"
+	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -327,4 +329,85 @@ func TestFailover_CommittedNotRedelivered(t *testing.T) {
 		}
 	}
 	(&handover{t: t, db: db, biz: biz}).finish(25, c)
+}
+
+// 已提交的进度与处理结果随故障切换丢失，此时已有新消息：切换后的首次 Poll 就须从数据库中的进度开始投递，
+// 不能先按内存中的位置投递新消息，使它们先于丢失了处理结果的旧消息处理
+func TestFailover_FirstPoll(t *testing.T) {
+	t.Parallel()
+	for _, auto := range []bool{false, true} {
+		t.Run(fmt.Sprintf("自动提交=%v", auto), func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", 1, nil)
+			p := newPrimary(t, db)
+			startCoordinator(t, db)
+			c := startConsumer(t, dbmq.ConsumerConfig{DB: p.db, GroupID: "g", EnableAutoCommit: auto, AutoCommitInterval: time.Minute}, "t")
+			waitReady(t, c)
+			producer := newProducer(t, db)
+			finish := func(ms []dbmq.ConsumerMessage) {
+				c.Acknowledge(ms...)
+				require.NoError(t, c.CommitSync(bg))
+			}
+			for range 5 { // 可能恰由心跳先发现，因此重复几次
+				send(t, producer, "t", 5)
+				ms := pollBatch(t, c, 5)
+				finish(ms)
+				send(t, producer, "t", 1)
+				require.Eventually(t, func() bool {
+					var pending int64
+					return db.Raw("SELECT COUNT(*) FROM mq_message_batches WHERE last_seq IS NULL").Scan(&pending).Error == nil && pending == 0
+				}, readyTimeout, 5*time.Millisecond)
+				require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress SET last_consumed_seq = ?", ms[1].Seq).Error)
+				p.failover()
+				again, err := c.Poll(bg, pollWait)
+				require.NoError(t, err)
+				require.NotEmpty(t, again)
+				require.Equal(t, ms[2].ID, again[0].ID, "先投递了丢失的消息之后的")
+				require.Len(t, again, 4)
+				finish(again)
+			}
+		})
+	}
+}
+
+// 拉取消息的每条语句都须核对实例：读取位置之后才切换的，新实例上同一 ID 可能是其他消息，也可能还没有
+func TestFetch_ServerChanged(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	createTopic(t, db, "empty", 1, nil)
+	send(t, newProducer(t, db), "t", 5)
+	assignAll(t, db)
+	p := newPrimary(t, db)
+	repo := messagerepo.New(p.db)
+	requests := []message.FetchRequest{{Topic: "empty", Limit: 10}, {Topic: "t", Limit: 10}}
+
+	ms, err := repo.FetchBatch(bg, "server-0", requests)
+	require.NoError(t, err)
+	require.Len(t, ms, 5)
+	for _, m := range ms {
+		assert.Equal(t, "t", m.Topic)
+		assert.NotEmpty(t, m.Body)
+	}
+	ms, err = repo.FetchBatch(bg, "server-0", requests[:1])
+	require.NoError(t, err)
+	assert.Empty(t, ms)
+
+	statements := 0
+	require.NoError(t, p.db.Callback().Row().Before("gorm:row").Register("switch", func(*gorm.DB) {
+		if statements++; statements == 2 {
+			p.failover()
+		}
+	}))
+	_, err = repo.FetchBatch(bg, "server-0", requests)
+	assert.ErrorIs(t, err, message.ErrServerChanged)
+	assert.Equal(t, 2, statements)
+	_, err = repo.FetchBatch(bg, "server-0", requests)
+	assert.ErrorIs(t, err, message.ErrServerChanged)
+	_, err = repo.FetchBatch(bg, "server-0", requests[:1])
+	assert.ErrorIs(t, err, message.ErrServerChanged)
+	ms, err = repo.FetchBatch(bg, "server-1", requests)
+	require.NoError(t, err)
+	assert.Len(t, ms, 5)
 }

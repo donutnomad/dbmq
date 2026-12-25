@@ -3,6 +3,7 @@ package consumerprogress
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/donutnomad/dbmq/internal/domain/topic"
 	"github.com/donutnomad/dbmq/internal/types"
@@ -19,6 +20,7 @@ type Offset struct {
 	Seq      int64
 	Known    int64      // 已知写入过的位置，数据库中的小于它说明已经回退；-1 表示未知
 	Floor    int64      // 此前在事务中提交过的位置，数据库中的小于它说明该事务已回滚；0 表示没有。只在 wait 为 true 时检查
+	Retry    bool       // 此前在另一个事务中提交过同一位置：数据库中的恰为 Seq 且由这次投递写入时，说明那个事务已提交。只在 wait 为 true 时检查
 	Delivery            // Seq 所属的投递
 	Others   []Delivery // 一起提交的同分区的其他投递，只在 wait 为 true 时检查
 }
@@ -34,11 +36,19 @@ func (d Delivery) Untouched(p *Progress) bool {
 	return p.LastConsumedSeq <= d.Base || p.LastDelivery == d.ID
 }
 
+// Handled 要提交的消息是否已处理过：由其他投递处理，或见 Offset.Retry
+func (o Offset) Handled(p *Progress) bool {
+	if o.Retry && p.LastConsumedSeq == o.Seq && p.LastDelivery == o.ID {
+		return true
+	}
+	return !o.Untouched(p) || slices.ContainsFunc(o.Others, func(d Delivery) bool { return !d.Untouched(p) })
+}
+
 // Skipped Commit 没有写入的分区。wait 为 true 时，只要不为空就应回滚，其中也可能包括已写入的分区
 type Skipped struct {
 	Locked   map[types.PartitionInfo]bool // 被其他事务锁住，只在 wait 为 false 时有
 	Stale    map[types.PartitionInfo]bool // 已有新代际的进度
-	Advanced map[types.PartitionInfo]bool // 其中有消息已由其他投递处理过，见 Offset。只在 wait 为 true 时检查
+	Advanced map[types.PartitionInfo]bool // 其中有消息已处理过，见 Offset.Handled。只在 wait 为 true 时检查
 	Undone   map[types.PartitionInfo]bool // 此前的提交已随事务回滚，写入会越过那些消息，见 Offset.Floor
 }
 

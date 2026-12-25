@@ -216,7 +216,7 @@ func (rebalanceMessageRepo) CreateBatch(context.Context, []*message.Message) err
 func (rebalanceMessageRepo) Fetch(context.Context, string, uint, int64, int) ([]*message.Message, error) {
 	return nil, nil
 }
-func (rebalanceMessageRepo) FetchBatch(context.Context, []message.FetchRequest) ([]*message.Message, error) {
+func (rebalanceMessageRepo) FetchBatch(context.Context, string, []message.FetchRequest) ([]*message.Message, error) {
 	return nil, nil
 }
 func (rebalanceMessageRepo) GetLatestSeq(context.Context, string, uint) (int64, error) { return 0, nil }

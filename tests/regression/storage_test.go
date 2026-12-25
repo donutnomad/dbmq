@@ -65,7 +65,7 @@ func TestTruncate_MessagesOnly(t *testing.T) {
 	send(t, p, "b", 30)
 	assignAll(t, db)
 
-	got, err := repo.FetchBatch(bg, []message.FetchRequest{{Topic: "a", Limit: 100}, {Topic: "b", Limit: 100}, {Topic: "b", Partition: 1, Limit: 100}})
+	got, err := repo.FetchBatch(bg, "", []message.FetchRequest{{Topic: "a", Limit: 100}, {Topic: "b", Limit: 100}, {Topic: "b", Partition: 1, Limit: 100}})
 	require.NoError(t, err)
 	assert.Len(t, got, 30)
 	for _, m := range got {
@@ -225,7 +225,7 @@ func TestFetch_RecoversAfterFailures(t *testing.T) {
 		return message.FetchRequest{Topic: "t", Partition: uint(i), Limit: 500}
 	})
 	fetch := func(ctx context.Context) int {
-		got, err := repo.FetchBatch(ctx, requests)
+		got, err := repo.FetchBatch(ctx, "", requests)
 		require.Equal(t, ctx.Err() != nil, err != nil, err)
 		return len(got)
 	}

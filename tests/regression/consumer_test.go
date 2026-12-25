@@ -450,10 +450,13 @@ func TestCommit_InUserTransaction(t *testing.T) {
 						consumer.Acknowledge(ms[0])
 						err = consumer.CommitSync(ctx)
 					}
-					if c.ctx == bg {
-						require.NoError(t, err)
+					again := !c.rollback && i > 0 // 已提交过，见 TestCommit_InUserTransactionRetried
+					if again {
+						assert.Error(t, err)
+					} else if c.ctx == bg {
+						assert.NoError(t, err)
 					}
-					if c.rollback {
+					if c.rollback || again {
 						require.NoError(t, tx.Rollback().Error)
 					} else {
 						require.NoError(t, tx.Commit().Error)

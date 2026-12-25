@@ -165,6 +165,26 @@ type delivery struct {
 
 	mu       sync.Mutex
 	attempts []int64 // 在使用方的事务中提交过的位置，无论成败，见 floor
+
+	txs     map[int64]*sql.Tx // 在使用方的事务中提交过的位置，及最近一次所在的事务，见 retry。只在主循环中访问
+	outside int64             // 手动提交模式下，在事务之外提交到的位置。只在主循环中访问
+}
+
+// retry 登记在事务 tx 中提交 seq，并返回此前是否在另一个事务中提交过同一位置。
+//
+// 使用方因 COMMIT 报错而重试同一批时，那次可能已生效，只是应答丢失，如连接恰好断开。此时进度恰为 seq，且由这次投递写入，
+// 再次提交会使业务重复执行，因此须拒绝。只比较同一位置：进度已被同一次投递中较晚的一批推进时，无法得知那次是否生效，
+// 拒绝的话，若其实已回滚，消息就永远不会再处理。在事务之外也提交过的同样无法得知
+func (d *delivery) retry(seq int64, tx *sql.Tx) bool {
+	if d == nil || tx == nil || seq <= d.outside {
+		return false
+	}
+	last := d.txs[seq]
+	if d.txs == nil {
+		d.txs = make(map[int64]*sql.Tx)
+	}
+	d.txs[seq] = tx
+	return last != nil && last != tx
 }
 
 // attempt 登记在使用方的事务中提交过 seq
@@ -198,6 +218,7 @@ type position struct {
 	others []*delivery // 一起确认的其他投递，不含手工构造的
 	known  int64       // 已知写入数据库的位置，在写入前填入
 	floor  int64       // 见 delivery.floor
+	retry  bool        // 见 delivery.retry
 }
 
 // max 合并同一分区的两个位置
@@ -243,7 +264,7 @@ func (p position) offset() consumerprogress.Offset {
 		return consumerprogress.Delivery{ID: d.id, Base: d.base}
 	}
 	return consumerprogress.Offset{
-		Seq: p.seq, Known: p.known, Floor: p.floor, Delivery: ref(p.from),
+		Seq: p.seq, Known: p.known, Floor: p.floor, Retry: p.retry, Delivery: ref(p.from),
 		Others: lo.Map(p.others, func(d *delivery, _ int) consumerprogress.Delivery { return ref(d) }),
 	}
 }
@@ -865,11 +886,7 @@ func (a *ConsumerActor) pollSnapshot(ctx context.Context, redeliverAfter time.Du
 		return snap, &ErrFailedFetchMessage{err}
 	}
 	if serverID != snap.ServerID {
-		// 刚发生切换：由主循环重新读取全部进度，不能先按原来的位置投递，其中可能有已处理过的。
-		// 使用方若把它们与之后的一起处理而只提交最后一条，就无从发现
-		lost := NewCommitFailedCmd(a.loopCtx, PendingCommit{GenerationID: snap.GenerationID, Epoch: snap.Epoch}, nil)
-		lost.Lost, lost.Offsets = true, lo.SliceToMap(partitions, func(p types.PartitionInfo) (types.PartitionInfo, position) { return p, position{} })
-		a.commitFailed(lost)
+		a.serverChanged(snap)
 		cmd = NewPollSnapshotCmd(ctx, nil, 0)
 		snap, err = sendCmd(a, cmd, cmd.ResultChan())
 		snap.Redeliver, snap.InTx = map[types.PartitionInfo]bool{}, inTx
@@ -879,6 +896,15 @@ func (a *ConsumerActor) pollSnapshot(ctx context.Context, redeliverAfter time.Du
 	snap, err = sendCmd(a, cmd, cmd.ResultChan())
 	snap.Redeliver, snap.InTx = redeliver, inTx
 	return snap, err
+}
+
+// serverChanged 拉取之前或拉取时发现数据库实例不是 snap 中的：由主循环重新读取全部进度，此后的快照才可用于投递。
+// 不能先按原来的位置投递：新消息会先于丢失了处理结果的消息处理；其中也可能有已处理过的，
+// 使用方若把它们与之后的一起处理而只提交最后一条，就无从发现
+func (a *ConsumerActor) serverChanged(snap PollSnapshotResult) {
+	lost := NewCommitFailedCmd(a.loopCtx, PendingCommit{GenerationID: snap.GenerationID, Epoch: snap.Epoch}, nil)
+	lost.Lost, lost.Offsets = true, lo.SliceToMap(snap.Assignment, func(p types.PartitionInfo) (types.PartitionInfo, position) { return p, position{} })
+	a.commitFailed(lost)
 }
 
 // currentRebalanceCh 返回当前代际的 rebalance 广播 channel。
@@ -1140,8 +1166,11 @@ func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResu
 		})
 	}
 
-	allMessages, err := a.messageRepo.FetchBatch(fetchCtx, requests)
+	allMessages, err := a.messageRepo.FetchBatch(fetchCtx, snap.ServerID, requests)
 	if err != nil {
+		if errors.Is(err, message.ErrServerChanged) {
+			a.serverChanged(snap)
+		}
 		if parentErr := ctx.Err(); parentErr != nil {
 			return nil, false, parentErr
 		}
@@ -1620,7 +1649,7 @@ var errProgressLocked = errors.Wrap(context.DeadlineExceeded, "consumer progress
 var (
 	errOutdated         = errors.New("consumer progress was reloaded after these messages were delivered: they will be redelivered unless already processed by another consumer")
 	errPartitionRevoked = errors.New("partition was reassigned during rebalance: the messages will be redelivered")
-	errAdvanced         = errors.New("some of the messages were already processed by another delivery, or later messages of the partition were committed first: only messages after the committed progress will be redelivered")
+	errAdvanced         = errors.New("some of the messages were already processed by another delivery or by a transaction that was already committed, or later messages of the partition were committed first: only messages after the committed progress will be redelivered")
 	errUndone           = errors.New("earlier messages of the partition were not committed or were rolled back: they will be redelivered together with these messages")
 )
 
@@ -1717,6 +1746,11 @@ func (a *ConsumerActor) handlePrepareCommit(c PrepareCommitCmd) PendingCommit {
 		if requested == nil {
 			offsets = a.offsetsToCommit
 		}
+		for _, pos := range offsets {
+			if pos.from != nil {
+				pos.from.outside = max(pos.from.outside, pos.seq)
+			}
+		}
 		wanted := lo.PickBy(offsets, func(p types.PartitionInfo, pos position) bool {
 			return pos.seq > a.committedSeqs[p] && slices.Contains(a.assignment, p)
 		})
@@ -1731,6 +1765,12 @@ func (a *ConsumerActor) handlePrepareCommit(c PrepareCommitCmd) PendingCommit {
 	}
 	// 使用方的事务可能回滚，因此不推进消费位置，也不能留到之后再提交，否则回滚后消息会被越过
 	if requested != nil {
+		if !a.config.EnableAutoCommit && lo.SomeBy(lo.Entries(requested), func(e lo.Entry[ackedKey, int64]) bool {
+			return e.Key.delivery != nil && e.Value == e.Key.done && e.Key.retry(e.Value, c.Tx)
+		}) {
+			a.reject(requested, false)
+			return PendingCommit{Rejected: errAdvanced}
+		}
 		offsets, _ = a.valid(lo.PickBy(requested, func(k ackedKey, seq int64) bool {
 			if k.delivery == nil {
 				return a.acceptOffset(k.PartitionInfo, seq)
@@ -1746,6 +1786,10 @@ func (a *ConsumerActor) handlePrepareCommit(c PrepareCommitCmd) PendingCommit {
 		a.dropCommitted(offsets)
 	}
 	for p, pos := range offsets {
+		if requested != nil || !a.config.EnableAutoCommit { // 自动提交模式下，CommitSync 总是包括此前在事务中提交过的
+			pos.retry = pos.from.retry(pos.seq, c.Tx)
+			offsets[p] = pos
+		}
 		u := a.unconfirmed[p]
 		u.seq = max(pos.seq, u.seq)
 		if pos.from != nil && !slices.Contains(u.from, pos.from) {
@@ -1882,6 +1926,13 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 		}()
 	}
 	var generation uint
+	serverChanged := false
+	// 拉取时发现数据库已切换的，重新读取进度后再试一次。连接被分发到多个实例时会再次遇到，此时返回错误，以免一直循环
+	refetch := func(err error) bool {
+		again := !serverChanged && errors.Is(err, message.ErrServerChanged)
+		serverChanged = serverChanged || again
+		return again
+	}
 	for first := true; ; first = false {
 		// 在快照前捕获 channel，覆盖信号发生在 channel 读取与快照之间的竞态。
 		rebalanceCh, progressCh := a.currentRebalanceCh(), a.currentProgressCh()
@@ -1932,6 +1983,9 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 		// at-least-once 语义下可接受
 		if expired {
 			messages, _, err := a.fetchMessages(pollCtx, snap)
+			if refetch(err) {
+				continue
+			}
 			if err == nil {
 				a.recordDelivery(snap, messages)
 			}
@@ -1948,6 +2002,9 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 			if pending {
 				fetchStart := time.Now()
 				messages, fresh, err := a.fetchNotified(pollCtx, snap, rebalanceCh, min(time.Until(deadline), maxNotifiedFetchRetry-a.retried))
+				if refetch(err) {
+					continue
+				}
 				if err != nil {
 					return nil, err
 				}
@@ -1978,6 +2035,9 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 				// 若 ctx 的期限不大于 timeout，单次 Poll 永远等不满
 				if left, ok := a.redeliverIn(snap, timeout); ok && left <= 0 {
 					messages, _, err := a.fetchMessages(pollCtx, snap)
+					if refetch(err) {
+						continue
+					}
 					if err != nil {
 						return nil, err
 					}

@@ -85,7 +85,7 @@ type ProducerMessage struct {
 type SendResult struct {
 	Topic     string // 消息所在的Topic
 	Partition uint   // 消息所在的分区
-	Offset    int64  // 消息的全局ID，与 ConsumerMessage.ID 一致；不是消费位置（见 ConsumerMessage.Seq）
+	Offset    int64  // 消息的全局ID，与 ConsumerMessage.ID 一致，不要用来去重（见其说明）；不是消费位置（见 ConsumerMessage.Seq）
 }
 
 // ConsumeStrategy 消费策略枚举
@@ -177,7 +177,9 @@ func (c ConsumerConfig) GetPollFetchLimit() int {
 type ConsumerMessage struct {
 	Topic     string // 消息所属的Topic
 	Partition uint   // 消息所属的分区
-	ID        int64  // 消息的ID
+	// ID 消息的 ID。异步复制的故障切换丢失了最近的消息时，它们的 ID 会分配给之后的消息，
+	// 因此不要在库外按 ID 去重，否则可能误跳过新消息，应使用业务自己的主键
+	ID int64
 	// Seq 消费序号，决定消费顺序和提交位置；手工构造消息用于确认时必须填写。
 	// 应尽量用 Poll 返回的消息确认：重新构造的（如经 JSON 传给其他进程再传回）无法得知属于哪次投递，
 	// 消息已由其他投递处理过、或故障切换后才迟到的提交不会被识别，可能使业务重复执行，或越过需要重新投递的消息

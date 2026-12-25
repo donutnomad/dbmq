@@ -273,7 +273,7 @@ func (m *mockMessageRepo) Fetch(ctx context.Context, topic string, partition uin
 	return nil, nil
 }
 
-func (m *mockMessageRepo) FetchBatch(ctx context.Context, requests []message.FetchRequest) ([]*message.Message, error) {
+func (m *mockMessageRepo) FetchBatch(ctx context.Context, _ string, requests []message.FetchRequest) ([]*message.Message, error) {
 	m.mu.Lock()
 	m.fetchBatchCalls = append(m.fetchBatchCalls, fetchBatchCall{requests: requests})
 	fn := m.fetchBatchFn

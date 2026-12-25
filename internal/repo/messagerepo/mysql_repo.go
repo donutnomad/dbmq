@@ -260,7 +260,7 @@ func topicsUnchanged(messages []*message.Message) string {
 }
 
 func (r *mysqlRepo) Fetch(ctx context.Context, topic string, partition uint, afterSeq int64, limit int) ([]*message.Message, error) {
-	return r.FetchBatch(ctx, []message.FetchRequest{{Topic: topic, Partition: partition, AfterSeq: afterSeq, Limit: limit}})
+	return r.FetchBatch(ctx, "", []message.FetchRequest{{Topic: topic, Partition: partition, AfterSeq: afterSeq, Limit: limit}})
 }
 
 type messageRef struct{ id, seq, size int64 }
@@ -298,7 +298,7 @@ const (
 	rowOverhead   = 256 // 每条消息除消息体外的估计字节数。不计入的话，空消息体不受上限约束
 )
 
-func (r *mysqlRepo) FetchBatch(ctx context.Context, requests []message.FetchRequest) (ret []*message.Message, err error) {
+func (r *mysqlRepo) FetchBatch(ctx context.Context, serverID string, requests []message.FetchRequest) (ret []*message.Message, err error) {
 	if err := r.checkIsolation(ctx); err != nil {
 		return nil, err
 	}
@@ -319,7 +319,7 @@ func (r *mysqlRepo) FetchBatch(ctx context.Context, requests []message.FetchRequ
 			if capped {
 				r.fetchShare.Store(max(nextFetchShare(ctx, share, start), shareUnit))
 			}
-		case !errors.Is(ctx.Err(), context.Canceled) && r.fetchFailures.Add(1) > 1:
+		case !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, message.ErrServerChanged) && r.fetchFailures.Add(1) > 1:
 			// 不只是 ctx 到期：max_execution_time、代理等也可能中断传输较慢的查询。因其他原因失败时减半也无妨，很快就会恢复
 			r.fetchBytes.Store(max(limit/2, minFetchBytes))
 			r.fetchShare.Store(min(share*2, maxShare))
@@ -332,7 +332,7 @@ func (r *mysqlRepo) FetchBatch(ctx context.Context, requests []message.FetchRequ
 		}
 	}
 	for len(requests) > 0 {
-		pages, err := r.nextRefs(ctx, requests)
+		pages, err := r.nextRefs(ctx, serverID, requests)
 		if err != nil {
 			return nil, err
 		}
@@ -340,7 +340,7 @@ func (r *mysqlRepo) FetchBatch(ctx context.Context, requests []message.FetchRequ
 			capped = capped || share > shareUnit && len(refs) == requests[i].Limit
 		}
 		taken := takeWithin(pages, budget)
-		found, err := r.findMessages(ctx, requests, lo.Map(pages, func(refs []messageRef, i int) []messageRef { return refs[:taken[i]] }))
+		found, err := r.findMessages(ctx, serverID, requests, lo.Map(pages, func(refs []messageRef, i int) []messageRef { return refs[:taken[i]] }))
 		if err != nil {
 			return nil, err
 		}
@@ -423,10 +423,14 @@ func takeWithin(pages [][]messageRef, budget int64) []int {
 	return taken
 }
 
+// serverChanged 表示实例不符的行的 idx。读取消息的语句都附带一个分支，只在实例不符时返回这样一行，不增加往返。
+// 每条语句都须核对：若读取位置之后才切换，新实例上同一 ID 可能是其他消息
+const serverChanged = -1
+
 // nextRefs 返回各分区 AfterSeq 之后最多 Limit 条消息的位置，按 seq 升序。
 // 合并多个分区的查询：各分支仍各自只读索引中的所需部分，数据库的工作量不变，但网络往返次数不再随分区数增长；
 // 逐个查询时，分区多且网络延迟高的消费者会一直超过 PollFetchTimeout，永远无法消费。
-func (r *mysqlRepo) nextRefs(ctx context.Context, requests []message.FetchRequest) ([][]messageRef, error) {
+func (r *mysqlRepo) nextRefs(ctx context.Context, serverID string, requests []message.FetchRequest) ([][]messageRef, error) {
 	type row struct {
 		Idx     int `gorm:"column:idx"`
 		BatchPO `gorm:"embedded"`
@@ -441,9 +445,16 @@ func (r *mysqlRepo) nextRefs(ctx context.Context, requests []message.FetchReques
 				" WHERE `topic` = ? AND `partition` = ? AND `last_seq` > ? ORDER BY `last_seq` ASC LIMIT ?)"
 			args = append(args, start+i, req.Topic, req.Partition, req.AfterSeq, req.Limit)
 		}
+		if serverID != "" {
+			selects = append(selects, "(SELECT ?, 0, 0, 0, 0 FROM DUAL WHERE @@server_uuid <> ?)")
+			args = append(args, serverChanged, serverID)
+		}
 		var rows []row
 		if err := r.db.WithContext(ctx).Raw(strings.Join(selects, " UNION ALL "), args...).Scan(&rows).Error; err != nil {
 			return nil, err
+		}
+		if slices.ContainsFunc(rows, func(r row) bool { return r.Idx == serverChanged }) {
+			return nil, message.ErrServerChanged
 		}
 		for _, row := range rows {
 			batches[row.Idx] = append(batches[row.Idx], row.BatchPO)
@@ -505,7 +516,7 @@ func (r *mysqlRepo) hasNew(ctx context.Context, requests []message.FetchRequest)
 
 // findMessages 按 ID 读取各分区的消息，pages、返回值与 requests 一一对应。
 // 须限定 Topic 与分区：如果有人只清空了消息表，自增 ID 会从头开始，旧批次便会指向其他 Topic 的新消息
-func (r *mysqlRepo) findMessages(ctx context.Context, requests []message.FetchRequest, pages [][]messageRef) ([]map[int64]*MessagePO, error) {
+func (r *mysqlRepo) findMessages(ctx context.Context, serverID string, requests []message.FetchRequest, pages [][]messageRef) ([]map[int64]*MessagePO, error) {
 	type row struct {
 		Idx       int `gorm:"column:idx"`
 		MessagePO `gorm:"embedded"`
@@ -520,8 +531,15 @@ func (r *mysqlRepo) findMessages(ctx context.Context, requests []message.FetchRe
 		if count == 0 {
 			return nil
 		}
+		if serverID != "" {
+			selects = append(selects, "(SELECT ?, m.* FROM (SELECT 1) one LEFT JOIN "+MessagePO{}.TableName()+" m ON FALSE WHERE @@server_uuid <> ?)")
+			args = append(args, serverChanged, serverID)
+		}
 		var rows []row
 		err := r.db.WithContext(ctx).Raw(strings.Join(selects, " UNION ALL "), args...).Scan(&rows).Error
+		if slices.ContainsFunc(rows, func(r row) bool { return r.Idx == serverChanged }) {
+			return message.ErrServerChanged
+		}
 		for i := range rows {
 			found[rows[i].Idx][rows[i].ID] = &rows[i].MessagePO
 		}

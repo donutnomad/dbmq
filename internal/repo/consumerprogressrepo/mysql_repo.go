@@ -159,9 +159,9 @@ func (r *mysqlRepo) commit(ctx context.Context, groupID string, generationID uin
 	}
 	missing := make(map[types.PartitionInfo]consumerprogress.Offset)
 	others := lo.Max(lo.MapToSlice(offsets, func(_ types.PartitionInfo, o consumerprogress.Offset) int { return len(o.Others) }))
-	for chunk := range slices.Chunk(sortedPartitions(offsets), max(1, min(commitChunkSize, 60000/(12+2*others)))) { // 单条语句最多 65535 个参数
+	for chunk := range slices.Chunk(sortedPartitions(offsets), max(1, min(commitChunkSize, 60000/(14+2*others)))) { // 单条语句最多 65535 个参数
 		selects := make([]string, len(chunk))
-		args := make([]any, 0, len(chunk)*(12+2*others)+3)
+		args := make([]any, 0, len(chunk)*(14+2*others)+3)
 		for i, p := range chunk {
 			// 不在事务中时照常写入，但清除标识：否则之后在事务中提交时，会把其他投递处理过的当作自己的。
 			// 没有推进进度的不改变标识：否则同一次投递中较早的消息较晚提交时会被拒绝，却不会再投递
@@ -174,6 +174,10 @@ func (r *mysqlRepo) commit(ctx context.Context, groupID string, generationID uin
 				for _, d := range append([]consumerprogress.Delivery{o.Delivery}, o.Others...) {
 					selects[i] += " AND " + untouched
 					args = append(args, d.Base, d.ID)
+				}
+				if o.Retry {
+					selects[i] += " AND NOT (`last_consumed_seq` = ? AND `last_delivery` = ?)"
+					args = append(args, o.Seq, o.ID)
 				}
 			}
 			selects[i] += lock
@@ -214,7 +218,7 @@ func (r *mysqlRepo) commit(ctx context.Context, groupID string, generationID uin
 				rejected--
 			case c.LastConsumedSeq < o.Known:
 				return skipped, nil, fmt.Errorf("%w: progress of %s-%d went back from %d to %d", consumerprogress.ErrLost, p.Topic, p.Partition, o.Known, c.LastConsumedSeq)
-			case wait && !(o.Untouched(c) && lo.EveryBy(o.Others, func(d consumerprogress.Delivery) bool { return d.Untouched(c) })):
+			case wait && o.Handled(c):
 				if c.LastConsumedSeq == o.Seq && c.LastDelivery == o.ID { // 可能就是上面的语句写入的
 					unsure = append(unsure, p)
 					continue
