@@ -484,8 +484,10 @@ func TestCommit_InUserTransactionAccumulated(t *testing.T) {
 			var next []dbmq.ConsumerMessage
 			require.Eventually(t, func() bool { next = poll(t, fresh); return len(next) > 0 && next[0].Seq > first[0].Seq }, readyTimeout, 10*time.Millisecond)
 			require.Error(t, commit(h, fresh, accumulate(first, next)))
-			next = pollBatch(t, fresh, len(next))
-			require.NoError(t, commit(h, fresh, next), "只报错一次")
+			var again []dbmq.ConsumerMessage // 可能多于 next：当时有的尚未编号
+			require.Eventually(t, func() bool { again = poll(t, fresh); return len(again) >= len(next) }, readyTimeout, 10*time.Millisecond)
+			require.Equal(t, next[0].ID, again[0].ID)
+			require.NoError(t, commit(h, fresh, again), "只报错一次")
 			h.finish(30, h.slow, fresh)
 		})
 	}
@@ -664,4 +666,85 @@ func TestRewind_AfterMissedOwner(t *testing.T) {
 	require.Error(t, h.db.Transaction(func(tx *gorm.DB) error {
 		return h.slow.CommitMessages(context.WithValue(bg, txKey{}, tx), lo.Filter(pending, inPartition)...)
 	}))
+}
+
+// 使用方确认时可能用重新构造的消息（如经其他结构转交），由此写入的进度也是自己的，不得当作由其他消费者处理过
+func TestCommit_InUserTransactionAfterReconstructed(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+	waitReady(t, c)
+	p := newProducer(t, db)
+	rebuild := func(ms []dbmq.ConsumerMessage) []dbmq.ConsumerMessage {
+		return lo.Map(ms, func(m dbmq.ConsumerMessage, _ int) dbmq.ConsumerMessage {
+			return dbmq.ConsumerMessage{Topic: m.Topic, Partition: m.Partition, Seq: m.Seq, ID: m.ID}
+		})
+	}
+	inTx := func(ms []dbmq.ConsumerMessage) error {
+		return db.Transaction(func(tx *gorm.DB) error { return c.CommitMessages(context.WithValue(bg, txKey{}, tx), ms...) })
+	}
+	for name, commit := range map[string]func([]dbmq.ConsumerMessage) error{
+		"事务外": func(ms []dbmq.ConsumerMessage) error { return c.CommitMessages(bg, ms...) },
+		"事务中": inTx,
+		"确认后提交": func(ms []dbmq.ConsumerMessage) error {
+			c.Acknowledge(ms...)
+			return c.CommitSync(bg)
+		},
+	} {
+		send(t, p, "t", 3)
+		require.NoError(t, commit(rebuild(pollBatch(t, c, 3))), name)
+		send(t, p, "t", 3)
+		require.NoError(t, inTx(pollBatch(t, c, 3)), name)
+	}
+}
+
+// 在业务事务中用 Acknowledge 加 CommitSync 提交，而其中有确认因分区移走、主库切换被忽略时必须报错，否则业务随事务提交，消息又会重新投递
+func TestCommit_InUserTransactionAckDropped(t *testing.T) {
+	t.Parallel()
+	inTx := func(h *handover, c *dbmq.Consumer, between func(), ms []dbmq.ConsumerMessage) error {
+		return h.db.Transaction(func(tx *gorm.DB) error {
+			if err := h.biz.record(tx, ms...); err != nil {
+				return err
+			}
+			c.Acknowledge(ms...)
+			between()
+			return c.CommitSync(context.WithValue(bg, txKey{}, tx))
+		})
+	}
+	for _, acknowledged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("分区移走/已确认=%v", acknowledged), func(t *testing.T) {
+			t.Parallel()
+			h, ms := newHandover(t, 2, 20)
+			fresh := h.join("fresh", 500*time.Millisecond)
+			waitReady(t, fresh)
+			aware := func() { h.nextBeat(); h.nextBeat() }
+			between := aware
+			if !acknowledged {
+				aware()
+				between = func() {}
+			}
+			require.Error(t, inTx(h, h.slow, between, ms))
+			require.NoError(t, inTx(h, h.slow, func() {}, pollBatch(t, h.slow, 10)), "只报错一次")
+			h.finish(20, fresh)
+		})
+	}
+	t.Run("主库切换", func(t *testing.T) {
+		t.Parallel()
+		db := newDB(t)
+		createTopic(t, db, "t", 1, nil)
+		biz, p := newLedger(t, db), newPrimary(t, db)
+		startCoordinator(t, db)
+		c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{p.db}, GroupID: "g"}, "t")
+		waitReady(t, c)
+		send(t, newProducer(t, db), "t", 10)
+		h := &handover{t: t, db: p.db, biz: biz}
+		require.Error(t, inTx(h, c, func() {
+			p.failover()
+			waitAssigned(t, db, c, 1) // 由心跳先发现
+		}, pollBatch(t, c, 10)))
+		require.NoError(t, inTx(h, c, func() {}, pollBatch(t, c, 10)))
+		h.finish(10, c)
+	})
 }

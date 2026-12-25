@@ -165,7 +165,9 @@ func (c *Consumer) Acknowledge(messages ...ConsumerMessage) {
 // CommitSync 同步提交已由 Acknowledge 确认的消费进度
 // 只拉取而未确认的消息不会提交，会再次投递；没有已确认的消息时直接返回 nil
 // 有分区的进度被其他事务锁住时，等待最多 5 秒后返回错误，其他分区的进度已写入
-// ctx 用于控制超时，因为提交涉及数据库操作；在事务中应改用 CommitMessages
+// ctx 用于控制超时，因为提交涉及数据库操作
+//
+// 在事务中应改用 CommitMessages。在事务中调用时，若有确认因分区移走、主库切换等被忽略，返回错误，应回滚该事务
 func (c *Consumer) CommitSync(ctx context.Context) error {
 	return c.actor.CommitSync(ctx)
 }

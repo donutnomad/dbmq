@@ -51,8 +51,8 @@ func openLoc(t *testing.T, db *gorm.DB, loc *time.Location) *gorm.DB {
 	return openWith(t, db, func(cfg *mysqldriver.Config) { cfg.Loc = loc })
 }
 
-// openSlow 经模拟的慢速网络连接 db 所在的库：单向延迟 delay，每个连接每方向每秒 rate 字节
-func openSlow(t *testing.T, db *gorm.DB, delay time.Duration, rate int) *gorm.DB {
+// openSlow 经模拟的慢速网络连接 db 所在的库：单向延迟 delay，每个连接每方向每秒 rate 字节。params 为 DSN 参数的名称与值
+func openSlow(t *testing.T, db *gorm.DB, delay time.Duration, rate int, params ...string) *gorm.DB {
 	t.Helper()
 	proxy, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -62,7 +62,7 @@ func openSlow(t *testing.T, db *gorm.DB, delay time.Duration, rate int) *gorm.DB
 		data []byte
 	}
 	pipe := func(dst, src net.Conn) {
-		packets := make(chan packet, 1024)
+		packets := make(chan packet, 16) // 有反压：数据库须等待发送
 		go func() {
 			defer dst.Close()
 			for p := range packets {
@@ -88,6 +88,12 @@ func openSlow(t *testing.T, db *gorm.DB, delay time.Duration, rate int) *gorm.DB
 	return openWith(t, db, func(cfg *mysqldriver.Config) {
 		target := cfg.Addr
 		cfg.Addr = proxy.Addr().String()
+		for pair := range slices.Chunk(params, 2) {
+			if cfg.Params == nil {
+				cfg.Params = make(map[string]string)
+			}
+			cfg.Params[pair[0]] = pair[1]
+		}
 		go func() {
 			for {
 				client, err := proxy.Accept()
@@ -99,6 +105,7 @@ func openSlow(t *testing.T, db *gorm.DB, delay time.Duration, rate int) *gorm.DB
 					_ = client.Close()
 					continue
 				}
+				_ = server.(*net.TCPConn).SetReadBuffer(64 << 10)
 				go pipe(server, client)
 				go pipe(client, server)
 			}
@@ -247,30 +254,54 @@ func TestFetch_ManyPartitionsHighLatency(t *testing.T) {
 	assert.Len(t, received, 2*partitions)
 }
 
-// 网络很慢时，拉取超时后须自动减少单次的数据量，而不是以同样的量反复失败。
+// 网络很慢时，拉取失败后须自动减少单次的数据量，而不是以同样的量反复失败。
 func TestFetch_SlowNetwork(t *testing.T) {
 	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 1, nil)
-	p := newProducer(t, db)
-	body := []byte(`"` + strings.Repeat("x", 200<<10) + `"`)
-	for range 40 {
-		_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: body})
-		require.NoError(t, err)
-	}
-	startCoordinator(t, db)
-	c := startConsumer(t, dbmq.ConsumerConfig{DB: openSlow(t, db, 0, 2<<20), GroupID: "g", PollFetchTimeout: time.Second}, "t")
-	waitReady(t, c)
-	received := make(map[int64]bool)
-	for start := time.Now(); len(received) < 40 && time.Since(start) < 30*time.Second; {
-		ms, _ := c.Poll(bg, time.Second)
-		for _, m := range ms {
-			received[m.ID] = true
+	consume := func(t *testing.T, db *gorm.DB, cfg dbmq.ConsumerConfig, n int) {
+		startCoordinator(t, db)
+		cfg.GroupID = "g"
+		c := startConsumer(t, cfg, "t")
+		waitReady(t, c)
+		received := make(map[int64]bool)
+		for start := time.Now(); len(received) < n && time.Since(start) < 30*time.Second; {
+			ms, _ := c.Poll(bg, time.Second)
+			for _, m := range ms {
+				received[m.ID] = true
+			}
+			c.Acknowledge(ms...)
+			require.NoError(t, c.CommitSync(bg))
 		}
-		c.Acknowledge(ms...)
-		require.NoError(t, c.CommitSync(bg))
+		assert.Len(t, received, n)
 	}
-	assert.Len(t, received, 40)
+	for name, params := range map[string][]string{"超时": nil, "数据库限制了执行时间": {"max_execution_time", "300"}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", 1, nil)
+			p := newProducer(t, db)
+			body := []byte(`"` + strings.Repeat("x", 200<<10) + `"`)
+			for range 40 {
+				_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: body})
+				require.NoError(t, err)
+			}
+			timeout := time.Second
+			if params != nil {
+				timeout = 5 * time.Second
+			}
+			consume(t, db, dbmq.ConsumerConfig{DB: openSlow(t, db, 0, 2<<20, params...), PollFetchTimeout: timeout}, 40)
+		})
+	}
+	t.Run("消息的位置很多", func(t *testing.T) { // 每个分区各读取 PollFetchLimit 条的位置，远多于一次能返回的消息
+		t.Parallel()
+		const partitions, each = 20, 5000
+		db := newDB(t)
+		createTopic(t, db, "t", partitions, nil)
+		bulk := openDB(t, dbName(t, db), "cte_max_recursion_depth", "1000000")
+		defer closeDB(bulk)
+		require.NoError(t, bulk.Exec("INSERT INTO mq_messages (id, topic, `partition`, message_key, headers, payload) WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < ?) SELECT i, 't', i MOD ?, '', '{}', '1' FROM c", partitions*each, partitions).Error)
+		require.NoError(t, bulk.Exec("INSERT INTO mq_message_batches (topic, `partition`, first_id, last_id, size_bytes, last_seq, created_at) SELECT topic, `partition`, id, id, 1, id, created_at FROM mq_messages").Error)
+		consume(t, db, dbmq.ConsumerConfig{DB: openSlow(t, db, 0, 2<<20), PollFetchLimit: each, PollFetchTimeout: time.Second}, partitions*each)
+	})
 }
 
 // 关闭时恰有心跳已发出而尚未执行：若它晚于标记离线执行，会把本实例改回在线，其分区要等到心跳超时才移交。

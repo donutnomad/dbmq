@@ -3117,7 +3117,7 @@ func TestConsumer_WarnWhenUnstable(t *testing.T) {
 	}
 	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 1})
 	c.SubscribeTopics("t")
-	beat(1)
+	require.Eventually(t, func() bool { return c.State() == StateReady }, 5*time.Second, time.Millisecond, "等待后台的首次心跳，以免它插在下面的心跳之间")
 	beat(1)
 	for g := range uint(unstableWarnAfter - 1) {
 		beat(2 + g)
@@ -3202,34 +3202,28 @@ func TestPosition_Compact(t *testing.T) {
 // 尚未提交的消息已由其他消费者处理时，其后的投递须报错一次；由本消费者自己写入的进度不算，也不得接连报错
 func TestDelivery_Overtaken(t *testing.T) {
 	p := types.PartitionInfo{Topic: "t"}
-	last := deliveredState{}
+	last, written := deliveredState{}, int64(0)
 	poll := func(base, maxSeq int64) *delivery {
-		d := last.next(PollSnapshotResult{Offsets: map[types.PartitionInfo]int64{p: base}}, p)
+		d := last.next(PollSnapshotResult{Offsets: map[types.PartitionInfo]int64{p: base}, Written: map[types.PartitionInfo]int64{p: written}}, p)
 		last = deliveredState{maxSeq: maxSeq, last: d}
 		return d
-	}
-	void := func(ds ...*delivery) {
-		for _, d := range ds {
-			d.voidAt.Store(1)
-		}
 	}
 	first := poll(0, 10)
 	assert.False(t, first.overtaken())
 	assert.False(t, poll(0, 20).overtaken(), "重新投递")
-	first.wrote(10)
+	written = 10
 	assert.False(t, poll(10, 20).overtaken(), "由较早的投递写入")
 
-	last = deliveredState{}
+	last, written = deliveredState{}, 0
 	first = poll(0, 10)
 	second := poll(5, 20) // 其他消费者处理到 5
 	assert.True(t, second.overtaken())
 	third := poll(5, 20) // 处理时间超过 timeout，提交之前又重新投递
 	assert.True(t, third.overtaken())
-	void(second, second.after)
-	assert.True(t, first.voidAt.Load() != 0)
-	assert.False(t, third.overtaken(), "已报过错")
+	first.abandoned.Store(true)
+	assert.False(t, second.overtaken() || third.overtaken(), "已报过错")
 	assert.False(t, poll(5, 20).overtaken())
-	last.last.wrote(20)
+	written = 20
 	assert.False(t, poll(20, 30).overtaken())
 	assert.True(t, poll(30, 40).overtaken(), "其他消费者又处理到 30")
 }

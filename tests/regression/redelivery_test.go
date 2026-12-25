@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -171,8 +172,7 @@ func TestPoll_FailingPartitionNeitherStarvesNorBlocks(t *testing.T) {
 		})
 		const timeout = time.Second
 		var redelivered []time.Time
-		var latency time.Duration
-		good := 0
+		var latencies []time.Duration
 		for ctx.Err() == nil {
 			ms, err := c.Poll(ctx, timeout)
 			if err != nil {
@@ -188,8 +188,7 @@ func TestPoll_FailingPartitionNeitherStarvesNorBlocks(t *testing.T) {
 				var i int64
 				_, _ = fmt.Sscan(string(m.Value), &i)
 				at, _ := sentAt.Load(i)
-				latency += time.Since(at.(time.Time))
-				good++
+				latencies = append(latencies, time.Since(at.(time.Time)))
 				c.Acknowledge(m)
 			}
 			require.NoError(t, c.CommitSync(bg))
@@ -200,12 +199,14 @@ func TestPoll_FailingPartitionNeitherStarvesNorBlocks(t *testing.T) {
 		for i := 1; i < len(redelivered); i++ {
 			maxGap = max(maxGap, redelivered[i].Sub(redelivered[i-1]))
 		}
-		t.Logf("失败分区投递 %d 次，最大间隔 %v；正常分区 %d 条，平均延迟 %v", len(redelivered), maxGap, good, latency/time.Duration(good))
+		slices.Sort(latencies)
+		median := latencies[len(latencies)/2] // 不用平均值：数据库偶尔停顿一两秒时，期间的消息都会延迟
+		t.Logf("失败分区投递 %d 次，最大间隔 %v；正常分区 %d 条，延迟中位数 %v", len(redelivered), maxGap, len(latencies), median)
 		assert.LessOrEqual(t, len(redelivered), 12, "重投过于频繁")
 		assert.GreaterOrEqual(t, len(redelivered), 7, "失败的消息未按时重投")
 		assert.Less(t, maxGap, 2*timeout)
 		if rdb != nil { // 未启用通知时只在 Poll 开始时检查新消息，平均要等待半个 timeout
-			assert.Less(t, latency/time.Duration(good), 300*time.Millisecond)
+			assert.Less(t, median, 300*time.Millisecond)
 		}
 	})
 }
@@ -413,4 +414,51 @@ func TestPoll_LateNumbering(t *testing.T) {
 			assert.Less(t, time.Since(start), delay+5*time.Second)
 		})
 	}
+}
+
+// PollLoop 把消息交给另一个 goroutine 处理时，重新均衡后不得立即重新投递仍属于自己的分区中正在处理的消息；
+// 接管的分区中的消息则须立即投递
+func TestPollLoop_InFlightNotRedelivered(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 4, nil)
+	startCoordinator(t, db)
+	var mu sync.Mutex
+	received := map[string]map[int64]int{"a": {}, "b": {}}
+	count := func(id string) (messages, times int) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, n := range received[id] {
+			messages, times = messages+1, times+n
+		}
+		return
+	}
+	start := func(id string) *dbmq.Consumer {
+		c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g", ClientID: id}, "t")
+		waitReady(t, c)
+		go func() {
+			_ = c.PollLoop(bg, time.Minute, func(ms []dbmq.ConsumerMessage) { // 一直没有处理完
+				mu.Lock()
+				defer mu.Unlock()
+				for _, m := range ms {
+					received[id][m.ID]++
+				}
+			})
+		}()
+		return c
+	}
+	a := start("a")
+	send(t, newProducer(t, db), "t", 20)
+	require.Eventually(t, func() bool { n, _ := count("a"); return n == 20 }, readyTimeout, 10*time.Millisecond)
+	b := start("b")
+	waitAssigned(t, db, a, 2)
+	require.Eventually(t, func() bool { n, _ := count("b"); return n == 10 }, readyTimeout, 10*time.Millisecond, "移交的分区")
+	time.Sleep(3 * time.Second)
+	_, times := count("a")
+	assert.Equal(t, 20, times, "重新投递了正在处理的消息")
+	b.Close()
+	require.Eventually(t, func() bool { _, times := count("a"); return times == 30 }, readyTimeout, 10*time.Millisecond, "接管的分区")
+	time.Sleep(2 * time.Second)
+	_, times = count("a")
+	assert.Equal(t, 30, times, "重新投递了正在处理的消息")
 }

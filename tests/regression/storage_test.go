@@ -210,3 +210,33 @@ func TestSequencer_DaylightSaving(t *testing.T) {
 	require.Len(t, seqs, 1)
 	assert.GreaterOrEqual(t, seqs[0], int64(repeated)*1e6)
 }
+
+// 拉取失败后会减少单次的数据量。数据库恢复后须很快回到原来的数据量，只有少数分区有积压时也不例外
+func TestFetch_RecoversAfterFailures(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	repo := messagerepo.New(db)
+	createTopic(t, db, "t", 50, nil)
+	_, err := newProducer(t, db).SendBatch(bg, lo.Times(500, func(int) dbmq.ProducerMessage { return dbmq.ProducerMessage{Topic: "t", Key: "k", Value: []byte("1")} })...)
+	require.NoError(t, err)
+	assignAll(t, db)
+	requests := lo.Times(50, func(i int) message.FetchRequest {
+		return message.FetchRequest{Topic: "t", Partition: uint(i), Limit: 500}
+	})
+	fetch := func(ctx context.Context) int {
+		got, err := repo.FetchBatch(ctx, requests)
+		require.Equal(t, ctx.Err() != nil, err != nil, err)
+		return len(got)
+	}
+	require.Equal(t, 500, fetch(bg))
+	for range 30 {
+		ctx, cancel := context.WithTimeout(bg, time.Nanosecond)
+		fetch(ctx)
+		cancel()
+	}
+	require.Positive(t, fetch(bg), "至少拉取一条")
+	calls := 1
+	for ; calls < 40 && fetch(bg) < 500; calls++ {
+	}
+	assert.Less(t, calls, 25)
+}

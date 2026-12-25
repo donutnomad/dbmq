@@ -88,10 +88,12 @@ func (c *Consumer) PollLoopTimeout(ctx context.Context, fn func(c *Consumer, las
 		if pollTimeout <= 0 { // Poll 不等待，没有消息时须由循环等待，否则会不停地查询数据库
 			idleDelay = idlePollInterval
 		}
-		if pollImmediately {
+		// 自定义 Waiter 不会因已有积压而提前返回，因此这次不等待。其他情况下 Poll 有新消息就立即返回，不能把 timeout 改为 0：
+		// 那会立即重新投递正在另一个 goroutine 中处理的消息
+		if pollImmediately && c.actor.customWaiter {
 			pollTimeout = 0
-			pollImmediately = false
 		}
+		pollImmediately = false
 
 		messages, err := c.Poll(ctx, pollTimeout)
 		if err != nil {

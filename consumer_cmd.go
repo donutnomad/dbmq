@@ -50,6 +50,7 @@ type PollSnapshotResult struct {
 	Unconfirmed   map[types.PartitionInfo]unconfirmed
 	UnconfirmedAt time.Time
 
+	Written    map[types.PartitionInfo]int64 // 见 ConsumerActor.writtenSeqs
 	Epoch      int64                         // 见 ConsumerActor.epoch
 	ValidEpoch map[types.PartitionInfo]int64 // 见 ConsumerActor.validEpoch
 	ServerID   string                        // 见 ConsumerActor.serverID
