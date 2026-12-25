@@ -172,7 +172,7 @@ func (c *Consumer) PollLoop(ctx context.Context, timeout time.Duration, onMessag
 //
 // 会返回的错误:
 // - ErrFailedFetchMessage（包括内部数据库查询超时；应优先使用 errors.As 分类）
-// - ErrRebalanceInProgress
+// - ErrRebalanceInProgress：尚未分到分区或正在重新均衡，每次启动后都会出现，继续调用 Poll 即可，不要重建消费者
 // - context.DeadlineExceeded（调用方 context 到期，且未匹配 ErrFailedFetchMessage）
 // - context.Canceled（调用方取消或 Consumer 关闭，且未匹配 ErrFailedFetchMessage）
 func (c *Consumer) Poll(ctx context.Context, timeout time.Duration) ([]ConsumerMessage, error) {

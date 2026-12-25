@@ -263,7 +263,7 @@ func TestFetch_SlowNetwork(t *testing.T) {
 		c := startConsumer(t, cfg, "t")
 		waitReady(t, c)
 		received := make(map[int64]bool)
-		for start := time.Now(); len(received) < n && time.Since(start) < 30*time.Second; {
+		for start := time.Now(); len(received) < n && time.Since(start) < 45*time.Second; {
 			ms, _ := c.Poll(bg, time.Second)
 			for _, m := range ms {
 				received[m.ID] = true

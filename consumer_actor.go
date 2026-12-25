@@ -475,7 +475,7 @@ func (a *ConsumerActor) handleCommand(cmd Command) {
 	case CommitFailedCmd:
 		sendResult(c.Result(), a.handleCommitFailed(c.context(), c))
 	case UpdateOffsetsCmd:
-		sendResult(c.Result(), a.handleUpdateOffsets(c.Offsets))
+		sendResult(c.Result(), a.handleUpdateOffsets(c.Offsets, c.Acknowledged))
 	default:
 		a.logger().Warn("收到未知命令类型", "type", fmt.Sprintf("%T", cmd))
 	}
@@ -816,7 +816,7 @@ func checkPollable(state ConsumerState, groupID string) error {
 	case StateStopping, StateStopped:
 		return context.Canceled
 	default: // Uninitialized/Joining/Rebalancing
-		return &ErrRebalanceInProgress{GroupID: groupID}
+		return &ErrRebalanceInProgress{GroupID: groupID, unsubscribed: state == StateUninitialized}
 	}
 }
 
@@ -1477,8 +1477,10 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 
 	for _, c := range current {
 		a.credit(c)
-		if p := c.PartitionInfo(); a.writtenSeqs[p] > c.LastConsumedSeq { // 已被改小或随故障切换丢失
-			a.writtenSeqs[p] = c.LastConsumedSeq
+	}
+	for p, seq := range offsets { // 已被改小或随故障切换丢失，包括整行丢失而重新登记的
+		if a.writtenSeqs[p] > seq {
+			a.writtenSeqs[p] = seq
 		}
 	}
 	// 曾移走的分区，此前的投递中可能有提交因此被拒绝，不能再提交其后的消息
@@ -1811,10 +1813,11 @@ func (a *ConsumerActor) acceptOffset(partition types.PartitionInfo, seq int64) b
 	return seq > a.consumedSeqs[partition]
 }
 
-// handleUpdateOffsets 处理更新偏移量命令
-func (a *ConsumerActor) handleUpdateOffsets(offsets acked) struct{} {
+// handleUpdateOffsets 处理更新偏移量命令。acknowledged 表示由 Acknowledge 确认，被忽略时须由之后的 CommitSync 报错；
+// 事务之外的 CommitMessages 则按约定忽略并返回 nil，与之后在事务中处理的消息无关
+func (a *ConsumerActor) handleUpdateOffsets(offsets acked, acknowledged bool) struct{} {
 	for k, seq := range offsets {
-		if k.delivery != nil && seq > k.done && (a.outdated(k.PartitionInfo, k.delivery) || !slices.Contains(a.assignment, k.PartitionInfo) || seq <= a.consumedSeqs[k.PartitionInfo]) {
+		if acknowledged && k.delivery != nil && seq > k.done && (a.outdated(k.PartitionInfo, k.delivery) || !slices.Contains(a.assignment, k.PartitionInfo) || seq <= a.consumedSeqs[k.PartitionInfo]) {
 			a.ackDropped = true
 		}
 	}
@@ -1848,11 +1851,7 @@ func (a *ConsumerActor) handleUpdateOffsets(offsets acked) struct{} {
 // 等待与拉取在调用者 goroutine 中执行，不会阻塞 actor 主循环——
 // 否则心跳命令会排队等待长达整个 Poll timeout，导致消费者被协调器误判死亡。
 // 每个 ConsumerActor 同时执行一个 Poll；并发调用会等待当前 Poll 完成。
-// 会返回的错误:
-// - ErrFailedFetchMessage（包括内部数据库查询超时；应优先使用 errors.As 分类）
-// - ErrRebalanceInProgress
-// - context.DeadlineExceeded（调用方 context 到期，且未匹配 ErrFailedFetchMessage）
-// - context.Canceled（调用方取消或 Consumer 关闭，且未匹配 ErrFailedFetchMessage）
+// 会返回的错误见 Consumer.Poll
 func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messages []ConsumerMessage, err error) {
 	if ctx != nil && a.inUserTx(ctx) { // 在事务中会一直读取它的快照，看不到等待期间到达的消息
 		ctx = detachedContext{ctx}
@@ -2167,7 +2166,7 @@ func (a *ConsumerActor) commitMessages(ctx context.Context, messages []ConsumerM
 		}
 		return a.commitInTx(ctx, offsets, floors)
 	}
-	cmd := NewUpdateOffsetsCmd(ctx, offsets)
+	cmd := NewUpdateOffsetsCmd(ctx, offsets, false)
 	if _, err := sendCmd(a, cmd, cmd.ResultChan()); err != nil {
 		return err
 	}
@@ -2266,7 +2265,7 @@ func (a *ConsumerActor) Acknowledge(messages ...ConsumerMessage) {
 		return
 	}
 
-	cmd := NewUpdateOffsetsCmd(context.Background(), offsets)
+	cmd := NewUpdateOffsetsCmd(context.Background(), offsets, true)
 	_, _ = sendCmd(a, cmd, cmd.ResultChan())
 }
 

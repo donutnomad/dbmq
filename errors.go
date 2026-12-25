@@ -32,15 +32,19 @@ func (e *ErrIllegalGeneration) Error() string {
 		e.ConsumerID, e.GroupID, e.SentGeneration, e.ServerGeneration)
 }
 
-// ErrRebalanceInProgress 当消费者在重新均衡期间尝试操作时返回此错误
-// 消费者应该通过重新加入消费组来处理此错误
-// 这确保了重新均衡过程的原子性和数据一致性
+// ErrRebalanceInProgress 尚未分到分区或正在重新均衡时，由 Poll 返回。每次启动后、协调器分配分区之前都会如此。
+// 继续调用 Poll 即可，不要关闭后重建消费者：重建后须重新等待分配，反复重建会一直分不到分区
 type ErrRebalanceInProgress struct {
 	GroupID string // 正在进行重新均衡的消费组ID
+
+	unsubscribed bool // 尚未调用 SubscribeTopics
 }
 
 func (e *ErrRebalanceInProgress) Error() string {
-	return fmt.Sprintf("rebalance in progress for group %s, consumer must rejoin", e.GroupID)
+	if e.unsubscribed {
+		return fmt.Sprintf("consumer of group %s has no partitions: SubscribeTopics has not been called", e.GroupID)
+	}
+	return fmt.Sprintf("rebalance in progress for group %s: waiting for partition assignment, keep calling Poll", e.GroupID)
 }
 
 // ErrUnknownTopicOrPartition 当操作针对不存在的Topic或分区时返回此错误

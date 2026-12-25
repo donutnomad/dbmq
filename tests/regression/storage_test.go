@@ -5,6 +5,7 @@ package regression
 import (
 	"context"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -239,4 +240,22 @@ func TestFetch_RecoversAfterFailures(t *testing.T) {
 	for ; calls < 40 && fetch(bg) < 500; calls++ {
 	}
 	assert.Less(t, calls, 25)
+
+	// 网络延迟高时，耗时取决于往返次数，减少条数并不会更快，也须恢复
+	const limit, timeout = 5, 1200 * time.Millisecond // 一次拉取约 400 毫秒
+	repo = messagerepo.New(openSlow(t, db, 50*time.Millisecond, 100<<20))
+	partition := uint(slices.IndexFunc(requests, func(r message.FetchRequest) bool { return len(seqsOf(t, db, "t", r.Partition)) > 0 }))
+	fetchOne := func(timeout time.Duration) int {
+		ctx, cancel := context.WithTimeout(bg, timeout)
+		defer cancel()
+		got, _ := repo.Fetch(ctx, "t", partition, 0, limit)
+		return len(got)
+	}
+	require.Equal(t, limit, fetchOne(time.Minute))
+	for range 30 {
+		require.Zero(t, fetchOne(time.Nanosecond))
+	}
+	for calls = 1; calls < 50 && fetchOne(timeout) < limit; calls++ {
+	}
+	assert.Less(t, calls, 50)
 }

@@ -1287,7 +1287,7 @@ func TestConsumerActor_LateCommitInTx(t *testing.T) {
 			require.NoError(t, actor.clearAndFetchOffsetsForNewAssignment(context.Background(), actor.generationID+1, []types.PartitionInfo{p}))
 		},
 		"事务外提交": func(actor *ConsumerActor, d *delivery, seq int64) {
-			actor.handleUpdateOffsets(acked{{p, d}: seq})
+			actor.handleUpdateOffsets(acked{{p, d}: seq}, false)
 			actor.handleCommitted(actor.handlePrepareCommit(prepare(false, acked{{p, d}: seq})))
 		},
 	} {
@@ -3197,6 +3197,24 @@ func TestPosition_Compact(t *testing.T) {
 	require.ElementsMatch(t, []*delivery{used, tried, lowest}, pos.others)
 	pos = position{seq: 200, from: &delivery{id: 200, base: 1}}.max(pos).compact()
 	require.ElementsMatch(t, []*delivery{used, tried}, pos.others, "起点最小的是最近一次投递")
+}
+
+// 进度整行丢失后，不得再认为丢失的部分是自己写入的：其后由其他消费者处理的，攒批只提交最后一条时就发现不了
+func TestConsumerActor_WrittenAfterProgressRowLost(t *testing.T) {
+	p := types.PartitionInfo{Topic: "t"}
+	mocks := newMockConsumerRepos()
+	actor := NewConsumerActor(ConsumerConfig{GroupID: "g"}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+	require.NoError(t, actor.clearAndFetchOffsetsForNewAssignment(context.Background(), 5, []types.PartitionInfo{p}))
+	start := actor.consumedSeqs[p]
+	seq := start + 10
+	actor.handleUpdateOffsets(acked{{p, &delivery{id: 1, epoch: actor.epoch}}: seq}, false)
+	actor.handleCommitted(actor.handlePrepareCommit(prepare(false, nil)))
+	require.Equal(t, seq, actor.handlePollSnapshot(nil, 0).Written[p])
+
+	mocks.progress.setCommittedOffsets(nil)
+	require.NoError(t, actor.clearAndFetchOffsetsForNewAssignment(context.Background(), 6, []types.PartitionInfo{p}))
+	require.Equal(t, start, actor.consumedSeqs[p])
+	require.LessOrEqual(t, actor.handlePollSnapshot(nil, 0).Written[p], start)
 }
 
 // 尚未提交的消息已由其他消费者处理时，其后的投递须报错一次；由本消费者自己写入的进度不算，也不得接连报错

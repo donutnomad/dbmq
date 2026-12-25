@@ -764,6 +764,19 @@ func TestCommit_InUserTransactionAckDropped(t *testing.T) {
 			h.finish(20, fresh)
 		})
 	}
+	t.Run("事务之外提交已移走的分区", func(t *testing.T) { // 按约定忽略并返回 nil，与之后处理的消息无关
+		t.Parallel()
+		h, ms := newHandover(t, 2, 20)
+		fresh := h.join("fresh", 500*time.Millisecond)
+		waitReady(t, fresh)
+		h.nextBeat()
+		h.nextBeat()
+		require.NoError(t, h.slow.CommitMessages(bg, ms...))
+		send(t, newProducer(t, h.db), "t", 20)
+		var next []dbmq.ConsumerMessage
+		require.Eventually(t, func() bool { next = poll(t, h.slow); return len(next) > 0 }, readyTimeout, 10*time.Millisecond)
+		require.NoError(t, inTx(h, h.slow, func() {}, next))
+	})
 	t.Run("主库切换", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)

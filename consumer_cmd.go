@@ -205,11 +205,12 @@ func NewCommitFailedCmd(ctx context.Context, c PendingCommit, rejected acked) Co
 
 type UpdateOffsetsCmd struct {
 	BaseCmd[struct{}]
-	Offsets acked
+	Offsets      acked
+	Acknowledged bool // 由 Acknowledge 确认，而不是 CommitMessages
 }
 
-func NewUpdateOffsetsCmd(ctx context.Context, offsets acked) UpdateOffsetsCmd {
-	return UpdateOffsetsCmd{BaseCmd: NewBaseCmd[struct{}](ctx), Offsets: offsets}
+func NewUpdateOffsetsCmd(ctx context.Context, offsets acked, acknowledged bool) UpdateOffsetsCmd {
+	return UpdateOffsetsCmd{BaseCmd: NewBaseCmd[struct{}](ctx), Offsets: offsets, Acknowledged: acknowledged}
 }
 
 // ========== 命令发送 ==========
