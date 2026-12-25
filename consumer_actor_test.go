@@ -18,6 +18,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/domain/topic"
 	"github.com/donutnomad/dbmq/internal/types"
 	"github.com/donutnomad/dbmq/logger"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1161,7 +1162,7 @@ func TestConsumerActor_ProgressLost(t *testing.T) {
 	require.EqualValues(t, 100, snapshot().Offsets[p])
 	actor.Acknowledge(late)
 	require.EqualValues(t, 100, snapshot().Offsets[p], "切换之前投递的消息不能再确认")
-	cmd := NewPollSnapshotCmd(context.Background(), map[types.PartitionInfo]int64{p: 110}, stale.Epoch)
+	cmd := NewPollSnapshotCmd(context.Background(), []*consumerprogress.Progress{{Topic: "t", LastConsumedSeq: 110, GenerationID: 5}}, stale.Epoch)
 	snap, err := sendCmd(actor, cmd, cmd.ResultChan())
 	require.NoError(t, err)
 	require.EqualValues(t, 100, snap.Offsets[p], "切换之前读到的进度不能再使用")
@@ -1194,54 +1195,79 @@ func TestConsumerActor_ProgressLost(t *testing.T) {
 	beat()
 	epoch = snapshot().Epoch
 	actor.Stop()
-	require.Equal(t, epoch, actor.lostEpoch)
+	require.Equal(t, epoch, actor.validEpoch[p])
 }
 
-// 其他实例持有过的分区，此前投递的消息可能已由它处理，不能再提交；不影响其他分区。
+// 其他实例推进过的分区，此前投递的消息已由它处理，不能再提交；不影响其他分区。
 func TestConsumerActor_PartitionTaken(t *testing.T) {
 	p, q := types.PartitionInfo{Topic: "t"}, types.PartitionInfo{Topic: "t", Partition: 1}
 	mocks := newMockConsumerRepos()
 	actor := NewConsumerActor(ConsumerConfig{GroupID: "g"}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
-	assign := func(generation, writtenBy uint, partitions ...types.PartitionInfo) {
-		mocks.progress.setCommittedOffsets([]*consumerprogress.Progress{
-			{Topic: "t", LastConsumedSeq: 20, GenerationID: writtenBy},
+	progress := func(seq int64, writtenBy uint) []*consumerprogress.Progress { // 分区 p 的进度，q 不变
+		return []*consumerprogress.Progress{
+			{Topic: "t", LastConsumedSeq: seq, GenerationID: writtenBy},
 			{Topic: "t", Partition: 1, LastConsumedSeq: 20, GenerationID: 1},
-		})
+		}
+	}
+	assign := func(generation uint, current []*consumerprogress.Progress, partitions ...types.PartitionInfo) {
+		t.Helper()
+		mocks.progress.setCommittedOffsets(current)
 		require.NoError(t, actor.clearAndFetchOffsetsForNewAssignment(context.Background(), generation, partitions))
 	}
-	delivered := func() acked { return acked{{p, actor.epoch}: 30, {q, actor.epoch}: 30} }
-	check := func(offsets acked, valid bool) {
-		t.Helper()
-		pending := actor.handlePrepareCommit(true, offsets)
-		if !valid {
-			require.ErrorIs(t, pending.Rejected, errOutdated)
-			seqs, _ := actor.valid(offsets)
-			require.Equal(t, map[types.PartitionInfo]int64{q: 30}, seqs)
-			return
-		}
-		require.NoError(t, pending.Rejected)
-		require.Len(t, pending.Offsets, 2)
+	delivered := func() acked { return acked{{p, actor.epoch}: 90, {q, actor.epoch}: 90} }
+	valid := func(offsets acked) map[types.PartitionInfo]bool {
+		seqs, _ := actor.valid(offsets)
+		return lo.MapValues(seqs, func(int64, types.PartitionInfo) bool { return true })
 	}
+	both, onlyQ := map[types.PartitionInfo]bool{p: true, q: true}, map[types.PartitionInfo]bool{q: true}
 
-	assign(5, 1, p, q)
+	assign(5, progress(20, 1), p, q)
 	first := delivered()
-	check(first, true)
-	assign(6, 5, p, q) // 一直持有
-	check(first, true)
-	require.EqualValues(t, 5, actor.known(map[types.PartitionInfo]int64{p: 0})[p].OwnedSince)
+	assign(6, progress(20, 1), p, q)
+	require.Equal(t, both, valid(first), "一直持有")
+	assign(7, progress(30, 5), p, q) // 自己在事务中提交的
+	require.Equal(t, both, valid(first))
+	assign(8, progress(31, 4), p, q) // 原持有者在本实例读取进度之后才提交
+	require.Equal(t, onlyQ, valid(first))
 
-	assign(7, 5, q) // 移走后又回来
-	require.ErrorIs(t, actor.handlePrepareCommit(true, first).Rejected, errPartitionRevoked)
-	assign(8, 5, p, q)
-	check(first, false)
 	second := delivered()
-	check(second, true)
+	assign(12, progress(32, 10), p, q) // 其间曾移走，而本实例没有察觉
+	require.Equal(t, onlyQ, valid(second))
+	third := delivered()
+	actor.handlePollSnapshot(progress(33, 12), actor.epoch)
+	require.Equal(t, both, valid(third))
+	actor.handlePollSnapshot(progress(34, 10), actor.epoch) // 中间的持有者之后才提交
+	require.Equal(t, onlyQ, valid(third))
+	require.EqualValues(t, 34, actor.consumedSeqs[p])
 
-	assign(10, 9, p, q) // 其间曾移走，而本实例没有察觉
-	check(second, false)
-	check(delivered(), true)
-	require.EqualValues(t, 10, actor.known(map[types.PartitionInfo]int64{p: 0})[p].OwnedSince)
-	require.EqualValues(t, 5, actor.known(map[types.PartitionInfo]int64{q: 0})[q].OwnedSince)
+	fourth := delivered()
+	assign(13, progress(34, 10), q)
+	assign(14, progress(34, 10), p, q) // 移走后又回来
+	require.Equal(t, onlyQ, valid(fourth))
+	known := actor.known(map[types.PartitionInfo]int64{p: 0, q: 0})
+	require.Equal(t, []uint{14}, known[p].Generations)
+	require.Equal(t, []uint{5, 6, 7, 8, 12, 13, 14}, known[q].Generations)
+	for g := range uint(50) {
+		assign(15+g, progress(34, 10), p, q)
+	}
+	require.Len(t, actor.known(map[types.PartitionInfo]int64{q: 0})[q].Generations, maxGenerations)
+	require.Contains(t, actor.generations, uint(64))
+}
+
+// 事务中的提交被拒绝后，其中仍持有的分区全部重新投递；此前投递的不能再提交，否则会越过随事务回滚的消息。
+func TestConsumerActor_RejectedCommit(t *testing.T) {
+	p, q, r := types.PartitionInfo{Topic: "t"}, types.PartitionInfo{Topic: "t", Partition: 1}, types.PartitionInfo{Topic: "t", Partition: 2}
+	mocks := newMockConsumerRepos()
+	actor := NewConsumerActor(ConsumerConfig{GroupID: "g"}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+	require.NoError(t, actor.clearAndFetchOffsetsForNewAssignment(context.Background(), 5, []types.PartitionInfo{q, r}))
+	e := actor.epoch
+	require.ErrorIs(t, actor.handlePrepareCommit(true, acked{{p, e}: 10, {q, e}: 10}).Rejected, errPartitionRevoked)
+	require.ErrorIs(t, actor.handlePrepareCommit(true, acked{{q, e}: 20}).Rejected, errOutdated, "同一分区的下一批")
+	require.NoError(t, actor.handlePrepareCommit(true, acked{{r, e}: 10}).Rejected, "不影响其他分区")
+	epoch := actor.epoch
+	require.NoError(t, actor.handlePrepareCommit(true, acked{{q, epoch}: 10}).Rejected, "重新投递的")
+	require.ErrorIs(t, actor.handlePrepareCommit(true, acked{{q, e}: 20}).Rejected, errOutdated)
+	require.Equal(t, epoch, actor.epoch, "已作废的再次提交，不得使重新投递的也作废")
 }
 
 // 数据库只是偶尔很慢时，前面的写入失败不得使其他排队的提交也失败。

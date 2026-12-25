@@ -176,8 +176,8 @@ func (c *Consumer) CommitMessage(ctx context.Context, msg ConsumerMessage) error
 // 其他情况下，返回 nil 表示这批消息的进度已写入。此前由 Acknowledge 确认的通常会一并写入，但不保证，需要时调用 CommitSync
 //
 // ctx 用于控制超时。ConsumerConfig.DB 按 ctx 返回事务时，进度随该事务提交；事务回滚后，消息会重新投递。
-// 此时，上述忽略的情况，以及重新均衡时其中有消息已由分区的原持有者处理的，都返回错误，应回滚该事务，否则业务会重复执行。
-// 不要反复重试同一批，应继续 Poll，等待重新投递
+// 此时，上述忽略的情况，以及重新均衡时其中有消息已由分区的其他持有者处理的，都返回错误，应回滚该事务，否则业务会重复执行。
+// 不要重试同一批，应继续 Poll：这批消息所在的分区中，尚未处理的会立即重新投递，此前投递的不能再提交
 // 在事务中应使用本方法或 CommitMessage，不要用 Acknowledge 加 CommitSync：
 // 自动提交模式下，消息确认后不会再次投递；手动提交模式下，若确认后没有调用 CommitSync 就回滚，消息仍会随之后的提交被越过
 func (c *Consumer) CommitMessages(ctx context.Context, messages ...ConsumerMessage) error {

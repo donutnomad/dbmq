@@ -173,10 +173,13 @@ func (c ConsumerConfig) GetPollFetchLimit() int {
 
 // ConsumerMessage 消费者接收到的消息（重复定义，为了保持兼容性）
 type ConsumerMessage struct {
-	Topic     string            // 消息所属的Topic
-	Partition uint              // 消息所属的分区
-	ID        int64             // 消息的ID
-	Seq       int64             // 消费序号，决定消费顺序和提交位置；手工构造消息用于确认时必须填写
+	Topic     string // 消息所属的Topic
+	Partition uint   // 消息所属的分区
+	ID        int64  // 消息的ID
+	// Seq 消费序号，决定消费顺序和提交位置；手工构造消息用于确认时必须填写。
+	// 应尽量用 Poll 返回的消息确认：重新构造的（如经 JSON 传给其他进程再传回）无法得知是何时投递的，
+	// 重新均衡或故障切换后迟到的提交不会被识别，可能使业务重复执行，或越过需要重新投递的消息
+	Seq       int64
 	Key       string            // 消息Key
 	Value     []byte            // 消息内容
 	Headers   map[string]string // 消息头

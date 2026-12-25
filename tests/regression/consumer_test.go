@@ -770,7 +770,7 @@ func TestProgress_Commit(t *testing.T) {
 			require.NoError(t, db.Raw("SELECT @@server_uuid").Scan(&server).Error)
 			commit := func(repo consumerprogress.Repo, generation uint, seqs, known map[types.PartitionInfo]int64, wait bool) (locked, stale map[types.PartitionInfo]bool, err error) {
 				skipped, err := repo.Commit(ctx, "g", generation, server, seqs, lo.MapValues(known, func(seq int64, _ types.PartitionInfo) consumerprogress.Known {
-					return consumerprogress.Known{Seq: seq}
+					return consumerprogress.Known{Seq: seq, Generations: []uint{generation}}
 				}), wait)
 				assert.Empty(t, skipped.Advanced)
 				return skipped.Locked, skipped.Stale, err
@@ -885,7 +885,7 @@ func TestProgress_Commit(t *testing.T) {
 	}
 }
 
-// 在事务中提交时，识别出得知位置之后又由原持有者推进的分区，不写入它们。
+// 在事务中提交时，识别出得知位置之后又由其他持有者推进的分区，不写入它们。
 func TestProgress_CommitAdvanced(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -894,24 +894,25 @@ func TestProgress_CommitAdvanced(t *testing.T) {
 	require.NoError(t, db.Raw("SELECT @@server_uuid").Scan(&server).Error)
 	repo := consumerprogressrepo.New(db)
 	require.NoError(t, repo.BatchCommitOffsets(bg, "g", 5, map[types.PartitionInfo]int64{at(0): 10, at(1): 10, at(2): 10, at(3): 40}))
-	require.NoError(t, repo.BatchCommitOffsets(bg, "g", 6, map[types.PartitionInfo]int64{at(4): 10}))
+	require.NoError(t, repo.BatchCommitOffsets(bg, "g", 6, map[types.PartitionInfo]int64{at(4): 10, at(5): 10}))
 
-	seqs := map[types.PartitionInfo]int64{at(0): 30, at(1): 30, at(2): 30, at(3): 30, at(4): 30}
+	seqs := map[types.PartitionInfo]int64{at(0): 30, at(1): 30, at(2): 30, at(3): 30, at(4): 30, at(5): 30}
 	known := map[types.PartitionInfo]consumerprogress.Known{
-		at(0): {Seq: 10, OwnedSince: 6}, // 没有推进
-		at(1): {Seq: 9, OwnedSince: 6},
-		at(2): {Seq: 9, OwnedSince: 5}, // 由自己推进
-		at(3): {Seq: 9, OwnedSince: 6}, // 已超过要提交的位置
-		at(4): {Seq: 9, OwnedSince: 6},
+		at(0): {Seq: 10, Generations: []uint{6, 7}}, // 没有推进
+		at(1): {Seq: 9, Generations: []uint{6, 7}},
+		at(2): {Seq: 9, Generations: []uint{5, 7}}, // 由自己推进
+		at(3): {Seq: 9, Generations: []uint{6, 7}}, // 已超过要提交的位置
+		at(4): {Seq: 9, Generations: []uint{6, 7}},
+		at(5): {Seq: 9, Generations: []uint{5, 7}}, // 由中间的持有者推进
 	}
 	tx := db.Begin()
 	defer tx.Rollback()
 	skipped, err := consumerprogressrepo.New(tx).Commit(bg, "g", 7, server, seqs, known, true)
 	require.NoError(t, err)
-	assert.Equal(t, map[types.PartitionInfo]bool{at(1): true, at(3): true}, skipped.Advanced)
+	assert.Equal(t, map[types.PartitionInfo]bool{at(1): true, at(3): true, at(5): true}, skipped.Advanced)
 	assert.Empty(t, skipped.Stale)
 	require.NoError(t, tx.Commit().Error)
-	for p, want := range []int64{30, 10, 30, 40, 30} {
+	for p, want := range []int64{30, 10, 30, 40, 30, 10} {
 		assert.Equal(t, want, committed(t, db, "g", "t", uint(p)), "分区 %d", p)
 	}
 }

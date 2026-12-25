@@ -49,16 +49,17 @@ type PollSnapshotResult struct {
 	Unconfirmed   map[types.PartitionInfo]int64
 	UnconfirmedAt time.Time
 
-	Epoch    int64  // 见 ConsumerActor.epoch
-	ServerID string // 见 ConsumerActor.serverID
+	Epoch      int64                         // 见 ConsumerActor.epoch
+	ValidEpoch map[types.PartitionInfo]int64 // 见 ConsumerActor.validEpoch
+	ServerID   string                        // 见 ConsumerActor.serverID
 }
 type PollSnapshotCmd struct {
 	BaseCmd[PollSnapshotResult]
-	Committed map[types.PartitionInfo]int64 // 从数据库读到的进度，先据此推进消费位置，可为空
-	Epoch     int64                         // 读取时的 ConsumerActor.epoch，之后已变化的不能再推进
+	Committed []*consumerprogress.Progress // 从数据库读到的进度，先据此推进消费位置，可为空
+	Epoch     int64                        // 读取时的 ConsumerActor.epoch，之后已作废的分区不能再推进
 }
 
-func NewPollSnapshotCmd(ctx context.Context, committed map[types.PartitionInfo]int64, epoch int64) PollSnapshotCmd {
+func NewPollSnapshotCmd(ctx context.Context, committed []*consumerprogress.Progress, epoch int64) PollSnapshotCmd {
 	return PollSnapshotCmd{BaseCmd: NewBaseCmd[PollSnapshotResult](ctx), Committed: committed, Epoch: epoch}
 }
 
@@ -163,14 +164,13 @@ func NewCommittedCmd(ctx context.Context, c PendingCommit) CommittedCmd {
 // ReloadCmd 重新读取进度，见 ConsumerActor.handleReload
 type ReloadCmd struct {
 	BaseCmd[error]
-	GenerationID uint
+	GenerationID uint // 发现时的代际与 epoch，之后已重新读取过的不再重复
 	Epoch        int64
-	Advanced     []types.PartitionInfo
+	Rejected     acked // 在使用方的事务中提交时被拒绝的位置，见 ConsumerActor.reject
+	Stale        bool  // 其中有分区已有新代际的进度，即已移走而本实例尚未得知
 }
 
-func NewReloadCmd(ctx context.Context, generationID uint, epoch int64, advanced []types.PartitionInfo) ReloadCmd {
-	return ReloadCmd{BaseCmd: NewBaseCmd[error](ctx), GenerationID: generationID, Epoch: epoch, Advanced: advanced}
-}
+func NewReloadCmd(ctx context.Context) ReloadCmd { return ReloadCmd{BaseCmd: NewBaseCmd[error](ctx)} }
 
 type UpdateOffsetsCmd struct {
 	BaseCmd[struct{}]

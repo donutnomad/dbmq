@@ -13,15 +13,15 @@ var ErrLost = errors.New("consumer progress may have been lost in a database fai
 
 // Known 提交者所知的分区状态
 type Known struct {
-	Seq        int64 // 已知写入过的位置
-	OwnedSince uint  // 从哪个代际起一直持有该分区
+	Seq         int64  // 已知写入过的位置
+	Generations []uint // 一直持有该分区以来，提交者经历过的代际。不得为空
 }
 
 // Skipped Commit 没有写入的分区
 type Skipped struct {
 	Locked   map[types.PartitionInfo]bool // 被其他事务锁住，只在 wait 为 false 时有
 	Stale    map[types.PartitionInfo]bool // 已有新代际的进度
-	Advanced map[types.PartitionInfo]bool // 提交者得知位置之后，原持有者又推进了进度，其间的消息已由它处理。只在 wait 为 true 时检查
+	Advanced map[types.PartitionInfo]bool // 提交者得知位置之后，其他持有者又推进了进度，其间的消息已由它处理。只在 wait 为 true 时检查
 }
 
 // Repo 消费进度仓储接口

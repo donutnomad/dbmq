@@ -117,7 +117,7 @@ func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uin
 	db := r.db.WithContext(ctx)
 	lock := " FOR UPDATE SKIP LOCKED)"
 	if wait {
-		lock = " AND (`generation_id` >= ? OR `last_consumed_seq` <= ?) FOR UPDATE)"
+		lock = " FOR UPDATE)"
 	}
 	lowest := func(p types.PartitionInfo) int64 {
 		if k, ok := known[p]; ok {
@@ -134,11 +134,13 @@ func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uin
 		args := make([]any, 0, len(chunk)*8+3)
 		for i, p := range chunk {
 			selects[i] = "(SELECT `group_id`, `topic`, `partition`, GREATEST(`last_consumed_seq`, ?) AS `seq` FROM " + table +
-				" WHERE `group_id` = ? AND `topic` = ? AND `partition` = ? AND `generation_id` <= ? AND `last_consumed_seq` >= ?" + lock
+				" WHERE `group_id` = ? AND `topic` = ? AND `partition` = ? AND `generation_id` <= ? AND `last_consumed_seq` >= ?"
 			args = append(args, consumedSeqs[p], groupID, p.Topic, p.Partition, generationID, lowest(p))
-			if wait {
-				args = append(args, known[p].OwnedSince, known[p].Seq)
+			if k, ok := known[p]; ok && wait {
+				selects[i] += " AND (`last_consumed_seq` <= ? OR `generation_id` IN ?)"
+				args = append(args, k.Seq, k.Generations)
 			}
+			selects[i] += lock
 		}
 		// NO_MERGE 避免只有一个分区时派生表并入外层，SKIP LOCKED 随之失效；
 		// STRAIGHT_JOIN 与 FORCE INDEX 避免表只有几行时优化器先扫描全表，锁住所有分区
@@ -165,6 +167,7 @@ func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uin
 			return c.PartitionInfo(), c
 		})
 		for _, p := range chunk {
+			k, ok := known[p]
 			switch c := progress[p]; {
 			case c == nil:
 				missing[p] = consumedSeqs[p]
@@ -172,7 +175,7 @@ func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uin
 				skipped.Stale[p] = true
 			case c.LastConsumedSeq < lowest(p):
 				return skipped, fmt.Errorf("%w: progress of %s-%d went back from %d to %d", consumerprogress.ErrLost, p.Topic, p.Partition, lowest(p), c.LastConsumedSeq)
-			case wait && c.GenerationID < known[p].OwnedSince && c.LastConsumedSeq > known[p].Seq:
+			case wait && ok && c.LastConsumedSeq > k.Seq && !slices.Contains(k.Generations, c.GenerationID):
 				skipped.Advanced[p] = true
 			case c.LastConsumedSeq < consumedSeqs[p]:
 				skipped.Locked[p] = true
