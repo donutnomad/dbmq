@@ -19,13 +19,16 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/manualassignmentrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
+	"github.com/donutnomad/dbmq/logger"
 	"github.com/google/uuid"
 )
 
 const leaderLockName = "dbmq:coordinator"
 
 type CoordinatorConfig struct {
-	LockTable              string        // dbleader所在的表名（必填）。InitDB 只创建 mq_coordinator_leader_lock，使用其他表名时先调用 AdminClient.InitLeaderLock
+	// LockTable dbleader 所在的表名（必填），如 mq_coordinator_leader_lock（由 InitDB 创建）。使用其他表名时先调用 AdminClient.InitLeaderLock。
+	// 同一个库的所有协调器必须相同：不同时各有一个 Leader，会不停地互相触发重新均衡
+	LockTable              string
 	NodeAddr               string        // 节点地址标识（必填），用于在锁表中辨认 Leader。会附加随机后缀，各实例相同也能正确选主
 	DB                     interfaces.DB // 数据库连接
 	HeartbeatTimeout       time.Duration // 消费者心跳超时时间，超过此时间认为消费者已死亡
@@ -107,7 +110,11 @@ func instanceAddr(nodeAddr string) string {
 	return string(addr[:min(len(addr), 55)]) + "#" + uuid.NewString()[:8]
 }
 
+// Start 启动协调器。连接的是只读实例时记录错误并继续重试
 func (c *Coordinator) Start() {
+	if err := interfaces.CheckWritable(c.config.DB); err != nil {
+		logger.GetLogger().Error("协调器连接的是只读实例，无法工作", "component", "coordinator", "error", err)
+	}
 	c.manager.Online() // Stop 会使其下线
 	c.manager.Start()
 	c.sequencer.start()

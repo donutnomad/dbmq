@@ -309,8 +309,12 @@ func (a *dbmqAPI) ResendMessages(ctx context.Context, req ResendMessagesReq) (Re
 		return ResendMessagesResp{}, badRequest("messages cannot be empty")
 	}
 
-	if a.deps.Producer == nil {
-		return ResendMessagesResp{}, fmt.Errorf("producer not configured")
+	producer := a.deps.Producer
+	if producer == nil { // 启动时连接的是只读实例，此后可能已经恢复
+		var err error
+		if producer, err = dbmq.NewProducer(dbmq.ProducerConfig{DB: a.deps.DB}); err != nil {
+			return ResendMessagesResp{}, err
+		}
 	}
 
 	results := make([]ResendResult, 0, len(req.Messages))
@@ -363,7 +367,7 @@ func (a *dbmqAPI) ResendMessages(ctx context.Context, req ResendMessagesReq) (Re
 		}
 
 		// 发送消息
-		sendResult, err := a.deps.Producer.Send(ctx, dbmq.ProducerMessage{
+		sendResult, err := producer.Send(ctx, dbmq.ProducerMessage{
 			Topic:   targetTopic,
 			Key:     key,
 			Value:   originalMsg.Body,

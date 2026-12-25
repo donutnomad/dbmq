@@ -1,6 +1,13 @@
 package dbmq
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/donutnomad/dbmq/internal/interfaces"
+)
+
+// ErrReadOnly 启动时发现连接的是只读实例，如误用了从库或读写分离的地址。计划内切换主库期间也会短暂如此，稍后重试即可
+var ErrReadOnly = interfaces.ErrReadOnly
 
 // ErrCoordinatorNotLeader 当请求发送到不是当前领导者的协调器时返回此错误
 // 这有助于客户端重定向到正确的领导者节点

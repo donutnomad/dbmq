@@ -29,7 +29,7 @@ type Deps struct {
 	ClusterQuery  query.ClusterQuery
 
 	AdminClient          *dbmq.AdminClient
-	Producer             *dbmq.Producer // 用于重发消息。没有 Redis，不发送通知：空闲的消费者最长在一次 Poll 的 timeout 后收到
+	Producer             *dbmq.Producer // 用于重发消息，启动时连接的是只读实例则为 nil。没有 Redis，不发送通知：空闲的消费者最长在一次 Poll 的 timeout 后收到
 	ManualAssignmentRepo manualassignment.Repo
 	ConsumerGroupRepo    consumergroup.Repo
 	HeartbeatRepo        heartbeat.Repo

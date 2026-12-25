@@ -3,6 +3,7 @@ package dbmqapi
 import (
 	"context"
 	"strconv"
+	"unicode/utf8"
 
 	"github.com/donutnomad/dbmq/internal/domain/manualassignment"
 	"github.com/donutnomad/dbmq/internal/domain/topic"
@@ -34,6 +35,9 @@ func NewManualAssignmentAPI(deps *Deps) ManualAssignmentAPI {
 }
 
 func (a *manualAssignmentAPI) Create(ctx context.Context, req CreateManualAssignmentReq) (ManualAssignmentResp, error) {
+	if utf8.RuneCountInString(req.GroupID) > 255 || utf8.RuneCountInString(req.ConsumerIDPattern) > 255 {
+		return ManualAssignmentResp{}, badRequest("group_id and consumer_id_pattern must not exceed 255 characters")
+	}
 	// 名称或分区写错的规则不会生效，也没有任何提示
 	t, err := a.topics.Get(ctx, req.Topic)
 	if err != nil {

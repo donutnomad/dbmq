@@ -102,8 +102,12 @@ type cachedTopicMetadata struct {
 	expiresAt time.Time
 }
 
+// NewProducer 创建生产者。连接的是只读实例时返回 ErrReadOnly
 func NewProducer(config ProducerConfig) (*Producer, error) {
 	config.DB = interfaces.Plain(config.DB)
+	if err := interfaces.CheckWritable(config.DB); err != nil {
+		return nil, err
+	}
 	return &Producer{
 		config:             config,
 		redis:              config.Redis,
@@ -114,16 +118,13 @@ func NewProducer(config ProducerConfig) (*Producer, error) {
 	}, nil
 }
 
+// MustNewProducer 同 NewProducer，出错时 panic
 func MustNewProducer(config ProducerConfig) *Producer {
-	config.DB = interfaces.Plain(config.DB)
-	return &Producer{
-		config:             config,
-		redis:              config.Redis,
-		topicMetadataCache: sync.Map{},
-		roundRobinCounters: sync.Map{},
-		topicRepo:          topicrepo.New(config.DB),
-		messageRepo:        messagerepo.New(config.DB),
+	p, err := NewProducer(config)
+	if err != nil {
+		panic(err)
 	}
+	return p
 }
 
 func (p *Producer) Send(ctx context.Context, msg ProducerMessage) (*SendResult, error) {

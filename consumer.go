@@ -61,10 +61,13 @@ func WithConsumerNotifier(notifier Notifier) ConsumerOption {
 	}
 }
 
-// NewConsumer 创建一个新的消费者实例
+// NewConsumer 创建一个新的消费者实例。连接的是只读实例时返回 ErrReadOnly
 // 可选参数 opts 用于自定义配置，如注入自定义的 Repo 实现
 func NewConsumer(config ConsumerConfig, opts ...ConsumerOption) (*Consumer, error) {
 	config.DB = interfaces.Plain(config.DB)
+	if err := interfaces.CheckWritable(config.DB); err != nil {
+		return nil, err
+	}
 
 	config.AutoCommitInterval = config.GetAutoCommitInterval()
 

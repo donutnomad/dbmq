@@ -33,6 +33,7 @@ func NewAdminClient(db repo.DB) *AdminClient {
 	}
 }
 
+// InitDB 创建缺少的表、列与索引。连接的是只读实例时返回 ErrReadOnly
 func (ac *AdminClient) InitDB() error {
 	return migration.ApplySchemas(ac.db)
 }
@@ -258,6 +259,9 @@ func (ac *AdminClient) validateTopicRequest(ctx context.Context, req NewTopicReq
 
 	if req.NumPartitions <= 0 {
 		return &ErrInvalidTopic{fmt.Sprintf("number of partitions must be positive, got %d", req.NumPartitions)}
+	}
+	if int64(req.NumPartitions) > math.MaxUint32 { // sql_mode 非严格时，数据库会截断而不报错
+		return &ErrInvalidTopic{fmt.Sprintf("too many partitions: %d", req.NumPartitions)}
 	}
 
 	// 验证Topic名称格式（模仿Kafka的验证规则）

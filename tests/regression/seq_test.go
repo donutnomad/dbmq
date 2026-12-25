@@ -800,6 +800,21 @@ func TestInitDB_Charset(t *testing.T) {
 }
 
 // 数据库开启 sql_safe_updates 时也能迁移、回滚和删除 Topic，且不影响使用方的会话设置。
+// v0.1.x 没有手动分配表：迁移后不执行 InitDB 也必须能消费
+func TestMigration_WithoutManualAssignments(t *testing.T) {
+	t.Parallel()
+	db := newLegacyDB(t, 3, 1)
+	require.NoError(t, db.Exec("DROP TABLE mq_manual_partition_assignments").Error)
+	require.NoError(t, dbmq.NewAdminClient(db).MigrateToSeq(bg, false))
+
+	coord := newCoordinator(db)
+	coord.Start()
+	defer coord.Stop()
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g", ClientID: "c"}, "t")
+	waitReady(t, c)
+	assert.Len(t, poll(t, c), 2)
+}
+
 func TestMigration_SafeUpdates(t *testing.T) {
 	t.Parallel()
 	db := openDB(t, dbName(t, newLegacyDB(t, 3, 1)), "sql_safe_updates", "1")

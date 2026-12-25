@@ -49,6 +49,10 @@ type Server struct {
 func newDeps(db interfaces.DB) *Deps {
 	now := time.Now()
 	db = interfaces.Plain(db)
+	producer, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db}) // 用于重发消息
+	if err != nil {                                                // 监控仍可使用
+		slog.Error("DBMQ API is connected to a read-only database, write operations will fail", "error", err)
+	}
 	return &Deps{
 		DB:                   db,
 		TopicQuery:           query.NewTopicQuery(db),
@@ -56,7 +60,7 @@ func newDeps(db interfaces.DB) *Deps {
 		MessageQuery:         query.NewMessageQuery(db),
 		ClusterQuery:         query.NewClusterQuery(db),
 		AdminClient:          dbmq.NewAdminClient(db),
-		Producer:             dbmq.MustNewProducer(dbmq.ProducerConfig{DB: db}), // 创建 Producer 用于重发消息
+		Producer:             producer,
 		ManualAssignmentRepo: manualassignmentrepo.New(db),
 		ConsumerGroupRepo:    consumergrouprepo.New(db),
 		HeartbeatRepo:        heartbeatrepo.New(db),

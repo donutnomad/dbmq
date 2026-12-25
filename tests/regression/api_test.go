@@ -108,6 +108,20 @@ func TestAPI_InvalidInput(t *testing.T) {
 	assert.Equal(t, lo.ToPtr(5), desc["r"].Config.RetentionHours)
 }
 
+// sql_mode 非严格时，数据库会截断越界的参数而不报错
+func TestAPI_InvalidInputLooseMode(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	call := newAPI(t, openDB(t, dbName(t, db), "sql_mode", "''"))
+	long := strings.Repeat("x", 300)
+	assert.Equal(t, http.StatusBadRequest, call("POST", "/topics", `{"name":"a","numPartitions":4294967296}`, nil))
+	assert.Equal(t, http.StatusBadRequest, call("POST", "/manual-assignments", `{"group_id":"`+long+`","consumer_id_pattern":"*","topic":"t","partition":0}`, nil))
+	assert.Equal(t, http.StatusBadRequest, call("POST", "/manual-assignments", `{"group_id":"g","consumer_id_pattern":"`+long+`","topic":"t","partition":0}`, nil))
+	assert.EqualValues(t, 1, countRows(t, db, "mq_topics"))
+	assert.EqualValues(t, 0, countRows(t, db, "mq_manual_partition_assignments"))
+}
+
 func countRows(t *testing.T, db *gorm.DB, table string) (n int64) {
 	t.Helper()
 	require.NoError(t, db.Table(table).Count(&n).Error)
