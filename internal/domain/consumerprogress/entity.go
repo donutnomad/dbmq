@@ -15,6 +15,7 @@ type Progress struct {
 	SubscriptionRegisteredAt   time.Time // 消费组首次订阅此分区的时间
 	SubscriptionStartWatermark int64     // 订阅时topic的最新消息序号(seq)
 	GenerationID               uint      // 最后更新此记录时的代际ID
+	LastDelivery               int64     // 进度由哪次投递写入，见 Offset.Delivery
 	Metadata                   string    // 可选的元数据信息
 	UpdatedAt                  time.Time // 更新时间
 }

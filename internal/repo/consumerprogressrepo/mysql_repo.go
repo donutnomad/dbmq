@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"slices"
 	"strings"
 	"time"
@@ -49,7 +48,7 @@ func (r *mysqlRepo) GetCommittedOffsets(ctx context.Context, groupID string, par
 func (r *mysqlRepo) read(ctx context.Context, groupID string, partitions []types.PartitionInfo, lock bool) ([]*consumerprogress.Progress, string, error) {
 	columns := []string{
 		"`group_id`", "`topic`", "`partition`", "`last_consumed_seq`", "`subscription_registered_at`",
-		"`subscription_start_watermark`", "`generation_id`", "`metadata`", "`updated_at`",
+		"`subscription_start_watermark`", "`generation_id`", "`last_delivery`", "`metadata`", "`updated_at`",
 	}
 	args := make([]any, 0, len(partitions)*3)
 	for _, p := range partitions {
@@ -98,47 +97,52 @@ func (r *mysqlRepo) CommitOffset(ctx context.Context, groupID string, generation
 }
 
 func (r *mysqlRepo) BatchCommitOffsets(ctx context.Context, groupID string, generationID uint, consumedIDs map[types.PartitionInfo]int64) error {
-	if len(consumedIDs) == 0 {
+	return r.commitMissing(ctx, groupID, generationID, lo.MapValues(consumedIDs, func(seq int64, _ types.PartitionInfo) consumerprogress.Offset {
+		return consumerprogress.Offset{Seq: seq}
+	}))
+}
+
+// commitMissing 写入尚无进度的分区。已有进度时按 BatchCommitOffsets 处理，此时不知道是否有其他投递写入过，因此不记录标识
+func (r *mysqlRepo) commitMissing(ctx context.Context, groupID string, generationID uint, offsets map[types.PartitionInfo]consumerprogress.Offset) error {
+	if len(offsets) == 0 {
 		return nil
 	}
 	now := time.Now()
 	// 进度只进不退：旧代际的写入被忽略，同代际或新代际写入更小的 seq 时保留原进度。
-	// 赋值按顺序生效，generation_id 参与其他列的判断，必须在它们之后更新
-	const updates = "`last_consumed_seq` = IF(VALUES(`generation_id`) >= `generation_id`, GREATEST(VALUES(`last_consumed_seq`), `last_consumed_seq`), `last_consumed_seq`)," +
+	// 赋值按顺序生效，generation_id 与 last_consumed_seq 参与其他列的判断，必须在它们之后更新
+	const updates = "`last_delivery` = IF(VALUES(`generation_id`) >= `generation_id` AND VALUES(`last_consumed_seq`) > `last_consumed_seq`, 0, `last_delivery`)," +
+		" `last_consumed_seq` = IF(VALUES(`generation_id`) >= `generation_id`, GREATEST(VALUES(`last_consumed_seq`), `last_consumed_seq`), `last_consumed_seq`)," +
 		" `updated_at` = IF(VALUES(`generation_id`) >= `generation_id`, VALUES(`updated_at`), `updated_at`)," +
 		" `generation_id` = GREATEST(VALUES(`generation_id`), `generation_id`)"
-	return r.upsert(ctx, "`group_id`, `topic`, `partition`, `last_consumed_seq`, `generation_id`, `updated_at`", updates, sortedPartitions(consumedIDs), func(p types.PartitionInfo) []any {
-		return []any{groupID, p.Topic, p.Partition, consumedIDs[p], generationID, now}
+	return r.upsert(ctx, "`group_id`, `topic`, `partition`, `last_consumed_seq`, `last_delivery`, `generation_id`, `updated_at`", updates, sortedPartitions(offsets), func(p types.PartitionInfo) []any {
+		return []any{groupID, p.Topic, p.Partition, offsets[p].Seq, offsets[p].Delivery, generationID, now}
 	})
 }
 
-func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uint, serverID string, consumedSeqs map[types.PartitionInfo]int64, known map[types.PartitionInfo]consumerprogress.Known, wait bool) (consumerprogress.Skipped, error) {
+func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uint, serverID string, offsets map[types.PartitionInfo]consumerprogress.Offset, wait bool) (consumerprogress.Skipped, error) {
 	table := ProgressPO{}.TableName()
 	db := r.db.WithContext(ctx)
 	lock := " FOR UPDATE SKIP LOCKED)"
 	if wait {
 		lock = " FOR UPDATE)"
 	}
-	lowest := func(p types.PartitionInfo) int64 {
-		if k, ok := known[p]; ok {
-			return k.Seq
-		}
-		return math.MinInt64
-	}
+	const untouched = "(`last_consumed_seq` <= ? OR `last_delivery` = ?)" // 没有被其他投递处理过，见 consumerprogress.Offset
 	skipped := consumerprogress.Skipped{
 		Locked: make(map[types.PartitionInfo]bool), Stale: make(map[types.PartitionInfo]bool), Advanced: make(map[types.PartitionInfo]bool),
 	}
-	missing := make(map[types.PartitionInfo]int64)
-	for chunk := range slices.Chunk(sortedPartitions(consumedSeqs), commitChunkSize) {
+	missing := make(map[types.PartitionInfo]consumerprogress.Offset)
+	for chunk := range slices.Chunk(sortedPartitions(offsets), commitChunkSize) {
 		selects := make([]string, len(chunk))
-		args := make([]any, 0, len(chunk)*8+3)
+		args := make([]any, 0, len(chunk)*11+3)
 		for i, p := range chunk {
-			selects[i] = "(SELECT `group_id`, `topic`, `partition`, GREATEST(`last_consumed_seq`, ?) AS `seq` FROM " + table +
+			// 不在事务中时照常写入，但清除标识：否则之后在事务中提交时，会把其他投递处理过的当作自己的
+			o := offsets[p]
+			selects[i] = "(SELECT `group_id`, `topic`, `partition`, GREATEST(`last_consumed_seq`, ?) AS `seq`, IF(" + untouched + ", ?, 0) AS `delivery` FROM " + table +
 				" WHERE `group_id` = ? AND `topic` = ? AND `partition` = ? AND `generation_id` <= ? AND `last_consumed_seq` >= ?"
-			args = append(args, consumedSeqs[p], groupID, p.Topic, p.Partition, generationID, lowest(p))
-			if k, ok := known[p]; ok && wait {
-				selects[i] += " AND (`last_consumed_seq` <= ? OR `generation_id` IN ?)"
-				args = append(args, k.Seq, k.Generations)
+			args = append(args, o.Seq, o.Base, o.Delivery, o.Delivery, groupID, p.Topic, p.Partition, generationID, o.Known)
+			if wait {
+				selects[i] += " AND " + untouched
+				args = append(args, o.Base, o.Delivery)
 			}
 			selects[i] += lock
 		}
@@ -147,7 +151,7 @@ func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uin
 		result := db.Exec("UPDATE /*+ NO_MERGE(`free`) */ ("+strings.Join(selects, " UNION ALL ")+") AS `free`"+
 			" STRAIGHT_JOIN "+table+" AS `p` FORCE INDEX (PRIMARY)"+
 			" ON `p`.`group_id` = `free`.`group_id` AND `p`.`topic` = `free`.`topic` AND `p`.`partition` = `free`.`partition`"+
-			" SET `p`.`last_consumed_seq` = `free`.`seq`, `p`.`generation_id` = ?, `p`.`updated_at` = ?"+
+			" SET `p`.`last_consumed_seq` = `free`.`seq`, `p`.`last_delivery` = `free`.`delivery`, `p`.`generation_id` = ?, `p`.`updated_at` = ?"+
 			" WHERE @@server_uuid = ?", append(args, generationID, time.Now(), serverID)...)
 		if result.Error != nil {
 			return skipped, result.Error
@@ -167,22 +171,22 @@ func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uin
 			return c.PartitionInfo(), c
 		})
 		for _, p := range chunk {
-			k, ok := known[p]
+			o := offsets[p]
 			switch c := progress[p]; {
 			case c == nil:
-				missing[p] = consumedSeqs[p]
+				missing[p] = o
 			case c.GenerationID > generationID:
 				skipped.Stale[p] = true
-			case c.LastConsumedSeq < lowest(p):
-				return skipped, fmt.Errorf("%w: progress of %s-%d went back from %d to %d", consumerprogress.ErrLost, p.Topic, p.Partition, lowest(p), c.LastConsumedSeq)
-			case wait && ok && c.LastConsumedSeq > k.Seq && !slices.Contains(k.Generations, c.GenerationID):
+			case c.LastConsumedSeq < o.Known:
+				return skipped, fmt.Errorf("%w: progress of %s-%d went back from %d to %d", consumerprogress.ErrLost, p.Topic, p.Partition, o.Known, c.LastConsumedSeq)
+			case wait && c.LastConsumedSeq > o.Base && c.LastDelivery != o.Delivery:
 				skipped.Advanced[p] = true
-			case c.LastConsumedSeq < consumedSeqs[p]:
+			case c.LastConsumedSeq < o.Seq:
 				skipped.Locked[p] = true
 			}
 		}
 	}
-	return skipped, r.BatchCommitOffsets(ctx, groupID, generationID, missing)
+	return skipped, r.commitMissing(ctx, groupID, generationID, missing)
 }
 
 const commitChunkSize = 500 // 单条语句读写的分区数

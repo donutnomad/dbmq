@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -769,8 +771,8 @@ func TestProgress_Commit(t *testing.T) {
 			var server string
 			require.NoError(t, db.Raw("SELECT @@server_uuid").Scan(&server).Error)
 			commit := func(repo consumerprogress.Repo, generation uint, seqs, known map[types.PartitionInfo]int64, wait bool) (locked, stale map[types.PartitionInfo]bool, err error) {
-				skipped, err := repo.Commit(ctx, "g", generation, server, seqs, lo.MapValues(known, func(seq int64, _ types.PartitionInfo) consumerprogress.Known {
-					return consumerprogress.Known{Seq: seq, Generations: []uint{generation}}
+				skipped, err := repo.Commit(ctx, "g", generation, server, lo.MapValues(seqs, func(seq int64, p types.PartitionInfo) consumerprogress.Offset {
+					return consumerprogress.Offset{Seq: seq, Known: lo.ValueOr(known, p, -1), Base: math.MaxInt64}
 				}), wait)
 				assert.Empty(t, skipped.Advanced)
 				return skipped.Locked, skipped.Stale, err
@@ -820,7 +822,7 @@ func TestProgress_Commit(t *testing.T) {
 			// 实例已变化时不写入，即使进度没有变小或整行丢失
 			for _, p := range []uint{0, 5} {
 				for _, wait := range []bool{false, true} {
-					_, err = repo.Commit(ctx, "g", 6, "another", map[types.PartitionInfo]int64{at(p): 20}, nil, wait)
+					_, err = repo.Commit(ctx, "g", 6, "another", map[types.PartitionInfo]consumerprogress.Offset{at(p): {Seq: 20, Known: -1}}, wait)
 					require.ErrorIs(t, err, consumerprogress.ErrLost)
 				}
 			}
@@ -885,7 +887,7 @@ func TestProgress_Commit(t *testing.T) {
 	}
 }
 
-// 在事务中提交时，识别出得知位置之后又由其他持有者推进的分区，不写入它们。
+// 在事务中提交时，起点之后的消息已由其他投递处理过的分区不写入；不在事务中时照常写入，但不得掩盖其他投递写入过。
 func TestProgress_CommitAdvanced(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -893,28 +895,67 @@ func TestProgress_CommitAdvanced(t *testing.T) {
 	var server string
 	require.NoError(t, db.Raw("SELECT @@server_uuid").Scan(&server).Error)
 	repo := consumerprogressrepo.New(db)
-	require.NoError(t, repo.BatchCommitOffsets(bg, "g", 5, map[types.PartitionInfo]int64{at(0): 10, at(1): 10, at(2): 10, at(3): 40}))
-	require.NoError(t, repo.BatchCommitOffsets(bg, "g", 6, map[types.PartitionInfo]int64{at(4): 10, at(5): 10}))
+	commit := func(offsets map[types.PartitionInfo]consumerprogress.Offset, inTx bool) (advanced []uint) {
+		t.Helper()
+		for p, o := range offsets {
+			o.Known = -1
+			offsets[p] = o
+		}
+		tx := db
+		if inTx {
+			tx = db.Begin()
+			defer tx.Rollback()
+		}
+		skipped, err := consumerprogressrepo.New(tx).Commit(bg, "g", 7, server, offsets, inTx)
+		require.NoError(t, err)
+		assert.Empty(t, skipped.Stale)
+		assert.Empty(t, skipped.Locked)
+		if inTx {
+			require.NoError(t, tx.Commit().Error)
+		}
+		for p := range skipped.Advanced {
+			advanced = append(advanced, p.Partition)
+		}
+		slices.Sort(advanced)
+		return advanced
+	}
+	check := func(want ...int64) {
+		t.Helper()
+		for p, seq := range want {
+			assert.Equal(t, seq, committed(t, db, "g", "t", uint(p)), "分区 %d", p)
+		}
+	}
 
-	seqs := map[types.PartitionInfo]int64{at(0): 30, at(1): 30, at(2): 30, at(3): 30, at(4): 30, at(5): 30}
-	known := map[types.PartitionInfo]consumerprogress.Known{
-		at(0): {Seq: 10, Generations: []uint{6, 7}}, // 没有推进
-		at(1): {Seq: 9, Generations: []uint{6, 7}},
-		at(2): {Seq: 9, Generations: []uint{5, 7}}, // 由自己推进
-		at(3): {Seq: 9, Generations: []uint{6, 7}}, // 已超过要提交的位置
-		at(4): {Seq: 9, Generations: []uint{6, 7}},
-		at(5): {Seq: 9, Generations: []uint{5, 7}}, // 由中间的持有者推进
-	}
-	tx := db.Begin()
-	defer tx.Rollback()
-	skipped, err := consumerprogressrepo.New(tx).Commit(bg, "g", 7, server, seqs, known, true)
-	require.NoError(t, err)
-	assert.Equal(t, map[types.PartitionInfo]bool{at(1): true, at(3): true, at(5): true}, skipped.Advanced)
-	assert.Empty(t, skipped.Stale)
-	require.NoError(t, tx.Commit().Error)
-	for p, want := range []int64{30, 10, 30, 40, 30, 10} {
-		assert.Equal(t, want, committed(t, db, "g", "t", uint(p)), "分区 %d", p)
-	}
+	// 尚无进度的分区由提交登记，同样记录是哪次投递
+	assert.Empty(t, commit(map[types.PartitionInfo]consumerprogress.Offset{at(0): {Seq: 10, Delivery: 1}, at(1): {Seq: 10, Delivery: 1}, at(2): {Seq: 40, Delivery: 1}}, true))
+	require.NoError(t, repo.BatchCommitOffsets(bg, "g", 6, map[types.PartitionInfo]int64{at(3): 10}))
+	assert.Equal(t, []uint{2, 3}, commit(map[types.PartitionInfo]consumerprogress.Offset{
+		at(0): {Seq: 30, Base: 10, Delivery: 2}, // 起点之后没有推进
+		at(1): {Seq: 30, Base: 0, Delivery: 1},  // 由自己推进
+		at(2): {Seq: 30, Base: 0, Delivery: 2},  // 已超过要提交的位置
+		at(3): {Seq: 30, Base: 0, Delivery: 2},  // 不知道由谁推进
+	}, true))
+	check(30, 30, 40, 10)
+	assert.Empty(t, commit(map[types.PartitionInfo]consumerprogress.Offset{at(0): {Seq: 20, Base: 0, Delivery: 2}}, true), "同一次投递中较早的消息较晚提交")
+	check(30)
+
+	assert.Empty(t, commit(map[types.PartitionInfo]consumerprogress.Offset{
+		at(0): {Seq: 40, Base: 10, Delivery: 2},
+		at(1): {Seq: 5, Base: 0, Delivery: 3}, // 没有前进
+		at(2): {Seq: 50, Base: 0, Delivery: 3},
+	}, false))
+	check(40, 30, 50)
+	assert.Equal(t, []uint{1, 2}, commit(map[types.PartitionInfo]consumerprogress.Offset{
+		at(0): {Seq: 60, Base: 10, Delivery: 2},
+		at(1): {Seq: 60, Base: 0, Delivery: 3},
+		at(2): {Seq: 60, Base: 0, Delivery: 3},
+	}, true))
+	check(60, 30, 50)
+
+	// 直接写入的进度不属于任何投递
+	require.NoError(t, repo.BatchCommitOffsets(bg, "g", 7, map[types.PartitionInfo]int64{at(0): 60, at(1): 31}))
+	assert.Equal(t, []uint{1}, commit(map[types.PartitionInfo]consumerprogress.Offset{at(0): {Seq: 70, Base: 10, Delivery: 2}, at(1): {Seq: 70, Base: 0, Delivery: 1}}, true))
+	check(70, 31)
 }
 
 // 连接池被业务事务占满时，等待提交的事务与消费者不得互相等待：Poll 确认进度时也需要连接。

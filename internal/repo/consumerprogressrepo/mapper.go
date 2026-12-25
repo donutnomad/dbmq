@@ -17,6 +17,7 @@ func ToDomain(p *ProgressPO) *consumerprogress.Progress {
 		SubscriptionRegisteredAt:   p.SubscriptionRegisteredAt,
 		SubscriptionStartWatermark: p.SubscriptionStartWatermark,
 		GenerationID:               p.GenerationID,
+		LastDelivery:               p.LastDelivery,
 		Metadata:                   p.Metadata,
 		UpdatedAt:                  p.UpdatedAt,
 	}
@@ -44,6 +45,7 @@ func ToPO(p *consumerprogress.Progress) *ProgressPO {
 		SubscriptionRegisteredAt:   p.SubscriptionRegisteredAt,
 		SubscriptionStartWatermark: p.SubscriptionStartWatermark,
 		GenerationID:               p.GenerationID,
+		LastDelivery:               p.LastDelivery,
 		Metadata:                   p.Metadata,
 		UpdatedAt:                  p.UpdatedAt,
 	}

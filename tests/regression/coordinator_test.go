@@ -116,10 +116,14 @@ func TestInitDB_NoDDLWhenComplete(t *testing.T) {
 		db := newLegacyDB(t, 10, 5)
 		require.NoError(t, dbmq.NewAdminClient(db).MigrateToSeq(bg, true))
 		assertNoDDL(t, db)
+		require.NoError(t, db.Exec("ALTER TABLE mq_consumer_group_progress DROP COLUMN last_delivery").Error) // 由较早的版本迁移
+		require.NoError(t, dbmq.NewAdminClient(db).MigrateToSeq(bg, true))
+		assertNoDDL(t, db)
 	})
 	t.Run("adds-missing", func(t *testing.T) {
 		db := newDB(t)
 		require.NoError(t, db.Exec("ALTER TABLE mq_consumer_heartbeats DROP COLUMN offline_at, DROP INDEX idx_last_heartbeat").Error)
+		require.NoError(t, db.Exec("ALTER TABLE mq_consumer_group_progress DROP COLUMN last_delivery").Error)
 		require.NoError(t, db.Exec("DROP TABLE mq_manual_partition_assignments").Error)
 		require.NoError(t, dbmq.NewAdminClient(db).InitDB())
 		assert.Equal(t, columns(initialized), columns(db))

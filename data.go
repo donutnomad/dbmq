@@ -177,15 +177,15 @@ type ConsumerMessage struct {
 	Partition uint   // 消息所属的分区
 	ID        int64  // 消息的ID
 	// Seq 消费序号，决定消费顺序和提交位置；手工构造消息用于确认时必须填写。
-	// 应尽量用 Poll 返回的消息确认：重新构造的（如经 JSON 传给其他进程再传回）无法得知是何时投递的，
-	// 重新均衡或故障切换后迟到的提交不会被识别，可能使业务重复执行，或越过需要重新投递的消息
+	// 应尽量用 Poll 返回的消息确认：重新构造的（如经 JSON 传给其他进程再传回）无法得知属于哪次投递，
+	// 消息已由其他投递处理过、或故障切换后才迟到的提交不会被识别，可能使业务重复执行，或越过需要重新投递的消息
 	Seq       int64
 	Key       string            // 消息Key
 	Value     []byte            // 消息内容
 	Headers   map[string]string // 消息头
 	Timestamp time.Time         // 消息时间戳
 
-	epoch int64 // 投递时的 ConsumerActor.epoch
+	delivery *delivery // 手工构造的消息为 nil
 }
 
 func (c ConsumerMessage) PartitionInfo() types.PartitionInfo {

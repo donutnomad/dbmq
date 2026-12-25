@@ -11,17 +11,22 @@ import (
 // ErrLost 数据库可能丢失了最近的事务，如异步复制的故障切换，须重新读取进度
 var ErrLost = errors.New("consumer progress may have been lost in a database failover")
 
-// Known 提交者所知的分区状态
-type Known struct {
-	Seq         int64  // 已知写入过的位置
-	Generations []uint // 一直持有该分区以来，提交者经历过的代际。不得为空
+// Offset 一个分区要提交的位置。
+//
+// 每次投递（一次 Poll 中的一个分区）都有起点与唯一的标识。进度行的标识是某次投递的，就表示其起点之后的进度全部由它写入；
+// 因此进度仍不超过起点，或标识是自己的，就说明这次投递的消息没有被其他投递处理过，无论后者是其他实例的，还是本实例超时后重新投递的
+type Offset struct {
+	Seq      int64
+	Known    int64 // 已知写入过的位置，数据库中的小于它说明已经回退；-1 表示未知
+	Base     int64 // 投递的起点，不得在起点之后投递过其他消息。未知时为 math.MaxInt64，不检查是否已被其他投递处理
+	Delivery int64 // 投递的标识；0 表示未知
 }
 
 // Skipped Commit 没有写入的分区
 type Skipped struct {
 	Locked   map[types.PartitionInfo]bool // 被其他事务锁住，只在 wait 为 false 时有
 	Stale    map[types.PartitionInfo]bool // 已有新代际的进度
-	Advanced map[types.PartitionInfo]bool // 提交者得知位置之后，其他持有者又推进了进度，其间的消息已由它处理。只在 wait 为 true 时检查
+	Advanced map[types.PartitionInfo]bool // 起点之后的消息已有其他投递处理过，见 Offset。只在 wait 为 true 时检查
 }
 
 // Repo 消费进度仓储接口
@@ -36,7 +41,7 @@ type Repo interface {
 	//
 	// 所在的数据库实例不是 serverID，或数据库中的位置小于已知写入过的位置时返回 ErrLost：此时写入会越过处理结果已丢失的消息。
 	// 其他分区可能已经写入
-	Commit(ctx context.Context, groupID string, generationID uint, serverID string, consumedSeqs map[types.PartitionInfo]int64, known map[types.PartitionInfo]Known, wait bool) (Skipped, error)
+	Commit(ctx context.Context, groupID string, generationID uint, serverID string, offsets map[types.PartitionInfo]Offset, wait bool) (Skipped, error)
 	// BatchCommitOffsetsWithWatermark 登记尚无进度的分区的起始位置，已有进度的分区保持不变
 	BatchCommitOffsetsWithWatermark(ctx context.Context, groupID string, generationID uint, progressWithWatermarks map[types.PartitionInfo]ProgressWithWatermark) error
 	// CommitWithSubscriptionRegistration 同 BatchCommitOffsetsWithWatermark，只登记一个分区

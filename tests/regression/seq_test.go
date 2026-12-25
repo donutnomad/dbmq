@@ -1129,7 +1129,7 @@ func TestMigration_Guards(t *testing.T) {
 		admin := dbmq.NewAdminClient(db)
 		// 模拟停在改名之前，期间又写入了消息，残留的批次与计数器已过期
 		require.NoError(t, admin.MigrateToSeq(bg, false))
-		require.NoError(t, db.Exec("ALTER TABLE mq_consumer_group_progress CHANGE last_consumed_seq last_consumed_message_id BIGINT NOT NULL, RENAME TO mq_consumer_group_consumption_progress").Error)
+		require.NoError(t, db.Exec("ALTER TABLE mq_consumer_group_progress CHANGE last_consumed_seq last_consumed_message_id BIGINT NOT NULL, DROP COLUMN last_delivery, RENAME TO mq_consumer_group_consumption_progress").Error)
 		for range 5 {
 			require.NoError(t, db.Exec("INSERT INTO mq_messages (topic, `partition`, message_key, headers, payload) VALUES ('t', 0, '', '{}', '{}')").Error)
 		}

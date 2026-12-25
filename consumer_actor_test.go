@@ -6,6 +6,8 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"math"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -191,7 +193,7 @@ func (m *mockProgressRepo) BatchCommitOffsets(ctx context.Context, groupID strin
 	return m.batchCommitErr
 }
 
-func (m *mockProgressRepo) Commit(ctx context.Context, groupID string, generationID uint, serverID string, consumedSeqs map[types.PartitionInfo]int64, _ map[types.PartitionInfo]consumerprogress.Known, _ bool) (consumerprogress.Skipped, error) {
+func (m *mockProgressRepo) Commit(ctx context.Context, groupID string, generationID uint, serverID string, offsets map[types.PartitionInfo]consumerprogress.Offset, _ bool) (consumerprogress.Skipped, error) {
 	m.mu.Lock()
 	lost := serverID != m.serverID
 	m.mu.Unlock()
@@ -203,7 +205,7 @@ func (m *mockProgressRepo) Commit(ctx context.Context, groupID string, generatio
 			return consumerprogress.Skipped{}, err
 		}
 	}
-	return consumerprogress.Skipped{}, m.BatchCommitOffsets(ctx, groupID, generationID, consumedSeqs)
+	return consumerprogress.Skipped{}, m.BatchCommitOffsets(ctx, groupID, generationID, lo.MapValues(offsets, func(o consumerprogress.Offset, _ types.PartitionInfo) int64 { return o.Seq }))
 }
 
 func (m *mockProgressRepo) BatchCommitOffsetsWithWatermark(ctx context.Context, groupID string, generationID uint, progressWithWatermarks map[types.PartitionInfo]consumerprogress.ProgressWithWatermark) error {
@@ -873,8 +875,8 @@ func TestConsumerActor_Close(t *testing.T) {
 		// Manually set up Ready state with some offsets to commit
 		actor.stateMachine.forceSetState(StateReady)
 
-		actor.offsetsToCommit = map[types.PartitionInfo]int64{
-			{Topic: "test-topic", Partition: 0}: 100,
+		actor.offsetsToCommit = map[types.PartitionInfo]position{
+			{Topic: "test-topic", Partition: 0}: {seq: 100},
 		}
 		actor.generationID = 1
 
@@ -1076,7 +1078,7 @@ func TestConsumerActor_Acknowledge(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 
 		// Verify offsets are tracked (max per partition)
-		assert.Equal(t, map[types.PartitionInfo]int64{p0: 20, p1: 5}, actor.offsetsToCommit)
+		assert.Equal(t, map[types.PartitionInfo]position{p0: {seq: 20}, p1: {seq: 5}}, actor.offsetsToCommit)
 		assert.Empty(t, actor.consumedSeqs, "手动提交模式下，提交前拉取位置不前进")
 	})
 
@@ -1149,7 +1151,9 @@ func TestConsumerActor_ProgressLost(t *testing.T) {
 		defer mocks.progress.mu.Unlock()
 		return len(mocks.progress.getCommittedOffsetsCalls)
 	}
-	message := func(seq int64) ConsumerMessage { return ConsumerMessage{Topic: "t", Seq: seq, epoch: snapshot().Epoch} }
+	message := func(seq int64) ConsumerMessage {
+		return ConsumerMessage{Topic: "t", Seq: seq, delivery: &delivery{epoch: snapshot().Epoch}}
+	}
 
 	before := reads()
 	beat()
@@ -1170,7 +1174,7 @@ func TestConsumerActor_ProgressLost(t *testing.T) {
 	mocks.progress.mu.Lock()
 	require.Empty(t, mocks.progress.batchCommitCalls)
 	mocks.progress.mu.Unlock()
-	actor.Acknowledge(message(130), ConsumerMessage{Topic: "t", Seq: 140, epoch: late.epoch})
+	actor.Acknowledge(message(130), ConsumerMessage{Topic: "t", Seq: 140, delivery: late.delivery})
 	require.EqualValues(t, 130, snapshot().Offsets[p])
 
 	server("c", 5, 100) // 由提交发现，即使数据库中的进度没有变小
@@ -1198,76 +1202,84 @@ func TestConsumerActor_ProgressLost(t *testing.T) {
 	require.Equal(t, epoch, actor.validEpoch[p])
 }
 
-// 其他实例推进过的分区，此前投递的消息已由它处理，不能再提交；不影响其他分区。
-func TestConsumerActor_PartitionTaken(t *testing.T) {
-	p, q := types.PartitionInfo{Topic: "t"}, types.PartitionInfo{Topic: "t", Partition: 1}
-	mocks := newMockConsumerRepos()
-	actor := NewConsumerActor(ConsumerConfig{GroupID: "g"}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
-	progress := func(seq int64, writtenBy uint) []*consumerprogress.Progress { // 分区 p 的进度，q 不变
-		return []*consumerprogress.Progress{
-			{Topic: "t", LastConsumedSeq: seq, GenerationID: writtenBy},
-			{Topic: "t", Partition: 1, LastConsumedSeq: 20, GenerationID: 1},
-		}
-	}
-	assign := func(generation uint, current []*consumerprogress.Progress, partitions ...types.PartitionInfo) {
-		t.Helper()
-		mocks.progress.setCommittedOffsets(current)
-		require.NoError(t, actor.clearAndFetchOffsetsForNewAssignment(context.Background(), generation, partitions))
-	}
-	delivered := func() acked { return acked{{p, actor.epoch}: 90, {q, actor.epoch}: 90} }
-	valid := func(offsets acked) map[types.PartitionInfo]bool {
-		seqs, _ := actor.valid(offsets)
-		return lo.MapValues(seqs, func(int64, types.PartitionInfo) bool { return true })
-	}
-	both, onlyQ := map[types.PartitionInfo]bool{p: true, q: true}, map[types.PartitionInfo]bool{q: true}
-
-	assign(5, progress(20, 1), p, q)
-	first := delivered()
-	assign(6, progress(20, 1), p, q)
-	require.Equal(t, both, valid(first), "一直持有")
-	assign(7, progress(30, 5), p, q) // 自己在事务中提交的
-	require.Equal(t, both, valid(first))
-	assign(8, progress(31, 4), p, q) // 原持有者在本实例读取进度之后才提交
-	require.Equal(t, onlyQ, valid(first))
-
-	second := delivered()
-	assign(12, progress(32, 10), p, q) // 其间曾移走，而本实例没有察觉
-	require.Equal(t, onlyQ, valid(second))
-	third := delivered()
-	actor.handlePollSnapshot(progress(33, 12), actor.epoch)
-	require.Equal(t, both, valid(third))
-	actor.handlePollSnapshot(progress(34, 10), actor.epoch) // 中间的持有者之后才提交
-	require.Equal(t, onlyQ, valid(third))
-	require.EqualValues(t, 34, actor.consumedSeqs[p])
-
-	fourth := delivered()
-	assign(13, progress(34, 10), q)
-	assign(14, progress(34, 10), p, q) // 移走后又回来
-	require.Equal(t, onlyQ, valid(fourth))
-	known := actor.known(map[types.PartitionInfo]int64{p: 0, q: 0})
-	require.Equal(t, []uint{14}, known[p].Generations)
-	require.Equal(t, []uint{5, 6, 7, 8, 12, 13, 14}, known[q].Generations)
-	for g := range uint(50) {
-		assign(15+g, progress(34, 10), p, q)
-	}
-	require.Len(t, actor.known(map[types.PartitionInfo]int64{q: 0})[q].Generations, maxGenerations)
-	require.Contains(t, actor.generations, uint(64))
-}
-
-// 事务中的提交被拒绝后，其中仍持有的分区全部重新投递；此前投递的不能再提交，否则会越过随事务回滚的消息。
+// 事务中的提交被拒绝后，涉及的投递全部作废，其中的消息重新投递；此前投递的不能再提交，否则会越过随事务回滚的消息。
 func TestConsumerActor_RejectedCommit(t *testing.T) {
 	p, q, r := types.PartitionInfo{Topic: "t"}, types.PartitionInfo{Topic: "t", Partition: 1}, types.PartitionInfo{Topic: "t", Partition: 2}
 	mocks := newMockConsumerRepos()
 	actor := NewConsumerActor(ConsumerConfig{GroupID: "g"}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
-	require.NoError(t, actor.clearAndFetchOffsetsForNewAssignment(context.Background(), 5, []types.PartitionInfo{q, r}))
-	e := actor.epoch
-	require.ErrorIs(t, actor.handlePrepareCommit(true, acked{{p, e}: 10, {q, e}: 10}).Rejected, errPartitionRevoked)
-	require.ErrorIs(t, actor.handlePrepareCommit(true, acked{{q, e}: 20}).Rejected, errOutdated, "同一分区的下一批")
-	require.NoError(t, actor.handlePrepareCommit(true, acked{{r, e}: 10}).Rejected, "不影响其他分区")
-	epoch := actor.epoch
-	require.NoError(t, actor.handlePrepareCommit(true, acked{{q, epoch}: 10}).Rejected, "重新投递的")
-	require.ErrorIs(t, actor.handlePrepareCommit(true, acked{{q, e}: 20}).Rejected, errOutdated)
-	require.Equal(t, epoch, actor.epoch, "已作废的再次提交，不得使重新投递的也作废")
+	assign := func(generation uint, partitions ...types.PartitionInfo) {
+		t.Helper()
+		require.NoError(t, actor.clearAndFetchOffsetsForNewAssignment(context.Background(), generation, partitions))
+	}
+	deliver := func() *delivery { return &delivery{id: rand.Int64(), epoch: actor.epoch} }
+	rejected := func(offsets acked) error { return actor.handlePrepareCommit(true, offsets).Rejected }
+	assign(5, q, r)
+	dp, dq, dr := deliver(), deliver(), deliver()
+	require.NoError(t, rejected(acked{{q, dq}: 5}))
+	actor.delivered[q] = deliveredState{maxSeq: 20, last: dq}
+	before := actor.handlePollSnapshot(nil, 0)
+	require.ErrorIs(t, rejected(acked{{p, dp}: 10, {q, dq}: 10}), errPartitionRevoked)
+	require.ErrorIs(t, rejected(acked{{q, dq}: 20}), errOutdated, "同一次投递中的下一批")
+	require.NoError(t, rejected(acked{{r, dr}: 10}), "不影响其他分区")
+
+	// 立即重新投递，并先查询已提交到哪里：同一次投递中较早的一批可能已提交
+	after := actor.handlePollSnapshot(nil, 0)
+	_, ok := actor.deliveredTo(before, q)
+	require.True(t, ok, "作废之前的快照")
+	_, ok = actor.deliveredTo(after, q)
+	require.False(t, ok)
+	require.Contains(t, after.Unconfirmed, q)
+
+	again := deliver()
+	require.ErrorIs(t, rejected(acked{{q, dq}: 20}), errOutdated)
+	require.NoError(t, rejected(acked{{q, again}: 10}), "已作废的再次提交，不得使重新投递的也作废")
+
+	assign(6, q, r)
+	require.NoError(t, rejected(acked{{q, again}: 20, {r, dr}: 20}), "一直持有")
+	assign(7, q)
+	assign(8, q, r)
+	require.ErrorIs(t, rejected(acked{{r, dr}: 20}), errOutdated, "曾移走")
+}
+
+// 同一次投递中较早的消息较晚处理完，此时进度已由它自己写入，必须接受，否则业务会丢失；已由其他投递写入的则须由数据库判断。
+func TestConsumerActor_LateCommitInTx(t *testing.T) {
+	p := types.PartitionInfo{Topic: "t"}
+	for name, advance := range map[string]func(*ConsumerActor, *delivery, int64){
+		"事务中提交": func(actor *ConsumerActor, d *delivery, seq int64) {
+			require.Contains(t, actor.handlePrepareCommit(true, acked{{p, d}: seq}).Offsets, p)
+			actor.handlePollSnapshot([]*consumerprogress.Progress{{Topic: "t", LastConsumedSeq: seq, LastDelivery: d.id}}, actor.epoch)
+		},
+		"重新均衡时读到": func(actor *ConsumerActor, d *delivery, seq int64) {
+			require.Contains(t, actor.handlePrepareCommit(true, acked{{p, d}: seq}).Offsets, p)
+			actor.progressRepo.(*mockProgressRepo).setCommittedOffsets([]*consumerprogress.Progress{{Topic: "t", LastConsumedSeq: seq, LastDelivery: d.id}})
+			require.NoError(t, actor.clearAndFetchOffsetsForNewAssignment(context.Background(), actor.generationID+1, []types.PartitionInfo{p}))
+		},
+		"事务外提交": func(actor *ConsumerActor, d *delivery, seq int64) {
+			actor.handleUpdateOffsets(acked{{p, d}: seq})
+			actor.handleCommitted(actor.handlePrepareCommit(false, acked{{p, d}: seq}))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mocks := newMockConsumerRepos()
+			actor := NewConsumerActor(ConsumerConfig{GroupID: "g"}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+			require.NoError(t, actor.clearAndFetchOffsetsForNewAssignment(context.Background(), 5, []types.PartitionInfo{p}))
+			slow := &delivery{id: 1, epoch: actor.epoch}
+			redelivered := &delivery{id: 2, epoch: actor.epoch}
+			advance(actor, redelivered, 10)
+			next := &delivery{id: 3, base: 10, epoch: actor.epoch}
+			advance(actor, next, 20)
+			require.EqualValues(t, 20, actor.consumedSeqs[p])
+
+			for d, seq := range map[*delivery]int64{redelivered: 5, next: 15} {
+				pending := actor.handlePrepareCommit(true, acked{{p, d}: seq})
+				require.NoError(t, pending.Rejected)
+				require.Empty(t, pending.Offsets)
+			}
+			pending := actor.handlePrepareCommit(true, acked{{p, slow}: 5})
+			require.NoError(t, pending.Rejected)
+			require.EqualValues(t, 5, pending.Offsets[p].seq, "须由数据库判断")
+		})
+	}
 }
 
 // 数据库只是偶尔很慢时，前面的写入失败不得使其他排队的提交也失败。
@@ -1379,8 +1391,8 @@ func TestConsumerActor_CommitSync(t *testing.T) {
 
 		// Setup offsets to commit
 		actor.assignment = []types.PartitionInfo{{Topic: "test-topic", Partition: 0}}
-		actor.offsetsToCommit = map[types.PartitionInfo]int64{
-			{Topic: "test-topic", Partition: 0}: 100,
+		actor.offsetsToCommit = map[types.PartitionInfo]position{
+			{Topic: "test-topic", Partition: 0}: {seq: 100},
 		}
 		actor.generationID = 1
 
@@ -1428,8 +1440,8 @@ func TestConsumerActor_CommitSync(t *testing.T) {
 		defer actor.Stop()
 
 		actor.assignment = []types.PartitionInfo{{Topic: "test-topic", Partition: 0}}
-		actor.offsetsToCommit = map[types.PartitionInfo]int64{
-			{Topic: "test-topic", Partition: 0}: 100,
+		actor.offsetsToCommit = map[types.PartitionInfo]position{
+			{Topic: "test-topic", Partition: 0}: {seq: 100},
 		}
 
 		err := actor.CommitSync(context.Background())
@@ -2937,7 +2949,7 @@ func TestConsumerActor_AutoCommit_AcknowledgeAndRebalance(t *testing.T) {
 	p0 := types.PartitionInfo{Topic: "test-topic", Partition: 0}
 	p1 := types.PartitionInfo{Topic: "test-topic", Partition: 1}
 	actor.Acknowledge(ConsumerMessage{Topic: "test-topic", Partition: 0, Seq: 42})
-	snap, err := actor.pollSnapshot(context.Background())
+	snap, err := actor.pollSnapshot(context.Background(), math.MaxInt64)
 	require.NoError(t, err)
 	require.Equal(t, int64(42), snap.Offsets[p0], "已确认的消息不应再次投递")
 
@@ -3017,7 +3029,7 @@ func TestConsumerActor_InitialPositionRegisteredByOther(t *testing.T) {
 	defer actor.Stop()
 	actor.SubscribeTopics("a")
 	require.Eventually(t, func() bool { return actor.State() == StateReady }, 5*time.Second, 10*time.Millisecond)
-	snap, err := actor.pollSnapshot(context.Background())
+	snap, err := actor.pollSnapshot(context.Background(), math.MaxInt64)
 	require.NoError(t, err)
 	assert.EqualValues(t, 100, snap.Offsets[partition])
 }

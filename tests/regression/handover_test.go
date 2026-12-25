@@ -4,6 +4,9 @@ package regression
 
 import (
 	"context"
+	"fmt"
+	"hash/fnv"
+	"strconv"
 	"testing"
 	"time"
 
@@ -46,10 +49,23 @@ func (h *handover) join(id string, heartbeat time.Duration) *dbmq.Consumer {
 	return c
 }
 
-func (h *handover) lastBeat() (at time.Time) {
-	require.NoError(h.t, h.db.Raw("SELECT last_heartbeat FROM mq_consumer_heartbeats WHERE consumer_id = ?", h.slow.ID()).Scan(&at).Error)
+func lastBeat(t *testing.T, db *gorm.DB, c *dbmq.Consumer) (at time.Time) {
+	t.Helper()
+	require.NoError(t, db.Raw("SELECT last_heartbeat FROM mq_consumer_heartbeats WHERE consumer_id = ?", c.ID()).Scan(&at).Error)
 	return at
 }
+
+// waitAssigned 等待 c 分到 n 个分区，且 c 已得知。与 waitOwned 不同，不会拉取消息
+func waitAssigned(t *testing.T, db *gorm.DB, c *dbmq.Consumer, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(assignment(t, db, "g", c.ID())) == n }, readyTimeout, 20*time.Millisecond)
+	for range 2 { // 先写入心跳再读取分配，因此等到再下一次心跳
+		first := lastBeat(t, db, c)
+		require.Eventually(t, func() bool { return lastBeat(t, db, c) != first }, 15*time.Second, 10*time.Millisecond)
+	}
+}
+
+func (h *handover) lastBeat() time.Time { return lastBeat(h.t, h.db, h.slow) }
 
 func (h *handover) nextBeat() {
 	h.t.Helper()
@@ -189,7 +205,7 @@ func TestRebalance_InFlightNotRedelivered(t *testing.T) {
 
 	c2 := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
 	waitReady(t, c2)
-	waitOwned(t, c1, 2)
+	waitAssigned(t, db, c1, 2)
 	idle("重新均衡后")
 	owned := partitionsOf(poll(t, c2))
 	batches := lo.PartitionBy(ms, func(m dbmq.ConsumerMessage) uint { return m.Partition })
@@ -219,4 +235,208 @@ func TestRebalance_InFlightNotRedelivered(t *testing.T) {
 	var times int64
 	require.NoError(t, db.Raw("SELECT SUM(times) FROM biz").Scan(&times).Error)
 	assert.EqualValues(t, 20, times, "业务重复执行")
+}
+
+// 一次 Poll 的结果分成几个事务处理，其中一个因为有分区已移走而被拒绝：只重新投递随它回滚的消息，之前的事务已提交的不得再次投递
+func TestCommit_InUserTransactionChunked(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 2, nil)
+	biz := newLedger(t, db)
+	startCoordinator(t, db)
+	c1 := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+	waitReady(t, c1)
+	send(t, newProducer(t, db), "t", 20)
+	ms := pollBatch(t, c1, 20)
+	c2 := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+	waitReady(t, c2)
+	waitAssigned(t, db, c1, 1)
+	owned := partitionsOf(poll(t, c2))
+	moved, kept := lo.FilterReject(ms, func(m dbmq.ConsumerMessage, _ int) bool { return owned[m.Partition] })
+	require.NotEmpty(t, moved)
+	require.Greater(t, len(kept), 5)
+
+	require.NoError(t, biz.inTx(db, c1, kept[:5]...))
+	require.Error(t, biz.inTx(db, c1, append(moved, kept[5:]...)...), "其中有分区已移走")
+	start := time.Now()
+	again, err := c1.Poll(bg, 30*time.Second)
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 5*time.Second)
+	bySeq := func(m dbmq.ConsumerMessage, _ int) int64 { return m.Seq }
+	require.Equal(t, lo.Map(kept[5:], bySeq), lo.Map(again, bySeq))
+	require.NoError(t, biz.inTx(db, c1, again...))
+	(&handover{t: t, db: db, biz: biz}).finish(20, c1, c2)
+}
+
+// 不需要业务处理的消息直接提交，不在事务中：不得掩盖原持有者已处理其余消息的事实
+func TestCommit_InUserTransactionAdvancedMixed(t *testing.T) {
+	t.Parallel()
+	for _, auto := range []bool{false, true} {
+		t.Run(fmt.Sprintf("自动提交=%v", auto), func(t *testing.T) {
+			t.Parallel()
+			h, ms := newHandover(t, 2, 20)
+			fresh, err := dbmq.NewConsumer(dbmq.ConsumerConfig{DB: dbOrTx{h.db}, GroupID: "g", ClientID: "fresh", HeartbeatInterval: 500 * time.Millisecond, EnableAutoCommit: auto, AutoCommitInterval: 50 * time.Millisecond})
+			require.NoError(t, err)
+			t.Cleanup(fresh.Close)
+			fresh.SubscribeTopics("t")
+			waitReady(t, fresh)
+			moved := poll(t, fresh)
+			require.Greater(t, len(moved), 1)
+			err = h.biz.inTx(h.db, h.slow, ms...)
+			h.unaware()
+			require.NoError(t, err)
+
+			if auto {
+				fresh.Acknowledge(moved[0])
+				time.Sleep(300 * time.Millisecond)
+			} else {
+				require.NoError(t, fresh.CommitMessage(bg, moved[0]))
+			}
+			require.Error(t, h.biz.inTx(h.db, fresh, moved[1:]...), "原持有者已处理")
+			h.finish(20, fresh)
+		})
+	}
+}
+
+// 同一批消息因处理过慢而重新投递后，两次投递的处理结果只有先提交的生效；之后仍能继续消费
+func TestCommit_InUserTransactionRedelivered(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	biz := newLedger(t, db)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+	waitReady(t, c)
+	p := newProducer(t, db)
+	send(t, p, "t", 10)
+	redeliver := func(n int) []dbmq.ConsumerMessage {
+		t.Helper()
+		ms, err := c.Poll(bg, 200*time.Millisecond)
+		require.NoError(t, err)
+		require.Len(t, ms, n)
+		return ms
+	}
+	first := pollBatch(t, c, 10)
+
+	// 先投递的事务正在提交，或者应答丢失，此时已重新投递
+	tx := db.Begin()
+	require.NoError(t, biz.record(tx, first[:5]...))
+	require.NoError(t, c.CommitMessages(context.WithValue(bg, txKey{}, tx), first[:5]...))
+	second := redeliver(10)
+	done := make(chan error, 1)
+	go func() { done <- biz.inTx(db, c, second...) }()
+	time.Sleep(200 * time.Millisecond) // 等待行锁
+	require.NoError(t, tx.Commit().Error)
+	require.Error(t, <-done, "前 5 条已处理")
+	require.NoError(t, biz.inTx(db, c, first[5:8]...), "先投递的仍可继续提交")
+
+	third := redeliver(2)
+	require.NoError(t, biz.inTx(db, c, third...))
+	require.Error(t, biz.inTx(db, c, first[8:]...), "已由后一次投递处理")
+	send(t, p, "t", 5)
+	require.NoError(t, biz.inTx(db, c, pollBatch(t, c, 5)...))
+	(&handover{t: t, db: db, biz: biz}).finish(15, c)
+}
+
+// 同一分区的消息由多个 goroutine 并行处理时，较早的消息可能较晚提交，此时进度已越过它，但没有其他人处理过，必须成功
+func TestCommit_InUserTransactionOutOfOrder(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	biz := newLedger(t, db)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+	waitReady(t, c)
+	p := newProducer(t, db)
+	send(t, p, "t", 10)
+	first := pollBatch(t, c, 10)
+	require.NoError(t, biz.inTx(db, c, first[5:]...))
+	require.NoError(t, biz.inTx(db, c, first[4]))
+	send(t, p, "t", 10)
+	second := pollBatch(t, c, 10)
+	require.NoError(t, biz.inTx(db, c, second[5:]...))
+	require.NoError(t, biz.inTx(db, c, first[:4]...))
+	send(t, p, "t", 1)
+	last, err := c.Poll(bg, readyTimeout)
+	require.NoError(t, err)
+	require.Len(t, last, 1)
+	require.NoError(t, biz.inTx(db, c, second[:5]...))
+	(&handover{t: t, db: db, biz: biz}).finish(21, c)
+}
+
+// 事务尚未结束就关闭消费者，并以相同的 ClientID 重新启动，代际可能不变：两者处理的同一批消息只能有一方提交成功
+func TestCommit_InUserTransactionAcrossRestart(t *testing.T) {
+	t.Parallel()
+	h, ms := newHandover(t, 1, 10)
+	tx := h.db.Begin()
+	require.NoError(t, h.biz.record(tx, ms...))
+	require.NoError(t, h.slow.CommitMessages(context.WithValue(bg, txKey{}, tx), ms...))
+	h.slow.Close()
+	c := h.join("slow", 500*time.Millisecond)
+	waitReady(t, c)
+	again := pollBatch(t, c, 10)
+	require.NoError(t, tx.Commit().Error)
+	require.Error(t, h.biz.inTx(h.db, c, again...))
+	h.finish(10, c)
+}
+
+// 业务表有唯一键时，处理原持有者已处理的消息会先于提交进度报错、回滚。新的持有者仍须得知进度已推进，否则会一直重新投递同一批，
+// 该分区不再前进。其他分区一直有新消息时也是如此：此时 Poll 总是立即返回
+func TestPoll_AdvancedWithoutCommit(t *testing.T) {
+	t.Parallel()
+	for _, busy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("其他分区有新消息=%v", busy), func(t *testing.T) {
+			t.Parallel()
+			h, ms := newHandover(t, 4, 20)
+			require.NoError(t, h.db.Exec("CREATE TABLE orders (id BIGINT PRIMARY KEY)").Error)
+			handle := func(c *dbmq.Consumer, ms []dbmq.ConsumerMessage) error {
+				return h.db.Transaction(func(tx *gorm.DB) error {
+					for _, m := range ms {
+						if err := tx.Exec("INSERT INTO orders VALUES (?)", m.ID).Error; err != nil {
+							return err
+						}
+					}
+					return c.CommitMessages(context.WithValue(bg, txKey{}, tx), ms...)
+				})
+			}
+			fresh := h.join("fresh", 500*time.Millisecond)
+			waitReady(t, fresh)
+			first := poll(t, fresh)
+			moved := partitionsOf(first)
+			require.Len(t, moved, 2)
+			err := handle(h.slow, ms)
+			h.unaware()
+			require.NoError(t, err)
+			require.Error(t, handle(fresh, first))
+
+			p := newProducer(t, h.db)
+			stuck := first[0].Partition
+			sendTo := func(partition uint) int64 {
+				for i := 0; ; i++ {
+					h := fnv.New64a()
+					_, _ = fmt.Fprint(h, i)
+					if uint(h.Sum64()%4) == partition {
+						r, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Key: strconv.Itoa(i), Value: []byte("1")})
+						require.NoError(t, err)
+						require.Equal(t, partition, r.Partition)
+						return r.Offset
+					}
+				}
+			}
+			last := sendTo(stuck)
+			require.Eventually(t, func() bool {
+				if busy {
+					sendTo(lo.Without(lo.Keys(moved), stuck)[0])
+				}
+				if ms, _ := fresh.Poll(bg, 500*time.Millisecond); len(ms) > 0 {
+					for _, batch := range lo.PartitionBy(ms, func(m dbmq.ConsumerMessage) uint { return m.Partition }) {
+						_ = handle(fresh, batch)
+					}
+				}
+				var n int64
+				require.NoError(t, h.db.Raw("SELECT COUNT(*) FROM orders WHERE id = ?", last).Scan(&n).Error)
+				return n == 1
+			}, 10*time.Second, 10*time.Millisecond, "分区不再前进")
+		})
+	}
 }
