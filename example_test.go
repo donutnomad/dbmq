@@ -39,7 +39,8 @@ func ExampleConsumer_CommitMessages_transaction() {
 	err = consumer.PollLoop(ctx, 30*time.Second, func(messages []dbmq.ConsumerMessage) {
 		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			for _, m := range messages {
-				if err := tx.Exec("INSERT INTO stock_log (body) VALUES (?)", m.Value).Error; err != nil {
+				// gorm 会把括号中的 []byte 逐个字节展开，因此转为 string
+				if err := tx.Exec("INSERT INTO stock_log (body) VALUES (?)", string(m.Value)).Error; err != nil {
 					return err
 				}
 			}

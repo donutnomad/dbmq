@@ -732,6 +732,7 @@ func TestMigration_UpDown(t *testing.T) {
 
 	// 回滚：已编号未消费、未编号的消息都必须落在进度之后
 	backlog := send(t, newProducer(t, db), "t", 4)
+	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_progress (group_id, topic, `partition`, last_consumed_seq, subscription_start_watermark, generation_id) SELECT 'new', topic, `partition`, last_consumed_seq, last_consumed_seq - 1, 1 FROM mq_consumer_group_progress WHERE group_id = 'g'").Error)
 	require.NoError(t, admin.RollbackFromSeq(bg, false))
 	require.NoError(t, admin.RollbackFromSeq(bg, false), "重复执行应无副作用")
 	assert.Equal(t, backlog[0]-1, legacyProgress(t, db))
@@ -752,6 +753,12 @@ func TestMigration_UpDown(t *testing.T) {
 	require.NoError(t, admin.MigrateToSeq(bg, false))
 	require.NoError(t, admin.InitDB())
 	assert.Equal(t, backlog[0]-1, committed(t, db, "g", "t", 0))
+	for _, group := range []string{"g", "new"} { // 在新版中登记的消费组，起始位置是 seq
+		metrics, err := query.NewConsumerQuery(db).GetConsumerGroupMetrics(bg, group)
+		require.NoError(t, err)
+		require.Len(t, metrics.PartitionLags, 1)
+		assert.Positive(t, metrics.PartitionLags[0].ConsumedMessages, group)
+	}
 
 	// 列的顺序须与新装的一致，否则用不带列名的导出文件换库时，各列会错位。mq_messages 除外：它有生成列，mysqldump 总会写出列名
 	columns := func(db *gorm.DB) (names []string) {

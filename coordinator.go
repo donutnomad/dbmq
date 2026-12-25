@@ -38,7 +38,7 @@ type CoordinatorConfig struct {
 	RebalanceTimeout       time.Duration // 重新均衡操作的上下文超时时间
 	RetentionCheckInterval time.Duration // 消息保留清理检查间隔
 	DefaultRetentionAge    time.Duration // 没有特定保留策略的Topic的默认保留时间，默认 7 天，负数为永久保留
-	HeartbeatRetentionAge  time.Duration // 消费者心跳记录保留时长,超过此时长的心跳记录会被清理，默认 7 天，负数为永久保留，不短于 HeartbeatTimeout
+	HeartbeatRetentionAge  time.Duration // 消费者心跳记录保留时长,超过此时长的心跳记录会被清理，默认 7 天，负数为永久保留，不短于 HeartbeatTimeout。没有正常关闭（崩溃、断电）的消费者，在其记录删除之前，所在消费组未消费的消息不会清理，以免短暂故障时丢失；不再使用的消费组可在管理接口中删除
 	SequenceInterval       time.Duration // Leader 编号消息的空闲检查间隔，决定消息从提交到可消费的附加延迟，默认 20ms
 }
 

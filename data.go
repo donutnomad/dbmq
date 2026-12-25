@@ -54,6 +54,7 @@ type ProducerConfig struct {
 	// 须限制 DDL 的 lock_wait_timeout，也可缩短这些会话的 wait_timeout。
 	// 发送后不要只回滚到保存点（如 gorm 的嵌套事务返回错误）而继续执行该事务：REPEATABLE READ 下，MySQL 会锁住消息表的末尾，
 	// 使所有生产者的发送停顿，直到该事务结束。无法避免时，该事务应使用 READ COMMITTED
+	// 事务中有语句报错时须回滚该事务，不能忽略后继续发送：死锁已使 MySQL 回滚整个事务，其后的消息会各自立即写入
 	DB    repo.DB
 	Redis redis.UniversalClient // Redis连接，用于实时通知（可选），支持单机、Sentinel、Cluster。不要使用 redis.Ring：分片全部宕机时它会 panic
 }

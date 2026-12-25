@@ -253,7 +253,9 @@ func rollbackFromSeq(ctx context.Context, db interfaces.DB, force bool) error {
 		if err != nil {
 			return err
 		}
-		if err := tx.Exec("UPDATE `" + progressTable + "` p SET p.`rollback_message_id` = COALESCE(" +
+		// 起始位置只用于统计已消费的数量，是 seq 的改为从头计算：保留的话，再次升级后已消费数量一直为 0，逐个换算则使耗时加倍
+		if err := tx.Exec("UPDATE `" + progressTable + "` p SET p.`subscription_start_watermark` = IF(p.`subscription_start_watermark` > " +
+			"COALESCE((SELECT MAX(m.`id`) FROM `" + messages + "` m), 0), 0, p.`subscription_start_watermark`), p.`rollback_message_id` = COALESCE(" +
 			"(SELECT MIN(GREATEST(b.`first_id`, COALESCE(b.`last_id` - (b.`last_seq` - p.`last_consumed_seq`) + 1, 0))) - 1 FROM `" + batches + "` b" +
 			" WHERE b.`topic` = CONVERT(p.`topic` USING " + charset + ") COLLATE " + collation + " AND b.`partition` = p.`partition` AND (b.`last_seq` > p.`last_consumed_seq` OR b.`last_seq` IS NULL))," +
 			"(SELECT MAX(m.`id`) FROM `" + messages + "` m), 0)").Error; err != nil {
