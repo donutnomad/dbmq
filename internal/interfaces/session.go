@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/samber/lo"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 )
@@ -25,10 +26,13 @@ import (
 //   - 残留的 Statement：在 gorm 钩子中得到的 tx 带有正在执行的语句，直接使用会再次执行它
 //
 // 用返回的连接开启的事务，在主机断电后约 15 秒释放锁与快照，其提交与回滚也受 ctx 限制，见 txPool
+//
+// db 为 nil 时返回 nil，包括没有赋值的 *gorm.DB 变量：它作为接口与 nil 比较并不相等
 func Plain(db DB) DB {
-	switch d := db.(type) {
-	case nil:
+	if lo.IsNil(db) {
 		return nil
+	}
+	switch d := db.(type) {
 	case *gorm.DB:
 		return plainSession(d)
 	case plainDB:

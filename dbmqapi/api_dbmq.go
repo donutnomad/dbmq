@@ -131,20 +131,27 @@ func (a *dbmqAPI) GetTopicMessages(ctx context.Context, topicName string, req Ge
 		return TopicMessagesResp{}, err
 	}
 
-	// 使用查询层搜索消息
-	searchReq := query.MessageSearchRequest{
-		Topic:    topicName,
-		Offset:   req.Offset,
-		Limit:    limit,
-		Search:   req.Search,
-		FromTime: from,
-		ToTime:   to,
-	}
-	if req.Partition != nil {
-		searchReq.Partition = req.Partition
+	var partition *uint
+	if req.Partition != "" {
+		n, err := strconv.ParseUint(req.Partition, 10, 0)
+		if err != nil {
+			return TopicMessagesResp{}, badRequest("invalid partition: %q", req.Partition)
+		}
+		partition = lo.ToPtr(uint(n))
 	}
 
-	if err := a.deps.checkTopic(ctx, topicName, req.Partition); err != nil {
+	// 使用查询层搜索消息
+	searchReq := query.MessageSearchRequest{
+		Topic:     topicName,
+		Partition: partition,
+		Offset:    req.Offset,
+		Limit:     limit,
+		Search:    req.Search,
+		FromTime:  from,
+		ToTime:    to,
+	}
+
+	if err := a.deps.checkTopic(ctx, topicName, partition); err != nil {
 		return TopicMessagesResp{}, err
 	}
 	result, err := a.deps.MessageQuery.Search(ctx, searchReq)
@@ -168,14 +175,9 @@ func (a *dbmqAPI) GetTopicMessages(ctx context.Context, topicName string, req Ge
 		}
 	}
 
-	partitionStr := ""
-	if req.Partition != nil {
-		partitionStr = fmt.Sprintf("%d", *req.Partition)
-	}
-
 	return TopicMessagesResp{
 		Topic:     topicName,
-		Partition: partitionStr,
+		Partition: req.Partition,
 		Offset:    req.Offset,
 		Limit:     limit,
 		Search:    req.Search,

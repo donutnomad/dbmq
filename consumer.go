@@ -17,6 +17,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/logger"
 	"github.com/redis/go-redis/v9"
+	"github.com/samber/lo"
 )
 
 // Consumer 代表一个消费者实例，属于某个消费组
@@ -71,6 +72,10 @@ func NewConsumer(config ConsumerConfig, opts ...ConsumerOption) (*Consumer, erro
 	config.DB = interfaces.Plain(config.DB)
 	if err := interfaces.CheckWritable(config.DB); err != nil {
 		return nil, err
+	}
+
+	if lo.IsNil(config.Redis) { // 可能是没有赋值的 *redis.Client 变量
+		config.Redis = nil
 	}
 
 	config.AutoCommitInterval = config.GetAutoCommitInterval()

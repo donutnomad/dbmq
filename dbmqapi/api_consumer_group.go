@@ -258,16 +258,16 @@ func (a *consumerGroupAPI) DeleteStaleProgress(ctx context.Context, groupId stri
 
 	matched := false
 	for _, o := range items {
-		if o.GroupID == groupId && o.Topic == req.Topic && o.Partition == req.Partition {
+		if o.GroupID == groupId && o.Topic == req.Topic && o.Partition == *req.Partition {
 			matched = true
 			break
 		}
 	}
 	if !matched {
-		return MessageResp{}, conflict("progress (group=%s, topic=%s, partition=%d) is no longer stale under staleDays=%d", groupId, req.Topic, req.Partition, staleDays)
+		return MessageResp{}, conflict("progress (group=%s, topic=%s, partition=%d) is no longer stale under staleDays=%d", groupId, req.Topic, *req.Partition, staleDays)
 	}
 
-	if err := a.deps.ProgressRepo.DeleteByGroupTopicPartition(ctx, groupId, req.Topic, req.Partition); err != nil {
+	if err := a.deps.ProgressRepo.DeleteByGroupTopicPartition(ctx, groupId, req.Topic, *req.Partition); err != nil {
 		return MessageResp{}, err
 	}
 
@@ -287,16 +287,16 @@ func (a *consumerGroupAPI) DeleteDetachedProgress(ctx context.Context, groupId s
 
 	matched := false
 	for _, o := range items {
-		if o.GroupID == groupId && o.Topic == req.Topic && o.Partition == req.Partition {
+		if o.GroupID == groupId && o.Topic == req.Topic && o.Partition == *req.Partition {
 			matched = true
 			break
 		}
 	}
 	if !matched {
-		return MessageResp{}, conflict("progress (group=%s, topic=%s, partition=%d) is not detached", groupId, req.Topic, req.Partition)
+		return MessageResp{}, conflict("progress (group=%s, topic=%s, partition=%d) is not detached", groupId, req.Topic, *req.Partition)
 	}
 
-	if err := a.deps.ProgressRepo.DeleteByGroupTopicPartition(ctx, groupId, req.Topic, req.Partition); err != nil {
+	if err := a.deps.ProgressRepo.DeleteByGroupTopicPartition(ctx, groupId, req.Topic, *req.Partition); err != nil {
 		return MessageResp{}, err
 	}
 

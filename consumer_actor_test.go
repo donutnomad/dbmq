@@ -23,6 +23,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // ========== Mock Heartbeat Repo Implementation ==========
@@ -3173,6 +3174,13 @@ func TestNew_RequiresConfig(t *testing.T) {
 	_, err = NewConsumer(ConsumerConfig{})
 	require.ErrorContains(t, err, "ConsumerConfig.GroupID")
 	require.Panics(t, func() { NewCoordinator(CoordinatorConfig{LockTable: "t", NodeAddr: "a"}) })
+
+	var unset *gorm.DB // 没有赋值的变量，作为接口与 nil 比较并不相等
+	_, err = NewProducer(ProducerConfig{DB: unset})
+	require.ErrorContains(t, err, "ProducerConfig.DB")
+	_, err = NewConsumer(ConsumerConfig{DB: unset, GroupID: "g"})
+	require.ErrorContains(t, err, "ConsumerConfig.DB")
+	require.PanicsWithValue(t, "CoordinatorConfig.DB is required", func() { NewCoordinator(CoordinatorConfig{LockTable: "t", NodeAddr: "a", DB: unset}) })
 
 	mocks := newMockConsumerRepos()
 	c, err := NewConsumer(ConsumerConfig{GroupID: "g"}, ConsumerOption(WithHeartbeatRepo(mocks.heartbeat)), ConsumerOption(WithProgressRepo(mocks.progress)), ConsumerOption(WithMessageRepo(mocks.message)))

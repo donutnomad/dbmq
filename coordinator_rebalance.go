@@ -69,7 +69,7 @@ func (t *coordinatorTask) tryRebalanceGroups(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := t.tryRebalance(ctx, groupID); err != nil {
+		if err := t.tryRebalance(ctx, groupID); err != nil && ctx.Err() == nil { // 停止时中断的不算失败
 			log.Error("[LEADER] Rebalance failed for group", "group", groupID, "error", err)
 		}
 	}

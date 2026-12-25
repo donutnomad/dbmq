@@ -183,7 +183,7 @@ func TestDeleteStaleProgressRequiresMatch(t *testing.T) {
 	api := &consumerGroupAPI{deps: &Deps{ConsumerQuery: cq, ProgressRepo: repo, HeartbeatRepo: stubHeartbeatRepo{}}}
 
 	_, err := api.DeleteStaleProgress(context.Background(), "g1", DeleteStaleProgressReq{
-		Topic: "t1", Partition: 0, StaleDays: 10,
+		Topic: "t1", Partition: new(uint), StaleDays: 10,
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "no longer stale")
@@ -198,7 +198,7 @@ func TestDeleteStaleProgressDeletesOnMatch(t *testing.T) {
 	api := &consumerGroupAPI{deps: &Deps{ConsumerQuery: cq, ProgressRepo: repo, HeartbeatRepo: stubHeartbeatRepo{}}}
 
 	resp, err := api.DeleteStaleProgress(context.Background(), "g1", DeleteStaleProgressReq{
-		Topic: "t1", Partition: 0, StaleDays: 10,
+		Topic: "t1", Partition: new(uint), StaleDays: 10,
 	})
 	require.NoError(t, err)
 	require.True(t, repo.called)
@@ -211,7 +211,7 @@ func TestDeleteDetachedProgressRequiresMatch(t *testing.T) {
 	api := &consumerGroupAPI{deps: &Deps{ConsumerQuery: cq, ProgressRepo: repo, HeartbeatRepo: stubHeartbeatRepo{}}}
 
 	_, err := api.DeleteDetachedProgress(context.Background(), "g1", DeleteDetachedProgressReq{
-		Topic: "t1", Partition: 0,
+		Topic: "t1", Partition: new(uint),
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "not detached")
@@ -226,7 +226,7 @@ func TestDeleteDetachedProgressDeletesOnMatch(t *testing.T) {
 	api := &consumerGroupAPI{deps: &Deps{ConsumerQuery: cq, ProgressRepo: repo, HeartbeatRepo: stubHeartbeatRepo{}}}
 
 	resp, err := api.DeleteDetachedProgress(context.Background(), "g1", DeleteDetachedProgressReq{
-		Topic: "t1", Partition: 0,
+		Topic: "t1", Partition: new(uint),
 	})
 	require.NoError(t, err)
 	require.True(t, repo.called)

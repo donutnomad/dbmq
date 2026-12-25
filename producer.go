@@ -104,10 +104,13 @@ type cachedTopicMetadata struct {
 
 // NewProducer 创建生产者。连接的是只读实例时返回 ErrReadOnly
 func NewProducer(config ProducerConfig) (*Producer, error) {
+	config.DB = interfaces.Plain(config.DB)
 	if config.DB == nil {
 		return nil, errors.New("ProducerConfig.DB is required")
 	}
-	config.DB = interfaces.Plain(config.DB)
+	if lo.IsNil(config.Redis) { // 可能是没有赋值的 *redis.Client 变量
+		config.Redis = nil
+	}
 	if err := interfaces.CheckWritable(config.DB); err != nil {
 		return nil, err
 	}

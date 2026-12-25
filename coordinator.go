@@ -92,11 +92,11 @@ func NewCoordinator(config CoordinatorConfig) *Coordinator {
 	if config.NodeAddr == "" {
 		panic("CoordinatorConfig.NodeAddr is required for leader election")
 	}
+	config.DB = interfaces.Plain(config.DB)
 	if config.DB == nil {
 		panic("CoordinatorConfig.DB is required")
 	}
 	config.validate()
-	config.DB = interfaces.Plain(config.DB)
 
 	repos := newRepos(config.DB)
 	manager := leader.NewManager(leader.NewMysqlLockStore(config.DB, config.LockTable), leaderLockName, instanceAddr(config.NodeAddr), []leader.LeaderTask{

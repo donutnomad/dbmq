@@ -105,6 +105,12 @@ func TestAPI_InvalidInput(t *testing.T) {
 		{http.StatusConflict, "DELETE", "/consumer-groups/g/stale-progress", `{"topic":"t","partition":0}`},
 		{http.StatusConflict, "DELETE", "/consumer-groups/g/detached-progress", `{"topic":"t","partition":0}`},
 		{http.StatusBadRequest, "GET", "/topics/t/messages?from_time=9999-12-31T23:59:59Z", ""},
+		{http.StatusBadRequest, "GET", "/topics/t/messages?partition=-1", ""},
+		// 漏写分区时不能当作分区 0：规则是独占的，会使消费者不再消费其他分区
+		{http.StatusBadRequest, "POST", "/manual-assignments", `{"group_id":"g2","consumer_id_pattern":"*","topic":"t"}`},
+		{http.StatusBadRequest, "POST", "/manual-assignments", `{"group_id":"g2","consumer_id_pattern":"*","topic":"t","partition":null}`},
+		{http.StatusBadRequest, "DELETE", "/consumer-groups/g/stale-progress", `{"topic":"t"}`},
+		{http.StatusBadRequest, "DELETE", "/consumer-groups/g/detached-progress", `{"topic":"t"}`},
 	} {
 		assert.Equal(t, c.status, call(c.method, c.path, c.body, nil), "%s %.60s %.80s", c.method, c.path, c.body)
 	}
@@ -114,6 +120,20 @@ func TestAPI_InvalidInput(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, desc["r"].Config)
 	assert.Equal(t, lo.ToPtr(5), desc["r"].Config.RetentionHours)
+}
+
+// 查询参数中的分区为空时返回全部分区的消息，而不是只有分区 0 的
+func TestAPI_MessagesOfAllPartitions(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	call := newAPI(t, db)
+	createTopic(t, db, "t", 3, nil)
+	send(t, newProducer(t, db), "t", 9)
+	for query, want := range map[string]int64{"": 9, "?partition=": 9, "?partition=0": messagesIn(t, db, "t", 0)} {
+		var resp struct{ Total int64 }
+		require.Equal(t, http.StatusOK, call("GET", "/topics/t/messages"+query, "", &resp))
+		assert.Equal(t, want, resp.Total, query)
+	}
 }
 
 // sql_mode 非严格时，数据库会截断越界的参数而不报错

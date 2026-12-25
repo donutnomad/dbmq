@@ -447,3 +447,20 @@ func TestNotification_RedisHangs(t *testing.T) {
 	send(t, p, "t", 300)
 	assert.Less(t, runtime.NumGoroutine()-before, 30)
 }
+
+// 未配置 Redis 时，使用方常传入没有赋值的 *redis.Client 变量，作为接口与 nil 比较并不相等：
+// 须当作没有配置，否则通知的后台 goroutine 会使整个进程崩溃
+func TestNotification_UnsetClient(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	startCoordinator(t, db)
+	var rdb *redis.Client
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g", Redis: rdb, NotificationEnabled: true}, "t")
+	waitReady(t, c)
+	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: true})
+	require.NoError(t, err)
+	want := send(t, p, "t", 1)
+	assert.Equal(t, want[0], pollBatch(t, c, 1)[0].ID)
+	require.NoError(t, p.Flush(bg))
+}

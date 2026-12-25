@@ -115,7 +115,7 @@ func (s ConsumeStrategy) String() string {
 // ConsumerConfig 消费者配置结构
 // 包含数据库连接、Redis连接、消费组设置和性能参数
 type ConsumerConfig struct {
-	// DB 数据库连接，用于消息拉取和偏移量提交。
+	// DB 数据库连接，用于消息拉取和偏移量提交。DSN 须设置 parseTime=true，否则消费者一直不会就绪。
 	// 要使进度随业务事务一起提交，它的 WithContext 须返回 ctx 中的事务，见 Consumer.CommitMessages 及其示例；普通的 *gorm.DB 不会加入使用方的事务。
 	// 在业务事务中提交进度时，连接池的上限须大于同时进行的业务事务数：全部连接都被事务占用时，
 	// 事务等待消费者处理提交，消费者的心跳又在等待空闲连接，每次最长停顿 HeartbeatOperationTimeout。

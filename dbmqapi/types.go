@@ -118,7 +118,7 @@ type TopicConfigReq struct {
 
 // GetTopicMessagesReq 获取 Topic 消息列表请求
 type GetTopicMessagesReq struct {
-	Partition *uint  `form:"partition"`               // 分区号（可选）
+	Partition string `form:"partition"`               // 分区号（可选），为空时返回全部分区
 	Offset    int64  `form:"offset"`                  // 偏移量
 	Limit     int    `form:"limit" binding:"max=500"` // 限制条数（最大 500）
 	Search    string `form:"search"`                  // 搜索关键字
@@ -301,15 +301,15 @@ type DetachedProgressResp struct {
 
 // DeleteStaleProgressReq 删除消费严重滞后进度请求
 type DeleteStaleProgressReq struct {
-	Topic     string `json:"topic" binding:"required"` // Topic 名称
-	Partition uint   `json:"partition"`                // 分区号
-	StaleDays uint   `json:"staleDays"`                // 至少落后多少天才允许删除，0 表示使用默认值
+	Topic     string `json:"topic" binding:"required"`     // Topic 名称
+	Partition *uint  `json:"partition" binding:"required"` // 分区号，漏写时不能当作分区 0
+	StaleDays uint   `json:"staleDays"`                    // 至少落后多少天才允许删除，0 表示使用默认值
 }
 
 // DeleteDetachedProgressReq 删除孤立残留进度请求
 type DeleteDetachedProgressReq struct {
-	Topic     string `json:"topic" binding:"required"` // Topic 名称
-	Partition uint   `json:"partition"`                // 分区号
+	Topic     string `json:"topic" binding:"required"`     // Topic 名称
+	Partition *uint  `json:"partition" binding:"required"` // 分区号，漏写时不能当作分区 0
 }
 
 // ==================== Manual Assignment API Types ====================
@@ -319,7 +319,7 @@ type CreateManualAssignmentReq struct {
 	GroupID           string `json:"group_id" binding:"required"`            // 消费组 ID
 	ConsumerIDPattern string `json:"consumer_id_pattern" binding:"required"` // 消费者 ID 模式
 	Topic             string `json:"topic" binding:"required"`               // Topic 名称
-	Partition         uint   `json:"partition"`                              // 分区号
+	Partition         *uint  `json:"partition" binding:"required"`           // 分区号，漏写时不能当作分区 0
 }
 
 // ManualAssignmentResp 手动分区分配响应

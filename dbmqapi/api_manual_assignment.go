@@ -46,15 +46,15 @@ func (a *manualAssignmentAPI) Create(ctx context.Context, req CreateManualAssign
 	if t == nil {
 		return ManualAssignmentResp{}, notFound("unknown topic: %s", req.Topic)
 	}
-	if req.Partition >= t.PartitionCount {
-		return ManualAssignmentResp{}, badRequest("partition %d out of range: topic %s has %d partitions", req.Partition, t.Name, t.PartitionCount)
+	if *req.Partition >= t.PartitionCount {
+		return ManualAssignmentResp{}, badRequest("partition %d out of range: topic %s has %d partitions", *req.Partition, t.Name, t.PartitionCount)
 	}
 
 	assignment := &manualassignment.Assignment{
 		GroupID:           req.GroupID,
 		ConsumerIDPattern: req.ConsumerIDPattern,
 		Topic:             req.Topic,
-		Partition:         req.Partition,
+		Partition:         *req.Partition,
 	}
 
 	if err := a.repo.Create(ctx, assignment); err != nil {
