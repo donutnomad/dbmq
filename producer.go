@@ -89,7 +89,6 @@ type Producer struct {
 	topicRepo          topic.Repo            // Topic 仓储
 	messageRepo        message.Repo          // 消息仓储
 	notifying          sync.Map              // notifyTarget -> *atomic.Int64，请求发送通知的次数，0 表示没有在发送
-	notifyFailedAt     atomic.Int64          // 上次记录通知发送失败的时间（Unix 纳秒）
 }
 
 // notifyTarget 通知的对象。uncommitted 表示消息在使用方的事务中写入，尚未提交
@@ -332,10 +331,13 @@ func (p *Producer) Flush(ctx context.Context) error {
 // notifyFailedLogInterval 通知持续失败时，记录警告的最短间隔
 const notifyFailedLogInterval = 10 * time.Second
 
+// notifyFailedAt 上次记录警告的时间（Unix 纳秒）。各 Producer 共用：使用方可能为每个业务事务新建一个
+var notifyFailedAt atomic.Int64
+
 // notifyFailed 记录通知发送失败。消息已写入，只是送达较晚；Redis 失联期间每次发送都会失败，因此限制频率
 func (p *Producer) notifyFailed(channel string, err error) {
 	now := time.Now().UnixNano()
-	if last := p.notifyFailedAt.Load(); now-last < int64(notifyFailedLogInterval) || !p.notifyFailedAt.CompareAndSwap(last, now) {
+	if last := notifyFailedAt.Load(); now-last < int64(notifyFailedLogInterval) || !notifyFailedAt.CompareAndSwap(last, now) {
 		return
 	}
 	p.logger().Warn("Redis 通知发送失败，空闲的消费者最多晚 5 秒收到新消息", "channel", channel, "error", err)

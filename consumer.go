@@ -65,6 +65,9 @@ func WithConsumerNotifier(notifier Notifier) ConsumerOption {
 // NewConsumer 创建一个新的消费者实例。连接的是只读实例时返回 ErrReadOnly
 // 可选参数 opts 用于自定义配置，如注入自定义的 Repo 实现
 func NewConsumer(config ConsumerConfig, opts ...ConsumerOption) (*Consumer, error) {
+	if config.GroupID == "" { // 漏配的各个服务会共用同一个消费组，各收到一部分消息
+		return nil, errors.New("ConsumerConfig.GroupID is required")
+	}
 	config.DB = interfaces.Plain(config.DB)
 	if err := interfaces.CheckWritable(config.DB); err != nil {
 		return nil, err
@@ -149,7 +152,9 @@ func (c *Consumer) GetLastAutoCommitTime() time.Time {
 	return time.Now()
 }
 
-// Acknowledge 确认一批消息已经成功处理
+// Acknowledge 确认一批消息，以及各分区在它们之前的消息，都已经成功处理。
+// 处理失败的消息会随未确认的消息重新投递，但前提是没有确认同分区其后的消息：跳过失败的、继续确认后面的，失败的就不会再投递。
+//
 // 这会将这批消息中最大的 Seq 标记为准备提交
 // 在自动提交模式下，后台循环会提交这些偏移量
 // 在手动提交模式下，您仍需调用 CommitSync 来实际提交
@@ -165,7 +170,8 @@ func (c *Consumer) CommitSync(ctx context.Context) error {
 	return c.actor.CommitSync(ctx)
 }
 
-// CommitMessage 确认并提交单条消息及同分区在它之前的消息，其余同 CommitMessages
+// CommitMessage 确认并提交单条消息及同分区在它之前的消息，其余同 CommitMessages。
+// 在事务中一起处理多次 Poll 返回的消息时，应改用 CommitMessages 并传入全部消息
 func (c *Consumer) CommitMessage(ctx context.Context, msg ConsumerMessage) error {
 	c.logger().Debug(fmt.Sprintf("🔍 [CommitMessage] Topic: %s, Partition: %d, ID: %d, Seq: %d",
 		msg.Topic, msg.Partition, msg.ID, msg.Seq))
@@ -183,8 +189,9 @@ func (c *Consumer) CommitMessage(ctx context.Context, msg ConsumerMessage) error
 //
 // ctx 用于控制超时。ConsumerConfig.DB 按 ctx 返回事务时，进度随该事务提交；事务回滚后，消息会重新投递。
 // 事务结束之前，这些分区不再投递任何消息，因此不要在事务中等待 Poll 凑满一定数量的消息。
-// 此时，上述忽略的情况，其中有消息已由其他投递处理的（重新均衡，或处理过慢而重新投递），以及同分区较早的一批提交后没有生效的（如事务已回滚），
-// 都返回错误，应回滚该事务，否则业务会重复执行或遗漏。
+// 此时，上述忽略的情况，其中有消息已由其他投递处理的（重新均衡，或处理过慢而重新投递），以及同一次 Poll 返回的同分区较早的一批提交后没有生效的（如事务已回滚），
+// 都返回错误，应回滚该事务，否则业务会重复执行或遗漏。数据库只能核对传入的消息，因此应传入该事务处理的全部消息，而不只是最后一条。
+// 要跳过一直处理失败的消息，须单独成功提交它的进度，否则其后的消息不能提交。
 // 不要重试同一批，应继续 Poll：同一次 Poll 返回的、这批消息所在分区的消息不能再提交，其中尚未处理的会立即重新投递
 // 在事务中应使用本方法或 CommitMessage，不要用 Acknowledge 加 CommitSync：
 // 自动提交模式下，消息确认后不会再次投递；手动提交模式下，若确认后没有调用 CommitSync 就回滚，消息仍会随之后的提交被越过

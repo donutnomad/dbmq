@@ -33,7 +33,7 @@ type CoordinatorConfig struct {
 	LockTable              string
 	NodeAddr               string        // 节点地址标识（必填），用于在锁表中辨认 Leader。会附加随机后缀，各实例相同也能正确选主
 	DB                     interfaces.DB // 数据库连接
-	HeartbeatTimeout       time.Duration // 消费者心跳超时时间，超过此时间认为消费者已死亡
+	HeartbeatTimeout       time.Duration // 消费者心跳超时时间，超过此时间认为消费者已死亡，默认 30 秒。须明显大于所有消费者的 HeartbeatInterval，否则消费停摆
 	RebalanceInterval      time.Duration // 重新均衡检查间隔
 	RebalanceTimeout       time.Duration // 重新均衡操作的上下文超时时间
 	RetentionCheckInterval time.Duration // 消息保留清理检查间隔

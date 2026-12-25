@@ -91,10 +91,13 @@ func migrateToSeq(ctx context.Context, db interfaces.DB, force bool) error {
 	case legacy && migrated:
 		return fmt.Errorf("%s 与 %s 同时存在，可能有旧版服务在迁移后重新建表，请人工核对后删除多余的表", legacyProgressTable, progressTable)
 	case migrated:
-		log.Info("已完成迁移，无需操作")
-		if err := ensureTables(db.WithContext(ctx), consumerprogressrepo.ProgressPO{}); err != nil { // 可能由较早的版本迁移，缺少后来增加的列
+		// 可能由较早的版本迁移，缺少后来增加的列。服务可能正在运行
+		conn := db.WithContext(ctx)
+		err := limitLockWait(conn, func() error { return ensureTables(conn, consumerprogressrepo.ProgressPO{}) })
+		if err != nil {
 			return err
 		}
+		log.Info("已完成迁移，无需操作")
 		return initSequenceCounter(db)
 	case !legacy:
 		return errors.New("未找到旧版表结构；新库请直接使用 InitDB")

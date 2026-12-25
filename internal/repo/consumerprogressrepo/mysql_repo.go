@@ -120,6 +120,32 @@ func (r *mysqlRepo) commitMissing(ctx context.Context, groupID string, generatio
 }
 
 func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uint, serverID string, offsets map[types.PartitionInfo]consumerprogress.Offset, wait bool) (consumerprogress.Skipped, error) {
+	skipped, missing, err := r.commit(ctx, groupID, generationID, serverID, offsets, wait)
+	if err != nil || len(missing) == 0 {
+		return skipped, err
+	}
+	if !wait {
+		return skipped, r.commitMissing(ctx, groupID, generationID, missing)
+	}
+	// 其他事务可能刚刚插入了这些行，因此先补上行，再同样核对
+	err = r.upsert(ctx, "`group_id`, `topic`, `partition`, `last_consumed_seq`, `last_delivery`, `generation_id`, `updated_at`", "`group_id` = `group_id`", sortedPartitions(missing), func(p types.PartitionInfo) []any {
+		return []any{groupID, p.Topic, p.Partition, missing[p].Known, missing[p].ID, generationID, time.Now()}
+	})
+	if err != nil {
+		return skipped, err
+	}
+	again, missing, err := r.commit(ctx, groupID, generationID, serverID, missing, wait)
+	maps.Copy(skipped.Stale, again.Stale)
+	maps.Copy(skipped.Advanced, again.Advanced)
+	maps.Copy(skipped.Undone, again.Undone)
+	for p := range missing { // 行存在，但名称不完全相同：Topic 已用只差重音、尾部空格的名称重建，而消费者尚未得知
+		skipped.Stale[p] = true
+	}
+	return skipped, err
+}
+
+// commit 写入已有进度的分区，并返回没有进度的
+func (r *mysqlRepo) commit(ctx context.Context, groupID string, generationID uint, serverID string, offsets map[types.PartitionInfo]consumerprogress.Offset, wait bool) (consumerprogress.Skipped, map[types.PartitionInfo]consumerprogress.Offset, error) {
 	table := ProgressPO{}.TableName()
 	db := r.db.WithContext(ctx)
 	lock := " FOR UPDATE SKIP LOCKED)"
@@ -132,9 +158,10 @@ func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uin
 		Advanced: make(map[types.PartitionInfo]bool), Undone: make(map[types.PartitionInfo]bool),
 	}
 	missing := make(map[types.PartitionInfo]consumerprogress.Offset)
-	for chunk := range slices.Chunk(sortedPartitions(offsets), commitChunkSize) {
+	others := lo.Max(lo.MapToSlice(offsets, func(_ types.PartitionInfo, o consumerprogress.Offset) int { return len(o.Others) }))
+	for chunk := range slices.Chunk(sortedPartitions(offsets), max(1, min(commitChunkSize, 60000/(12+2*others)))) { // 单条语句最多 65535 个参数
 		selects := make([]string, len(chunk))
-		args := make([]any, 0, len(chunk)*11+3)
+		args := make([]any, 0, len(chunk)*(12+2*others)+3)
 		for i, p := range chunk {
 			// 不在事务中时照常写入，但清除标识：否则之后在事务中提交时，会把其他投递处理过的当作自己的。
 			// 没有推进进度的不改变标识：否则同一次投递中较早的消息较晚提交时会被拒绝，却不会再投递
@@ -159,7 +186,7 @@ func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uin
 			" SET `p`.`last_consumed_seq` = `free`.`seq`, `p`.`last_delivery` = `free`.`delivery`, `p`.`generation_id` = ?, `p`.`updated_at` = ?"+
 			" WHERE @@server_uuid = ?", append(args, generationID, time.Now(), serverID)...)
 		if result.Error != nil {
-			return skipped, result.Error
+			return skipped, nil, result.Error
 		}
 		if result.RowsAffected == int64(len(chunk)) {
 			continue
@@ -167,14 +194,16 @@ func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uin
 		// 有分区没有写入：实例已变化、进度已回退、见 consumerprogress.Skipped 或进度被删除
 		rows, id, err := r.read(ctx, groupID, chunk, wait) // 在事务中须加锁读取：事务的快照可能早于数据库中的进度
 		if err != nil {
-			return skipped, err
+			return skipped, nil, err
 		}
 		if id != serverID { // 写明实例：连接被代理分发到多个实例时，会一直如此
-			return skipped, fmt.Errorf("%w: connected to server %s instead of %s", consumerprogress.ErrLost, id, serverID)
+			return skipped, nil, fmt.Errorf("%w: connected to server %s instead of %s", consumerprogress.ErrLost, id, serverID)
 		}
 		progress := lo.SliceToMap(rows, func(c *consumerprogress.Progress) (types.PartitionInfo, *consumerprogress.Progress) {
 			return c.PartitionInfo(), c
 		})
+		var unsure []types.PartitionInfo
+		rejected := len(rows) - int(result.RowsAffected) // 没有写入的行数，在下面减去能确定原因的
 		for _, p := range chunk {
 			o := offsets[p]
 			switch c := progress[p]; {
@@ -182,32 +211,30 @@ func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uin
 				missing[p] = o
 			case c.GenerationID > generationID:
 				skipped.Stale[p] = true
+				rejected--
 			case c.LastConsumedSeq < o.Known:
-				return skipped, fmt.Errorf("%w: progress of %s-%d went back from %d to %d", consumerprogress.ErrLost, p.Topic, p.Partition, o.Known, c.LastConsumedSeq)
+				return skipped, nil, fmt.Errorf("%w: progress of %s-%d went back from %d to %d", consumerprogress.ErrLost, p.Topic, p.Partition, o.Known, c.LastConsumedSeq)
 			case wait && !(o.Untouched(c) && lo.EveryBy(o.Others, func(d consumerprogress.Delivery) bool { return d.Untouched(c) })):
+				if c.LastConsumedSeq == o.Seq && c.LastDelivery == o.ID { // 可能就是上面的语句写入的
+					unsure = append(unsure, p)
+					continue
+				}
 				skipped.Advanced[p] = true
+				rejected--
 			case c.LastConsumedSeq < lowest(o, wait):
 				skipped.Undone[p] = true
+				rejected--
 			case c.LastConsumedSeq < o.Seq:
 				skipped.Locked[p] = true
 			}
 		}
+		if rejected > 0 {
+			for _, p := range unsure {
+				skipped.Advanced[p] = true
+			}
+		}
 	}
-	if !wait || len(missing) == 0 {
-		return skipped, r.commitMissing(ctx, groupID, generationID, missing)
-	}
-	// 其他事务可能刚刚插入了这些行，因此先补上行，再同样核对
-	err := r.upsert(ctx, "`group_id`, `topic`, `partition`, `last_consumed_seq`, `last_delivery`, `generation_id`, `updated_at`", "`group_id` = `group_id`", sortedPartitions(missing), func(p types.PartitionInfo) []any {
-		return []any{groupID, p.Topic, p.Partition, lowest(missing[p], wait), missing[p].ID, generationID, time.Now()}
-	})
-	if err != nil {
-		return skipped, err
-	}
-	again, err := r.Commit(ctx, groupID, generationID, serverID, missing, wait)
-	maps.Copy(skipped.Stale, again.Stale)
-	maps.Copy(skipped.Advanced, again.Advanced)
-	maps.Copy(skipped.Undone, again.Undone)
-	return skipped, err
+	return skipped, missing, nil
 }
 
 // lowest 数据库中的位置小于它时不能写入

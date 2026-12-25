@@ -448,21 +448,68 @@ func TestCommit_InUserTransactionAccumulated(t *testing.T) {
 	accumulate := func(batches ...[]dbmq.ConsumerMessage) []dbmq.ConsumerMessage {
 		return lo.UniqBy(slices.Concat(batches...), func(m dbmq.ConsumerMessage) int64 { return m.ID })
 	}
-	t.Run("原持有者较晚提交", func(t *testing.T) {
+	for name, commit := range map[string]func(h *handover, c *dbmq.Consumer, ms []dbmq.ConsumerMessage) error{
+		"原持有者较晚提交": func(h *handover, c *dbmq.Consumer, ms []dbmq.ConsumerMessage) error {
+			return h.biz.inTx(h.db, c, ms...)
+		},
+		"原持有者较晚提交，只提交最后一条": func(h *handover, c *dbmq.Consumer, ms []dbmq.ConsumerMessage) error {
+			return h.db.Transaction(func(tx *gorm.DB) error {
+				if err := h.biz.record(tx, ms...); err != nil {
+					return err
+				}
+				return c.CommitMessage(context.WithValue(bg, txKey{}, tx), ms[len(ms)-1])
+			})
+		},
+		"原持有者较晚提交，确认最后一条后 CommitSync": func(h *handover, c *dbmq.Consumer, ms []dbmq.ConsumerMessage) error {
+			return h.db.Transaction(func(tx *gorm.DB) error {
+				if err := h.biz.record(tx, ms...); err != nil {
+					return err
+				}
+				c.Acknowledge(ms[len(ms)-1])
+				return c.CommitSync(context.WithValue(bg, txKey{}, tx))
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h, ms := newHandover(t, 2, 20)
+			fresh := h.join("fresh", 500*time.Millisecond)
+			waitReady(t, fresh)
+			first := poll(t, fresh)
+			require.NotEmpty(t, first)
+			err := h.biz.inTx(h.db, h.slow, ms...)
+			h.unaware()
+			require.NoError(t, err)
+			send(t, newProducer(t, h.db), "t", 10)
+			var next []dbmq.ConsumerMessage
+			require.Eventually(t, func() bool { next = poll(t, fresh); return len(next) > 0 && next[0].Seq > first[0].Seq }, readyTimeout, 10*time.Millisecond)
+			require.Error(t, commit(h, fresh, accumulate(first, next)))
+			next = pollBatch(t, fresh, len(next))
+			require.NoError(t, commit(h, fresh, next), "只报错一次")
+			h.finish(30, h.slow, fresh)
+		})
+	}
+	t.Run("回滚后分别提交", func(t *testing.T) {
 		t.Parallel()
-		h, ms := newHandover(t, 2, 20)
-		fresh := h.join("fresh", 500*time.Millisecond)
-		waitReady(t, fresh)
-		first := poll(t, fresh)
-		require.NotEmpty(t, first)
-		err := h.biz.inTx(h.db, h.slow, ms...)
-		h.unaware()
-		require.NoError(t, err)
-		send(t, newProducer(t, h.db), "t", 10)
-		var next []dbmq.ConsumerMessage
-		require.Eventually(t, func() bool { next = poll(t, fresh); return len(next) > 0 && next[0].Seq > first[0].Seq }, readyTimeout, 10*time.Millisecond)
-		require.Error(t, h.biz.inTx(h.db, fresh, accumulate(first, next)...))
-		h.finish(30, h.slow, fresh)
+		db := newDB(t)
+		createTopic(t, db, "t", 1, nil)
+		biz := newLedger(t, db)
+		startCoordinator(t, db)
+		c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "t")
+		waitReady(t, c)
+		p := newProducer(t, db)
+		send(t, p, "t", 10)
+		first := pollBatch(t, c, 10)
+		send(t, p, "t", 10)
+		second := pollBatch(t, c, 20)
+		require.Error(t, db.Transaction(func(tx *gorm.DB) error {
+			require.NoError(t, c.CommitMessages(context.WithValue(bg, txKey{}, tx), accumulate(first, second)...))
+			return errors.New("业务失败")
+		}))
+		require.NoError(t, biz.inTx(db, c, second...))
+		require.Empty(t, poll(t, c)) // 读到进度
+		require.Error(t, biz.inTx(db, c, first...), "已由另一次投递处理")
+		(&handover{t: t, db: db, biz: biz}).finish(20, c)
 	})
 	t.Run("同一消费者", func(t *testing.T) {
 		t.Parallel()
@@ -585,4 +632,36 @@ func TestPoll_NotRedeliveredDuringTransaction(t *testing.T) {
 	require.Empty(t, poll(t, c))
 	require.NoError(t, tx.Rollback().Error)
 	h.finish(int64(total)+5, c)
+}
+
+// 分区移走后又回来，本实例没有察觉，中间的持有者提交过，随后用 SQL 改小进度：改小之前投递的消息不能再提交，否则会越过需要重新处理的
+func TestRewind_AfterMissedOwner(t *testing.T) {
+	t.Parallel()
+	h, ms := newHandover(t, 2, 20)
+	require.NoError(t, h.biz.inTx(h.db, h.slow, ms...))
+	send(t, newProducer(t, h.db), "t", 20)
+	pending := pollBatch(t, h.slow, 20)
+	h.nextBeat()
+
+	mid := h.join("mid", 300*time.Millisecond)
+	waitReady(t, mid)
+	moved := poll(t, mid)
+	require.NotEmpty(t, moved)
+	require.NoError(t, h.biz.inTx(h.db, mid, moved[0]))
+	mid.Close()
+	require.Eventually(t, func() bool { return len(assignment(t, h.db, "g", "slow")) == 2 }, 10*time.Second, 10*time.Millisecond)
+	inPartition := func(m dbmq.ConsumerMessage, _ int) bool { return m.Partition == moved[0].Partition }
+	first := lo.Filter(ms, inPartition)[0]
+	require.NoError(t, h.db.Exec("UPDATE mq_consumer_group_progress SET last_consumed_seq = ? WHERE `partition` = ?", first.Seq, first.Partition).Error)
+	h.unaware()
+	h.nextBeat()
+	require.Eventually(t, func() bool {
+		ms, err := h.slow.Poll(bg, pollWait)
+		return err == nil && lo.ContainsBy(ms, func(m dbmq.ConsumerMessage) bool {
+			return m.Partition == first.Partition && m.Seq > first.Seq && m.Seq < pending[0].Seq
+		})
+	}, readyTimeout, 10*time.Millisecond, "从改小后的位置重新投递")
+	require.Error(t, h.db.Transaction(func(tx *gorm.DB) error {
+		return h.slow.CommitMessages(context.WithValue(bg, txKey{}, tx), lo.Filter(pending, inPartition)...)
+	}))
 }

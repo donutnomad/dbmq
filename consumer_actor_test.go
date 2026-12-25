@@ -3099,6 +3099,50 @@ func TestConsumer_WarnWhenIdle(t *testing.T) {
 	require.Equal(t, 1, strings.Count(logs.String(), "Coordinator"))
 }
 
+// 心跳间隔大于协调器的超时时间时，成员反复被判为离线，每次心跳都发现重新均衡，来不及消费，须有提示
+func TestConsumer_WarnWhenUnstable(t *testing.T) {
+	logs := new(syncBuffer)
+	logger.SetLogger(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer logger.SetLogger(nil)
+	mocks := newMockConsumerRepos()
+	c, err := NewConsumer(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Second},
+		WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), WithConsumerClock(NewFakeClock(time.Now())))
+	require.NoError(t, err)
+	defer c.Close()
+	beat := func(generation uint) {
+		mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: generation})
+		cmd := NewHeartbeatCmd(context.Background())
+		result, err := sendCmd(c.actor, cmd, cmd.ResultChan())
+		require.NoError(t, errors.Join(err, result))
+	}
+	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 1})
+	c.SubscribeTopics("t")
+	beat(1)
+	beat(1)
+	for g := range uint(unstableWarnAfter - 1) {
+		beat(2 + g)
+	}
+	beat(unstableWarnAfter) // 代际没有变化，重新计数
+	for g := range uint(unstableWarnAfter - 1) {
+		beat(100 + g)
+	}
+	require.NotContains(t, logs.String(), "HeartbeatInterval")
+	beat(200)
+	require.Equal(t, 1, strings.Count(logs.String(), "HeartbeatInterval"))
+}
+
+// Redis 失联时每次发送都会失败，警告须限制频率，为每个业务事务新建 Producer 时也不例外
+func TestProducer_NotifyFailedWarnsOnce(t *testing.T) {
+	logs := new(syncBuffer)
+	logger.SetLogger(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer logger.SetLogger(nil)
+	notifyFailedAt.Store(0)
+	for range 10 {
+		new(Producer).notifyFailed("c", errors.New("refused"))
+	}
+	require.Equal(t, 1, strings.Count(logs.String(), "refused"))
+}
+
 type syncBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -3120,16 +3164,72 @@ func prepare(inTx bool, offsets acked) PrepareCommitCmd {
 	return NewPrepareCommitCmd(context.Background(), inTx, offsets)
 }
 
-// 漏配数据库时须在创建时报错，否则到发送或心跳时才因空指针崩溃
-func TestNew_RequiresDB(t *testing.T) {
+// 漏配数据库时须在创建时报错，否则到发送或心跳时才因空指针崩溃；漏配消费组的各个服务会共用一个，各收到一部分消息
+func TestNew_RequiresConfig(t *testing.T) {
 	_, err := NewProducer(ProducerConfig{})
 	require.ErrorContains(t, err, "ProducerConfig.DB")
 	_, err = NewConsumer(ConsumerConfig{GroupID: "g"})
 	require.ErrorContains(t, err, "ConsumerConfig.DB")
+	_, err = NewConsumer(ConsumerConfig{})
+	require.ErrorContains(t, err, "ConsumerConfig.GroupID")
 	require.Panics(t, func() { NewCoordinator(CoordinatorConfig{LockTable: "t", NodeAddr: "a"}) })
 
 	mocks := newMockConsumerRepos()
 	c, err := NewConsumer(ConsumerConfig{GroupID: "g"}, ConsumerOption(WithHeartbeatRepo(mocks.heartbeat)), ConsumerOption(WithProgressRepo(mocks.progress)), ConsumerOption(WithMessageRepo(mocks.message)))
 	require.NoError(t, err, "已注入全部仓储")
 	c.Close()
+}
+
+// 手动模式下很久才提交一次时，确认的耗时不得随投递次数增长；需要单独核对的投递则必须保留
+func TestPosition_Compact(t *testing.T) {
+	used, tried := &delivery{id: 1, base: 5, done: 8}, &delivery{id: 2, base: 5}
+	tried.attempt(8)
+	lowest := &delivery{id: 3, base: 3}
+	pos := position{seq: 1, from: used}
+	for _, d := range []*delivery{tried, lowest} {
+		pos = position{seq: pos.seq + 1, from: d}.max(pos).compact()
+	}
+	for i := range int64(100) {
+		pos = position{seq: 10 + i, from: &delivery{id: 10 + i, base: 5}}.max(pos).compact()
+	}
+	require.EqualValues(t, 109, pos.seq)
+	require.EqualValues(t, 109, pos.from.id)
+	require.ElementsMatch(t, []*delivery{used, tried, lowest}, pos.others)
+	pos = position{seq: 200, from: &delivery{id: 200, base: 1}}.max(pos).compact()
+	require.ElementsMatch(t, []*delivery{used, tried}, pos.others, "起点最小的是最近一次投递")
+}
+
+// 尚未提交的消息已由其他消费者处理时，其后的投递须报错一次；由本消费者自己写入的进度不算，也不得接连报错
+func TestDelivery_Overtaken(t *testing.T) {
+	p := types.PartitionInfo{Topic: "t"}
+	last := deliveredState{}
+	poll := func(base, maxSeq int64) *delivery {
+		d := last.next(PollSnapshotResult{Offsets: map[types.PartitionInfo]int64{p: base}}, p)
+		last = deliveredState{maxSeq: maxSeq, last: d}
+		return d
+	}
+	void := func(ds ...*delivery) {
+		for _, d := range ds {
+			d.voidAt.Store(1)
+		}
+	}
+	first := poll(0, 10)
+	assert.False(t, first.overtaken())
+	assert.False(t, poll(0, 20).overtaken(), "重新投递")
+	first.wrote(10)
+	assert.False(t, poll(10, 20).overtaken(), "由较早的投递写入")
+
+	last = deliveredState{}
+	first = poll(0, 10)
+	second := poll(5, 20) // 其他消费者处理到 5
+	assert.True(t, second.overtaken())
+	third := poll(5, 20) // 处理时间超过 timeout，提交之前又重新投递
+	assert.True(t, third.overtaken())
+	void(second, second.after)
+	assert.True(t, first.voidAt.Load() != 0)
+	assert.False(t, third.overtaken(), "已报过错")
+	assert.False(t, poll(5, 20).overtaken())
+	last.last.wrote(20)
+	assert.False(t, poll(20, 30).overtaken())
+	assert.True(t, poll(30, 40).overtaken(), "其他消费者又处理到 30")
 }

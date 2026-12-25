@@ -76,24 +76,29 @@ var ErrSeqMigrationRequired = errors.New("旧版消费进度表 " + legacyProgre
 // initLockWait 等待其他实例完成初始化的最长时间（秒）
 const initLockWait = 60
 
-// ddlLockWait 初始化时等待表的元数据锁的最长时间（秒）。
+// ddlLockWait 补充缺少的结构时等待表的元数据锁的最长时间（秒）。
 // 服务可能正在运行：有未结束的事务用过该表时，DDL 会一直等待，其后对该表的所有读写随之排队
 const ddlLockWait = 5
 
 // ApplySchemas 应用所有数据库表结构。多个实例可同时调用，会依次执行
 func ApplySchemas(db interfaces.DB) error {
 	return exclusive(context.Background(), db, initLockWait, func(conn *gorm.DB) error {
-		if err := conn.Exec(fmt.Sprintf("SET @dbmq_lock_wait_timeout = @@SESSION.lock_wait_timeout, SESSION lock_wait_timeout = %d", ddlLockWait)).Error; err != nil {
-			return err
-		}
-		defer conn.Exec("SET SESSION lock_wait_timeout = @dbmq_lock_wait_timeout")
-		err := applySchemas(conn)
-		var mysqlErr *mysqldriver.MySQLError
-		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1205 {
-			return fmt.Errorf("需要修改的表被未结束的事务占用，请待其结束后重试（可查 information_schema.INNODB_TRX）: %w", err)
-		}
-		return err
+		return limitLockWait(conn, func() error { return applySchemas(conn) })
 	})
+}
+
+// limitLockWait 执行 fn，期间等待元数据锁不超过 ddlLockWait。conn 须为单个连接
+func limitLockWait(conn *gorm.DB, fn func() error) error {
+	if err := conn.Exec(fmt.Sprintf("SET @dbmq_lock_wait_timeout = @@SESSION.lock_wait_timeout, SESSION lock_wait_timeout = %d", ddlLockWait)).Error; err != nil {
+		return err
+	}
+	defer conn.Exec("SET SESSION lock_wait_timeout = @dbmq_lock_wait_timeout")
+	err := fn()
+	var mysqlErr *mysqldriver.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1205 {
+		return fmt.Errorf("需要修改的表被未结束的事务占用，请待其结束后重试（可查 information_schema.INNODB_TRX）: %w", err)
+	}
+	return err
 }
 
 // ensureTables 创建缺少的表、列和索引，不修改已有的列。

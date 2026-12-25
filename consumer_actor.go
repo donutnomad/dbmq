@@ -54,6 +54,7 @@ type ConsumerActor struct {
 	startSeqs       map[types.PartitionInfo]int64 // 消费组登记各分区时的位置，登记随故障切换丢失时据此恢复
 	serverID        string                        // 读取进度时所在的数据库实例，见 progressLost
 	unassignedSince time.Time                     // 从何时起协调器一直没有处理本消费者，见 warnUnassigned
+	rebalancedBeats int                           // 连续多少次心跳都发现重新均衡，见 warnUnstable
 	epoch           int64                         // 从 1 开始，有投递过的消息不能再提交时递增，见 outdated
 	validEpoch      map[types.PartitionInfo]int64 // 从哪个 epoch 起投递的消息可以提交
 	topics          []string
@@ -75,6 +76,8 @@ type ConsumerActor struct {
 	// 本次 Poll 的开始时间，以及此前所有 Poll 的总时长，见 pollClock，访问约束同上
 	pollStart time.Time
 	polled    time.Duration
+	// 上次提示业务事务一直没有结束的时间，访问约束同上
+	openTxWarnedAt time.Time
 	// 使用自定义 Waiter 时，因调用方 ctx 到期而提前结束的 Poll 已等待的时间，计入下一次 Poll，访问约束同上
 	waited time.Duration
 	// 此时间之前不再重置通知合并状态，见 resetMerge，访问约束同上
@@ -125,6 +128,27 @@ type deliveredState struct {
 	clock  time.Duration // 最近一次投递时的 pollClock，见 redeliverIn
 }
 
+// next 返回分区 p 的下一次投递
+func (s deliveredState) next(snap PollSnapshotResult, p types.PartitionInfo) *delivery {
+	base, last := snap.Offsets[p], s.last
+	d := &delivery{id: rand.Int64N(math.MaxInt64) + 1, base: base, epoch: snap.Epoch, written: new(atomic.Int64)}
+	if last == nil {
+		return d
+	}
+	if last.epoch >= snap.ValidEpoch[p] { // 否则进度可能已被改小
+		d.written = last.written
+	}
+	if last.voidAt.Load() != 0 {
+		return d // 已报过错，使用方已放弃那些消息
+	}
+	if max(last.written.Load(), last.base) < min(s.maxSeq, base) {
+		d.after = last
+	} else if last.base == base {
+		d.after = last.after
+	}
+	return d
+}
+
 // delivery 一次 Poll 返回的一个分区的消息。同一条消息可能投递多次，在使用方的事务中提交时，
 // 数据库据此判断消息是否已由其他投递处理过，见 consumerprogress.Offset
 type delivery struct {
@@ -135,6 +159,12 @@ type delivery struct {
 	voidAt atomic.Int64 // 从哪个 epoch 起不能再提交，0 表示没有，见 reject。只在主循环中写入
 	held   atomic.Bool  // 作废后仍等满 timeout 才重新投递，见 reject。只在主循环中写入
 	done   int64        // 起点之后、到此为止的进度是由它写入的，只在主循环中访问
+
+	// 本消费者已写入到哪里，同分区的各次投递共用。只在主循环中写入
+	written *atomic.Int64 // 单元测试中手工构造的为 nil
+	// 此前的一次投递，其中有消息尚未提交就已由其他消费者处理。使用方可能正攒着它们，与这次的一起处理而只提交最后一条，
+	// 数据库从位置上看不出来，因此在它作废之前，这次的不能在事务中提交
+	after *delivery
 
 	mu       sync.Mutex
 	attempts []int64 // 在使用方的事务中提交过的位置，无论成败，见 floor
@@ -187,6 +217,33 @@ func (p position) max(other position) position {
 	return p
 }
 
+// compact 去掉不必单独核对的投递：从未提交过的，只要求进度不超过它的起点，因此保留其中起点最小的即可。
+// 否则很久才提交一次时，每次确认的耗时会随此前的投递次数增长
+func (p position) compact() position {
+	clean := func(d *delivery) bool {
+		return d != nil && d.done == 0 && d.floor(math.MaxInt64) == 0 && !d.overtaken()
+	}
+	var lowest *delivery
+	for _, d := range p.deliveries() {
+		if clean(d) && (lowest == nil || d.base < lowest.base) {
+			lowest = d
+		}
+	}
+	p.others = slices.DeleteFunc(slices.Clone(p.others), func(d *delivery) bool { return d != lowest && clean(d) })
+	return p
+}
+
+// overtaken 见 after
+func (d *delivery) overtaken() bool { return d != nil && d.after != nil && d.after.voidAt.Load() == 0 }
+
+// wrote 登记进度已由它写入到 seq，只在主循环中调用
+func (d *delivery) wrote(seq int64) {
+	d.done = max(d.done, seq)
+	if d.written != nil {
+		d.written.Store(max(d.written.Load(), seq))
+	}
+}
+
 func (p position) deliveries() []*delivery { return append([]*delivery{p.from}, p.others...) }
 
 func (p position) offset() consumerprogress.Offset {
@@ -209,13 +266,16 @@ func offsetsOf(positions map[types.PartitionInfo]position) map[types.PartitionIn
 // unconfirmed 在使用方的事务中提交、尚不知该事务是否回滚的位置，见 commitInTx
 type unconfirmed struct {
 	seq  int64
-	from [][]*delivery // 提交过的投递，一起提交的为一组，第一个的标识会写入进度。只保留最近的 maxUnconfirmed 组
-	txs  []*sql.Tx     // 所在的事务，同样只保留最近的
+	from []*delivery // 提交过的投递，其标识会写入进度。一起提交的只记录最后一个。只保留最近的 maxUnconfirmed 次
+	txs  []*sql.Tx   // 所在的事务，同样只保留最近的
 }
 
 // open 其中是否有事务尚未结束。此时进度行被它锁住，其他事务无法提交，因此不必重新投递；
 // 在这个事务中重新投递并提交，则会因消息已处理过而被拒绝，使它总是回滚
 func (u unconfirmed) open() bool { return slices.ContainsFunc(u.txs, interfaces.TxOpen) }
+
+// openTxWarnAfter 业务事务这么久没有结束时记录警告
+const openTxWarnAfter = time.Minute
 
 // appendRecent 追加后只保留最近的 maxUnconfirmed 个，不修改 s
 func appendRecent[T any](s []T, v T) []T {
@@ -527,6 +587,7 @@ func (a *ConsumerActor) handleHeartbeat(ctx context.Context) error {
 	currentGen := a.generationID
 	dbGen := hb.GenerationID
 	a.warnUnassigned(dbGen)
+	a.warnUnstable(dbGen != currentGen)
 
 	if dbGen == currentGen {
 		same := utils.SameElements(hb.AssignedPartitions, a.assignment)
@@ -582,6 +643,21 @@ func (a *ConsumerActor) warnUnassigned(dbGen uint) {
 	}
 }
 
+// unstableWarnAfter 连续这么多次心跳都发现重新均衡时记录警告。正常发布时，两次重新均衡之间至少隔着几次心跳
+const unstableWarnAfter = 5
+
+// warnUnstable 每次心跳都发现重新均衡时提示原因：来不及消费，表现为有成员在线却一直收不到消息，协调器只当作成员正常进出
+func (a *ConsumerActor) warnUnstable(rebalanced bool) {
+	if !rebalanced {
+		a.rebalancedBeats = 0
+		return
+	}
+	if a.rebalancedBeats++; a.rebalancedBeats%unstableWarnAfter == 0 {
+		a.logger().Warn("每次心跳都发现消费组已重新均衡，可能一直无法消费：请确认 HeartbeatInterval 明显小于协调器的 HeartbeatTimeout，且没有成员在反复重启",
+			"consumer-id", a.id, "group-id", a.config.GroupID, "heartbeat-interval", a.config.GetHeartbeatInterval(), "times", a.rebalancedBeats)
+	}
+}
+
 // progressLost 数据库是否可能丢失了最近的事务：所在的实例已变化，或进度小于已知写入过的位置。progress 与 serverID 为刚读取的进度。
 //
 // 异步复制的故障切换会丢失最近的事务，其中可能有使用方的处理结果，而消息已经复制。因此内存中的位置不再可信，
@@ -592,8 +668,7 @@ func (a *ConsumerActor) progressLost(progress []*consumerprogress.Progress, serv
 	}
 	return lo.SomeBy(progress, func(c *consumerprogress.Progress) bool {
 		known, ok := a.committedSeqs[c.PartitionInfo()]
-		// 代际更新的除外：由之后的持有者写入，本实例此前的写入已被忽略
-		return ok && c.LastConsumedSeq < known && c.GenerationID <= a.generationID
+		return ok && c.LastConsumedSeq < known
 	})
 }
 
@@ -675,12 +750,9 @@ func (a *ConsumerActor) outdated(p types.PartitionInfo, d *delivery) bool {
 
 // credit 记录读到的进度是由哪次投递写入的，见 delivery.done
 func (a *ConsumerActor) credit(c *consumerprogress.Progress) {
-	for _, group := range a.unconfirmed[c.PartitionInfo()].from {
-		if group[0].id != c.LastDelivery {
-			continue
-		}
-		for _, d := range group {
-			d.done = max(d.done, c.LastConsumedSeq)
+	for _, d := range a.unconfirmed[c.PartitionInfo()].from {
+		if d.id == c.LastDelivery {
+			d.wrote(c.LastConsumedSeq)
 		}
 	}
 }
@@ -759,6 +831,11 @@ func (a *ConsumerActor) pollSnapshot(ctx context.Context, redeliverAfter time.Du
 			continue
 		} else if snap.Unconfirmed[p].open() {
 			inTx[p] = true
+			if now := time.Now(); now.Sub(at) > openTxWarnAfter && now.Sub(a.openTxWarnedAt) > openTxWarnAfter {
+				a.openTxWarnedAt = now
+				a.logger().Warn("提交过消费进度的业务事务一直没有结束，在此之前不再投递该分区的消息：请确认每个事务都会提交或回滚",
+					"consumer-id", a.id, "topic", p.Topic, "partition", p.Partition, "since", at)
+			}
 		} else if time.Since(at) >= redeliverAfter {
 			redeliver[p] = true
 		}
@@ -1081,7 +1158,7 @@ func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResu
 	for i := range messages {
 		p := messages[i].PartitionInfo()
 		if deliveries[p] == nil {
-			deliveries[p] = &delivery{id: rand.Int64N(math.MaxInt64) + 1, base: snap.Offsets[p], epoch: snap.Epoch}
+			deliveries[p] = a.delivered[p].next(snap, p)
 		}
 		messages[i].delivery = deliveries[p]
 	}
@@ -1540,6 +1617,7 @@ func (a *ConsumerActor) commitInLoop(ctx context.Context, partitions []types.Par
 		if err != nil {
 			return errors.Wrap(err, "batch commit offsets")
 		}
+		a.offsetsToCommit = omit(a.offsetsToCommit, skipped.Stale) // 没有写入，由之后的持有者处理
 		a.handleCommitted(PendingCommit{GenerationID: a.generationID, Offsets: omit(a.offsetsToCommit, skipped.Locked), Epoch: a.epoch})
 		if !lo.SomeBy(partitions, func(p types.PartitionInfo) bool { return skipped.Locked[p] }) {
 			return nil
@@ -1567,7 +1645,7 @@ func (a *ConsumerActor) handleCommitted(c PendingCommit) struct{} {
 		a.consumedSeqs[p] = max(pos.seq, a.consumedSeqs[p])
 		a.committedSeqs[p] = max(pos.seq, a.committedSeqs[p])
 		if pos.from != nil {
-			pos.from.done = max(pos.from.done, pos.seq)
+			pos.from.wrote(pos.seq)
 		}
 	}
 	a.dropCommitted(offsets)
@@ -1604,6 +1682,15 @@ func (a *ConsumerActor) handlePrepareCommit(c PrepareCommitCmd) PendingCommit {
 		a.reject(requested, false)
 		return PendingCommit{Rejected: errOutdated}
 	}
+	if inTx {
+		if rejected := a.overtaken(requested); len(rejected) > 0 {
+			a.reject(rejected, false)
+			if requested == nil { // 使用方会回滚事务，不能留到之后再提交
+				clear(a.offsetsToCommit)
+			}
+			return PendingCommit{Rejected: errAdvanced}
+		}
+	}
 	if !inTx {
 		if requested == nil {
 			offsets = a.offsetsToCommit
@@ -1639,8 +1726,8 @@ func (a *ConsumerActor) handlePrepareCommit(c PrepareCommitCmd) PendingCommit {
 	for p, pos := range offsets {
 		u := a.unconfirmed[p]
 		u.seq = max(pos.seq, u.seq)
-		if group := pos.deliveries(); pos.from != nil && !slices.ContainsFunc(u.from, func(g []*delivery) bool { return slices.Equal(g, group) }) {
-			u.from = appendRecent(u.from, group)
+		if pos.from != nil && !slices.Contains(u.from, pos.from) {
+			u.from = appendRecent(u.from, pos.from)
 		}
 		if c.Tx != nil && !slices.Contains(u.txs, c.Tx) {
 			u.txs = appendRecent(u.txs, c.Tx)
@@ -1650,6 +1737,30 @@ func (a *ConsumerActor) handlePrepareCommit(c PrepareCommitCmd) PendingCommit {
 	a.unconfirmedAt = time.Now()
 	a.signalProgress()
 	return PendingCommit{GenerationID: a.generationID, ServerID: a.serverID, Offsets: a.withKnown(offsets), Epoch: a.epoch}
+}
+
+// overtaken 要提交的位置（nil 表示已确认的全部）中有 delivery.overtaken 的投递时，返回应当作废的投递，包括其 after
+func (a *ConsumerActor) overtaken(requested acked) acked {
+	if requested == nil {
+		if a.config.EnableAutoCommit { // 确认后不再投递，作废了也不会重来
+			return nil
+		}
+		requested = make(acked)
+		for p, pos := range a.offsetsToCommit {
+			for _, d := range pos.deliveries() {
+				requested[ackedKey{p, d}] = pos.seq
+			}
+		}
+	}
+	overtaken := lo.Filter(lo.Keys(requested), func(k ackedKey, _ int) bool { return k.overtaken() })
+	if len(overtaken) == 0 {
+		return nil
+	}
+	rejected := maps.Clone(requested)
+	for _, k := range overtaken {
+		rejected[ackedKey{k.PartitionInfo, k.after}] = 0
+	}
+	return rejected
 }
 
 // acceptOffset 判断是否接受对某个分区的确认
@@ -1673,13 +1784,13 @@ func (a *ConsumerActor) handleUpdateOffsets(offsets acked) struct{} {
 		if a.config.EnableAutoCommit { // 只在事务之外提交，不需要核对其他投递
 			a.offsetsToCommit[partition] = pos
 		} else {
-			a.offsetsToCommit[partition] = pos.max(a.offsetsToCommit[partition])
+			a.offsetsToCommit[partition] = pos.max(a.offsetsToCommit[partition]).compact()
 		}
 		if a.config.EnableAutoCommit {
 			// 自动提交模式下确认即视为已消费，拉取位置立即前进，不等待后台提交
 			a.consumedSeqs[partition] = pos.seq
 			if pos.from != nil {
-				pos.from.done = max(pos.from.done, pos.seq)
+				pos.from.wrote(pos.seq)
 			}
 		}
 	}

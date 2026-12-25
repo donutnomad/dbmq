@@ -473,9 +473,11 @@ func TestCommit_InUserTransactionConcurrently(t *testing.T) {
 			}
 		}
 	}()
-	start := time.Now()
+	var waited time.Duration // 不含提交的耗时：它取决于磁盘
+	mark := time.Now()
 	var got []int64
 	for ms := range batches {
+		waited += time.Since(mark)
 		for _, m := range ms {
 			if len(got) > 0 && m.ID <= got[len(got)-1] {
 				continue
@@ -486,9 +488,10 @@ func TestCommit_InUserTransactionConcurrently(t *testing.T) {
 		if len(got) >= len(ids) {
 			cancel()
 		}
+		mark = time.Now()
 	}
 	assert.Equal(t, ids, got)
-	assert.Less(t, time.Since(start), 10*time.Second)
+	assert.Less(t, waited, 10*time.Second)
 }
 
 // 进度行的锁由使用方的事务持有到结束，另一个事务提交同一分区时须等待；其间消费者的主循环不得停顿，否则会耽误心跳。
@@ -981,6 +984,32 @@ func TestProgress_CommitAdvanced(t *testing.T) {
 	}
 	assert.True(t, undone(75))
 	assert.False(t, undone(70))
+	require.NoError(t, db.Exec("DELETE FROM mq_consumer_group_progress").Error)
+	assert.True(t, undone(75), "进度行被删除")
+	require.NoError(t, repo.BatchCommitOffsets(bg, "g", 7, map[types.PartitionInfo]int64{at(0): 70}))
+
+	// Topic 已用只差重音、尾部空格的名称重建，而消费者尚未得知：数据库认为行存在，名称却不相同，不得一直重试
+	for _, name := range []string{"t ", "ť"} {
+		tx := db.Begin()
+		o := offset(90, 60, 4)
+		o.Known = -1
+		p := types.PartitionInfo{Topic: name}
+		skipped, err := consumerprogressrepo.New(tx).Commit(bg, "g", 7, server, map[types.PartitionInfo]consumerprogress.Offset{p: o}, true)
+		require.NoError(t, err)
+		assert.True(t, skipped.Stale[p])
+		require.NoError(t, tx.Rollback().Error)
+	}
+
+	// 分区多、一起提交的投递也多时，不得超过单条语句的参数上限
+	many := make(map[types.PartitionInfo]consumerprogress.Offset)
+	for p := range uint(500) {
+		many[at(p)] = with(offset(100, 90, 4), lo.Times(70, func(i int) consumerprogress.Delivery { return consumerprogress.Delivery{ID: int64(i + 10), Base: 90} })...)
+	}
+	assert.Empty(t, commit(many, true))
+	check(100, 100)
+
+	// 一起提交的投递中，较早的已由其中最后一次投递处理过
+	assert.Equal(t, []uint{0}, commit(map[types.PartitionInfo]consumerprogress.Offset{at(0): with(offset(100, 90, 4), consumerprogress.Delivery{ID: 5, Base: 80})}, true))
 }
 
 func offset(seq, base, delivery int64) consumerprogress.Offset {

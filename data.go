@@ -124,7 +124,7 @@ type ConsumerConfig struct {
 	GroupID                   string                // 消费组ID，同一消费组内的消费者共同消费Topic。各组的名称不能只有大小写、重音、尾部空格或表情不同：数据库会视为同一个
 	ClientID                  string                // 用户自定义的稳定标识，组内必须唯一：相同的 ClientID 会被视为同一个消费者，各自消费全部分区。为空则自动生成
 	NotificationEnabled       bool                  // 是否启用Redis实时通知优化
-	HeartbeatInterval         time.Duration         // 心跳间隔，用于向协调器报告存活状态
+	HeartbeatInterval         time.Duration         // 心跳间隔，用于向协调器报告存活状态，默认 3 秒。须明显小于协调器的 HeartbeatTimeout（如三分之一），否则成员会反复被判为离线，消费停摆
 	HeartbeatOperationTimeout time.Duration         // 单次心跳数据库操作的超时时间
 	Topics                    []string              // 不会自动订阅，须调用 SubscribeTopics
 	PollFetchLimit            int                   // 每次Poll操作从单个分区最多拉取的消息数，一次拉取的总字节数另有上限（见 message.Repo.FetchBatch）
@@ -132,7 +132,7 @@ type ConsumerConfig struct {
 	ConsumeStrategy           ConsumeStrategy       // 消费策略，决定消费者首次注册时从哪里开始消费
 
 	// 自动提交相关配置
-	EnableAutoCommit   bool          // 是否在后台自动提交已 Acknowledge 的消息。与 Kafka 不同，未 Acknowledge 的消息不会提交，会反复投递
+	EnableAutoCommit   bool          // 是否在后台自动提交已 Acknowledge 的位置。与 Kafka 不同，只拉取而未 Acknowledge 的不会提交，见 Consumer.Acknowledge
 	AutoCommitInterval time.Duration // 自动提交间隔，仅在EnableAutoCommit为true时有效
 }
 

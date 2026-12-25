@@ -149,10 +149,12 @@ func TestInitDB_BlockedByTransaction(t *testing.T) {
 	defer tx.Rollback()
 	require.NoError(t, tx.Exec("UPDATE mq_consumer_group_progress SET last_consumed_seq = 2 WHERE group_id = 'g' AND topic = 't' AND `partition` = 0").Error)
 	done := make(chan error, 1)
-	go func() { done <- dbmq.NewAdminClient(db).InitDB() }()
-	time.Sleep(time.Second)
-	require.NoError(t, commit("other"))
-	require.ErrorContains(t, <-done, "未结束的事务")
+	for _, run := range []func() error{dbmq.NewAdminClient(db).InitDB, func() error { return dbmq.NewAdminClient(db).MigrateToSeq(bg, true) }} {
+		go func() { done <- run() }()
+		time.Sleep(time.Second)
+		require.NoError(t, commit("other"))
+		require.ErrorContains(t, <-done, "未结束的事务")
+	}
 	require.NoError(t, tx.Rollback().Error)
 	require.NoError(t, dbmq.NewAdminClient(db).InitDB())
 }
