@@ -260,7 +260,8 @@ func topicsUnchanged(messages []*message.Message) string {
 }
 
 func (r *mysqlRepo) Fetch(ctx context.Context, topic string, partition uint, afterSeq int64, limit int) ([]*message.Message, error) {
-	return r.FetchBatch(ctx, "", []message.FetchRequest{{Topic: topic, Partition: partition, AfterSeq: afterSeq, Limit: limit}})
+	messages, _, err := r.FetchBatch(ctx, "", []message.FetchRequest{{Topic: topic, Partition: partition, AfterSeq: afterSeq, Limit: limit}})
+	return messages, err
 }
 
 type messageRef struct{ id, seq, size int64 }
@@ -298,9 +299,9 @@ const (
 	rowOverhead   = 256 // 每条消息除消息体外的估计字节数。不计入的话，空消息体不受上限约束
 )
 
-func (r *mysqlRepo) FetchBatch(ctx context.Context, serverID string, requests []message.FetchRequest) (ret []*message.Message, err error) {
+func (r *mysqlRepo) FetchBatch(ctx context.Context, serverID string, requests []message.FetchRequest) (ret []*message.Message, unread map[types.PartitionInfo]bool, err error) {
 	if err := r.checkIsolation(ctx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	limit, share, start := r.fetchBytes.Load(), r.fetchShare.Load(), time.Now()
 	budget, capped := limit, false
@@ -331,18 +332,21 @@ func (r *mysqlRepo) FetchBatch(ctx context.Context, serverID string, requests []
 			requests[i].Limit = max(int(float64(requests[i].Limit)*shareUnit/float64(share)), 1)
 		}
 	}
+	unread = make(map[types.PartitionInfo]bool)
 	for len(requests) > 0 {
 		pages, err := r.nextRefs(ctx, serverID, requests)
 		if err != nil {
-			return nil, err
-		}
-		for i, refs := range pages {
-			capped = capped || share > shareUnit && len(refs) == requests[i].Limit
+			return nil, nil, err
 		}
 		taken := takeWithin(pages, budget)
+		for i, refs := range pages {
+			full := len(refs) == requests[i].Limit
+			capped = capped || share > shareUnit && full
+			unread[types.PartitionInfo{Topic: requests[i].Topic, Partition: requests[i].Partition}] = full || taken[i] < len(refs)
+		}
 		found, err := r.findMessages(ctx, serverID, requests, lo.Map(pages, func(refs []messageRef, i int) []messageRef { return refs[:taken[i]] }))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		// 消息可能已被清理或手工删除。若整页都不存在，继续读下一页，否则消费者会永远停在此处。
@@ -374,7 +378,7 @@ func (r *mysqlRepo) FetchBatch(ctx context.Context, serverID string, requests []
 		}
 		requests = retry
 	}
-	return ret, nil
+	return ret, unread, nil
 }
 
 // nextFetchBytes 返回以 limit 为上限拉取成功后的新上限。

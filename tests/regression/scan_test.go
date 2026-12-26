@@ -94,7 +94,7 @@ func TestFetch_CanceledWhileScanning(t *testing.T) {
 	for range 20 { // 不一定每次都取到另一个查询留下的值
 		ctx, stop := context.WithCancel(bg)
 		cancel, n = stop, 0
-		_, err := repo.FetchBatch(ctx, "", []message.FetchRequest{{Topic: "t", Limit: 10}})
+		_, _, err := repo.FetchBatch(ctx, "", []message.FetchRequest{{Topic: "t", Limit: 10}})
 		stop()
 		require.ErrorIs(t, err, context.Canceled)
 		require.Equal(t, 2, n)

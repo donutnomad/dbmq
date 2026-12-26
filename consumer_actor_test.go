@@ -277,7 +277,7 @@ func (m *mockMessageRepo) Fetch(ctx context.Context, topic string, partition uin
 	return nil, nil
 }
 
-func (m *mockMessageRepo) FetchBatch(ctx context.Context, _ string, requests []message.FetchRequest) ([]*message.Message, error) {
+func (m *mockMessageRepo) FetchBatch(ctx context.Context, _ string, requests []message.FetchRequest) ([]*message.Message, map[types.PartitionInfo]bool, error) {
 	m.mu.Lock()
 	m.fetchBatchCalls = append(m.fetchBatchCalls, fetchBatchCall{requests: requests})
 	fn := m.fetchBatchFn
@@ -286,9 +286,14 @@ func (m *mockMessageRepo) FetchBatch(ctx context.Context, _ string, requests []m
 	m.mu.Unlock()
 
 	if fn != nil {
-		return fn(ctx, requests)
+		messages, err := fn(ctx, requests)
+		unread := make(map[types.PartitionInfo]bool)
+		for _, r := range requests {
+			unread[types.PartitionInfo{Topic: r.Topic, Partition: r.Partition}] = r.Limit <= lo.CountBy(messages, func(m *message.Message) bool { return m.Topic == r.Topic && m.Partition == r.Partition })
+		}
+		return messages, unread, err
 	}
-	return fetchedMessages, fetchMessagesErr
+	return fetchedMessages, nil, fetchMessagesErr
 }
 
 func (m *mockMessageRepo) GetLatestSeq(ctx context.Context, topic string, partition uint) (int64, error) {
@@ -2519,6 +2524,47 @@ func TestConsumer_PollLoop_ZeroTimeoutDoesNotSpin(t *testing.T) {
 	defer mocks.message.mu.Unlock()
 	assert.NotEmpty(t, mocks.message.fetchBatchCalls)
 	assert.LessOrEqual(t, len(mocks.message.fetchBatchCalls), 12)
+}
+
+// 攒几次 Poll 再一起提交时，之后的 Poll 只读取其他分区，不能因此忘记前面的分区还有积压而等待间隔。
+func TestConsumerActor_Poll_BacklogNotSpacedOut(t *testing.T) {
+	mocks := newMockConsumerRepos()
+	fakeClock := NewFakeClock(time.Now())
+	actor := NewConsumerActor(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Second, PollFetchLimit: 5, MinPollInterval: time.Hour},
+		WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock), WithNotifier(NewFakeNotifier()))
+	backlog, quiet := types.PartitionInfo{Topic: "t"}, types.PartitionInfo{Topic: "t", Partition: 1}
+	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 1, AssignedPartitions: []types.PartitionInfo{backlog, quiet}})
+	actor.Start()
+	defer actor.Stop()
+	actor.SubscribeTopics("t")
+	require.Eventually(t, func() bool { fakeClock.Advance(2 * time.Second); return getActorState(t, actor).State == StateReady }, 3*time.Second, 20*time.Millisecond)
+
+	last := map[types.PartitionInfo]int64{backlog: 15}
+	mocks.message.fetchBatchFn = func(_ context.Context, requests []message.FetchRequest) (ret []*message.Message, _ error) {
+		for _, r := range requests {
+			p := types.PartitionInfo{Topic: r.Topic, Partition: r.Partition}
+			for seq := r.AfterSeq + 1; seq <= min(r.AfterSeq+int64(r.Limit), last[p]); seq++ {
+				ret = append(ret, &message.Message{ID: seq, Seq: seq, Topic: r.Topic, Partition: r.Partition})
+			}
+		}
+		return ret, nil
+	}
+	poll := func() []ConsumerMessage {
+		t.Helper()
+		start := time.Now()
+		ms, err := actor.Poll(t.Context(), 5*time.Second)
+		require.NoError(t, err)
+		require.Less(t, time.Since(start), 2*time.Second, "有积压时不应等待间隔")
+		return ms
+	}
+	mocks.message.hasNew = true
+	first := poll()
+	require.Len(t, first, 5)
+	last[quiet] = 1
+	second := poll()
+	require.Len(t, second, 1)
+	require.NoError(t, (&Consumer{config: actor.config, actor: actor}).CommitMessages(t.Context(), append(first, second...)...))
+	require.Len(t, poll(), 5)
 }
 
 // ctx 的期限很短时（定时任务、单个请求中调用），PollLoop 也能收到积压的消息。

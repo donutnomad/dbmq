@@ -139,10 +139,20 @@ type ConsumerConfig struct {
 	PollFetchLimit            int             // 每次Poll操作从单个分区最多拉取的消息数，一次拉取的总字节数另有上限（见 message.Repo.FetchBatch）
 	PollFetchTimeout          time.Duration   // Poll操作中数据库查询的超时时间，默认5秒；须足以传输最大的单条消息
 	ConsumeStrategy           ConsumeStrategy // 消费策略，决定消费者首次注册时从哪里开始消费
+	// 启用通知且没有积压时，两次投递的最小间隔，默认 50ms，负数表示不限制。每次投递都需要数条查询，消费组较多而每秒只有几十条消息时，
+	// 它决定了数据库的负载。消息持续到达时，延迟最多增加这么多；两条消息的间隔比它长时没有影响
+	MinPollInterval time.Duration
 
 	// 自动提交相关配置
 	EnableAutoCommit   bool          // 是否在后台自动提交已 Acknowledge 的位置。与 Kafka 不同，只拉取而未 Acknowledge 的不会提交，见 Consumer.Acknowledge
 	AutoCommitInterval time.Duration // 自动提交间隔，仅在EnableAutoCommit为true时有效
+}
+
+func (c ConsumerConfig) GetMinPollInterval() time.Duration {
+	if c.MinPollInterval == 0 {
+		return 50 * time.Millisecond
+	}
+	return c.MinPollInterval
 }
 
 func (c ConsumerConfig) GetHeartbeatInterval() time.Duration {

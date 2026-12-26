@@ -21,8 +21,9 @@ type Repo interface {
 	// Fetch 获取单分区消息
 	Fetch(ctx context.Context, topic string, partition uint, afterSeq int64, limit int) ([]*Message, error)
 	// FetchBatch 批量获取多分区消息。总字节数有上限，积压大消息时部分分区可能本次没有返回。
-	// serverID 为读取 AfterSeq 时所在的数据库实例，不符时返回 ErrServerChanged；为空则不核对
-	FetchBatch(ctx context.Context, serverID string, requests []FetchRequest) ([]*Message, error)
+	// serverID 为读取 AfterSeq 时所在的数据库实例，不符时返回 ErrServerChanged；为空则不核对。
+	// unread 为因数量或字节数的上限而没有读完、之后可能还有消息的分区
+	FetchBatch(ctx context.Context, serverID string, requests []FetchRequest) (messages []*Message, unread map[types.PartitionInfo]bool, err error)
 	// HasNew 是否存在 AfterSeq 之后的消息，包括已提交但尚未编号的消息
 	HasNew(ctx context.Context, requests []FetchRequest) (bool, error)
 	// GetLatestSeq 获取单分区最新消费序号

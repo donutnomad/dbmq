@@ -216,8 +216,8 @@ func (rebalanceMessageRepo) CreateBatch(context.Context, []*message.Message) err
 func (rebalanceMessageRepo) Fetch(context.Context, string, uint, int64, int) ([]*message.Message, error) {
 	return nil, nil
 }
-func (rebalanceMessageRepo) FetchBatch(context.Context, string, []message.FetchRequest) ([]*message.Message, error) {
-	return nil, nil
+func (rebalanceMessageRepo) FetchBatch(context.Context, string, []message.FetchRequest) ([]*message.Message, map[types.PartitionInfo]bool, error) {
+	return nil, nil, nil
 }
 func (rebalanceMessageRepo) GetLatestSeq(context.Context, string, uint) (int64, error) { return 0, nil }
 func (rebalanceMessageRepo) GetLatestSeqs(context.Context, []types.PartitionInfo) (map[types.PartitionInfo]int64, error) {

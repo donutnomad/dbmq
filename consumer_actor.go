@@ -81,6 +81,9 @@ type ConsumerActor struct {
 	// 本次 Poll 的开始时间，以及此前所有 Poll 的总时长，见 pollClock，访问约束同上
 	pollStart time.Time
 	polled    time.Duration
+	// 上次投递的时间，以及各分区上次拉取时是否还有没读完的消息，见 spaceOut，访问约束同上
+	deliveredAt time.Time
+	unread      map[types.PartitionInfo]bool
 	// 上次提示业务事务一直没有结束的时间，访问约束同上
 	openTxWarnedAt time.Time
 	// 使用自定义 Waiter 时，因调用方 ctx 到期而提前结束的 Poll 已等待的时间，计入下一次 Poll，访问约束同上
@@ -412,6 +415,7 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 		offsetsToCommit: make(map[types.PartitionInfo]position),
 		epoch:           1,
 		validEpoch:      make(map[types.PartitionInfo]int64),
+		unread:          make(map[types.PartitionInfo]bool),
 		revokedWarned:   make(map[types.PartitionInfo]uint),
 		delivered:       make(map[types.PartitionInfo]deliveredState),
 		committedSeqs:   make(map[types.PartitionInfo]int64),
@@ -1261,6 +1265,9 @@ func (a *ConsumerActor) pollClock() time.Duration {
 // recordDelivery 记录即将返回给使用方的消息
 func (a *ConsumerActor) recordDelivery(snap PollSnapshotResult, messages []ConsumerMessage) {
 	now, clock := time.Now(), a.pollClock()
+	if len(messages) > 0 {
+		a.deliveredAt = now
+	}
 	last := make(map[types.PartitionInfo]ConsumerMessage)
 	for _, m := range messages {
 		if p := m.PartitionInfo(); m.Seq > last[p].Seq {
@@ -1304,7 +1311,7 @@ func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResu
 		})
 	}
 
-	allMessages, err := a.messageRepo.FetchBatch(fetchCtx, snap.ServerID, requests)
+	allMessages, unread, err := a.messageRepo.FetchBatch(fetchCtx, snap.ServerID, requests)
 	if err != nil {
 		if errors.Is(err, message.ErrServerChanged) {
 			a.serverChanged(snap)
@@ -1317,6 +1324,8 @@ func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResu
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
+	maps.DeleteFunc(a.unread, func(p types.PartitionInfo, _ bool) bool { return !slices.Contains(snap.Assignment, p) })
+	maps.Copy(a.unread, unread) // 没有请求的分区保持不变：它们有未提交的消息，提交后仍须立即读取其余的
 
 	if len(allMessages) == 0 { // 未提交的消息已被删除，重新计时，避免反复拉取
 		for _, r := range requests {
@@ -1487,6 +1496,31 @@ const expectWatch = 20 * time.Second
 
 // uncommittedWatch 收到事务中的消息的通知后，检查其是否已提交的时长。更晚提交的消息每 idleRecheck 检查一次
 const uncommittedWatch = 5 * time.Second
+
+// spaceOut 使两次投递至少间隔 MinPollInterval，把期间到达的消息合并为一次拉取，并返回是否多半已有新消息，即等待过或有积压。
+//
+// 启用通知时，每条消息都会唤醒订阅它的每个消费组，每次唤醒需要数条查询：每秒只有几十条消息、但消费组较多时，
+// 数据库的 CPU 几乎全部用于此。有积压时不等待；间隔包括使用方的处理时间，消息较少或处理较慢时也不增加延迟。
+// 未启用通知时，Poll 等满 timeout 才检查一次，不需要限制
+func (a *ConsumerActor) spaceOut(ctx context.Context, timeout time.Duration) (bool, error) {
+	if timeout <= 0 || a.customWaiter {
+		return false, nil
+	}
+	backlog := lo.Contains(lo.Values(a.unread), true)
+	if a.notifier == nil || backlog {
+		return backlog, nil
+	}
+	wait := min(time.Until(a.deliveredAt.Add(a.config.GetMinPollInterval())), timeout)
+	if wait <= 0 {
+		return false, nil
+	}
+	select {
+	case <-time.After(wait):
+		return true, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
 
 // pauseBeforeError 在 Poll 返回错误之前稍等，否则使用方的 Poll 循环会空转。start 与 timeout 为 Poll 的开始时间与参数
 func (a *ConsumerActor) pauseBeforeError(ctx context.Context, start time.Time, timeout time.Duration) {
@@ -2097,6 +2131,10 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 
 	a.pollStart = time.Now()
 	defer func() { a.polled += time.Since(a.pollStart) }()
+	likely, err := a.spaceOut(pollCtx, timeout)
+	if err != nil {
+		return nil, err
+	}
 	defer func() { // 无法连接数据库时会立即失败
 		if errors.As(err, new(*ErrFailedFetchMessage)) {
 			a.pauseBeforeError(pollCtx, a.pollStart, timeout)
@@ -2174,6 +2212,23 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 				a.recordDelivery(snap, messages)
 			}
 			return messages, err
+		}
+
+		// 直接拉取，省去一次检查。有分区可以重投时仍须检查：没有新消息时不能提前重投，否则它们可能正在处理；
+		// 也不能在拉取时排除它们，否则其他分区一直有新消息时，失败的消息永远不会重投
+		if likely && len(snap.Redeliver) == 0 {
+			likely = false
+			messages, fresh, err := a.fetchMessages(pollCtx, snap)
+			if refetch(err) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if fresh {
+				a.recordDelivery(snap, messages)
+				return messages, nil
+			}
 		}
 
 		// 已有可以立即投递的新消息时不等待，直接返回

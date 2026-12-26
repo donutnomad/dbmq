@@ -464,3 +464,115 @@ func TestNotification_UnsetClient(t *testing.T) {
 	assert.Equal(t, want[0], pollBatch(t, c, 1)[0].ID)
 	require.NoError(t, p.Flush(bg))
 }
+
+func newRedis(t *testing.T) *redis.Client {
+	t.Helper()
+	addr := os.Getenv(envRedisAddr)
+	if addr == "" {
+		t.Skipf("%s 未设置", envRedisAddr)
+	}
+	rdb := redis.NewClient(&redis.Options{Addr: addr})
+	t.Cleanup(func() { _ = rdb.Close() })
+	return rdb
+}
+
+// 消息持续到达时须合并投递，否则每条消息都会使每个消费组执行数条查询，消费组多时数据库的 CPU 是旧版的十多倍。
+func TestPoll_SpacedOut(t *testing.T) {
+	t.Parallel()
+	db, rdb, topic := newDB(t), newRedis(t), fmt.Sprintf("regression-space-%d", time.Now().UnixNano())
+	createTopic(t, db, topic, 4, nil)
+	startCoordinator(t, db)
+	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: true})
+	require.NoError(t, err)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: true, GroupID: "g"}, topic)
+	waitReady(t, c)
+
+	const n = 200
+	go func() {
+		for range time.Tick(10 * time.Millisecond) {
+			if r, err := p.Send(bg, dbmq.ProducerMessage{Topic: topic, Value: []byte("1")}); err != nil || r.Offset >= n {
+				return
+			}
+		}
+	}()
+	seen := map[int64]bool{}
+	start, deliveries := time.Now(), 0
+	for len(seen) < n && time.Since(start) < 30*time.Second {
+		ms, err := c.Poll(bg, time.Second)
+		require.NoError(t, err)
+		if len(ms) == 0 {
+			continue
+		}
+		deliveries++
+		for _, m := range ms {
+			require.False(t, seen[m.ID], "重复投递 %d", m.ID)
+			seen[m.ID] = true
+		}
+		require.NoError(t, c.CommitMessages(bg, ms...))
+	}
+	require.Len(t, seen, n)
+	t.Logf("%s 内投递 %d 次", time.Since(start), deliveries)
+	require.LessOrEqual(t, deliveries, int(time.Since(start)/(50*time.Millisecond))+1)
+}
+
+// 两次投递的间隔不能影响积压的消费速度，也不能推迟较少的消息。
+func TestPoll_SpacingBacklogAndSparse(t *testing.T) {
+	t.Parallel()
+	db, rdb, topic := newDB(t), newRedis(t), fmt.Sprintf("regression-space-%d", time.Now().UnixNano())
+	createTopic(t, db, topic, 1, nil)
+	startCoordinator(t, db)
+	const n = 200
+	send(t, newProducer(t, db), topic, n)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: true, GroupID: "g", PollFetchLimit: 5, MinPollInterval: 2 * time.Second}, topic)
+	waitReady(t, c)
+	start, received := time.Now(), 0
+	for received < n && time.Since(start) < 60*time.Second {
+		ms, err := c.Poll(bg, 5*time.Second)
+		require.NoError(t, err)
+		received += len(ms)
+		require.NoError(t, c.CommitMessages(bg, ms...))
+	}
+	require.Equal(t, n, received)
+	require.Less(t, time.Since(start), 20*time.Second, "共 40 次投递，积压时不应间隔")
+
+	time.Sleep(2 * time.Second)
+	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: true})
+	require.NoError(t, err)
+	got := make(chan time.Time, 1)
+	go func() {
+		if ms, err := c.Poll(bg, 30*time.Second); err == nil && len(ms) == 1 {
+			got <- time.Now()
+		}
+	}()
+	time.Sleep(200 * time.Millisecond)
+	sent := time.Now()
+	send(t, p, topic, 1)
+	select {
+	case at := <-got:
+		require.Less(t, at.Sub(sent), 1500*time.Millisecond, "距上次投递已超过间隔，应立即收到")
+	case <-time.After(20 * time.Second):
+		t.Fatal("没有收到消息")
+	}
+}
+
+// 间隔之后直接拉取时，不得重投正在另一个 goroutine 中处理的消息，即使处理时间已超过 timeout。
+func TestPoll_SpacingKeepsInFlight(t *testing.T) {
+	t.Parallel()
+	db, rdb, topic := newDB(t), newRedis(t), fmt.Sprintf("regression-space-%d", time.Now().UnixNano())
+	createTopic(t, db, topic, 1, nil)
+	startCoordinator(t, db)
+	p := newProducer(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: true, GroupID: "g", MinPollInterval: 1600 * time.Millisecond}, topic)
+	waitReady(t, c)
+	send(t, p, topic, 1)
+	first := poll(t, c)
+	require.Len(t, first, 1)
+	time.Sleep(1500 * time.Millisecond) // 处理
+	next := send(t, p, topic, 1)
+	assignAll(t, db)
+	time.AfterFunc(500*time.Millisecond, func() { _ = c.CommitMessages(bg, first...) })
+	ms, err := c.Poll(bg, time.Second)
+	require.NoError(t, err)
+	require.Len(t, ms, 1)
+	require.Equal(t, next[0], ms[0].ID, "正在处理的消息被提前重投")
+}
