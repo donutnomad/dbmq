@@ -3,11 +3,11 @@ package heartbeatrepo
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
 	"github.com/donutnomad/dbmq/internal/interfaces"
-	pkgerrors "github.com/pkg/errors"
 	"github.com/samber/lo"
 
 	"gorm.io/datatypes"
@@ -78,7 +78,7 @@ func (r *mysqlRepo) Upsert(ctx context.Context, groupID, consumerID string, subs
 
 	if err != nil {
 		// 添加错误日志
-		return pkgerrors.Wrapf(err, "upsert heartbeat failed for group=%s consumer=%s", groupID, consumerID)
+		return fmt.Errorf("upsert heartbeat failed for group=%s consumer=%s: %w", groupID, consumerID, err)
 	}
 
 	return nil

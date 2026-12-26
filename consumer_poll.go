@@ -156,7 +156,8 @@ func (c *Consumer) PollLoopTimeout(ctx context.Context, fn func(c *Consumer, las
 	}
 }
 
-// PollLoop 使用固定超时时间进行消息轮询循环
+// PollLoop 使用固定超时时间进行消息轮询循环，依次处理收到的每一批消息。
+// 数据库故障等错误会自行重试，只在 ctx 结束或 Consumer 关闭后返回
 func (c *Consumer) PollLoop(ctx context.Context, timeout time.Duration, onMessage func(messages []ConsumerMessage)) error {
 	return c.PollLoopTimeout(ctx, func(c *Consumer, lastMessageCount int64) time.Duration {
 		return timeout

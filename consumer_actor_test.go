@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"math"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
@@ -23,6 +25,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 )
 
@@ -3170,6 +3173,31 @@ func TestConsumerActor_RevokedAckWarnedOnce(t *testing.T) {
 	actor.generationID++
 	ack()
 	require.Equal(t, 2, strings.Count(logs.String(), "忽略未分配分区的消息确认"))
+}
+
+// 回调卡住时，心跳照常进行，不会有任何错误，须有日志可查；很快返回的不提示。
+func TestConsumerActor_SlowCallbackWarned(t *testing.T) {
+	logs := new(syncBuffer)
+	logger.SetLogger(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer logger.SetLogger(nil)
+	synctest.Test(t, func(t *testing.T) {
+		actor := NewConsumerActor(ConsumerConfig{GroupID: "g"})
+		for _, d := range []time.Duration{time.Minute, slowCallbackAfter + time.Minute} {
+			require.NotContains(t, logs.String(), "onMessage")
+			actor.deliver([]ConsumerMessage{{Topic: "t"}}, func([]ConsumerMessage) { time.Sleep(d) })
+			time.Sleep(time.Hour)
+		}
+		require.Equal(t, 1, strings.Count(logs.String(), "onMessage"))
+	})
+}
+
+// 数据库故障时每次心跳都会记录错误，slog 会把带堆栈的错误展开成数十行。
+func TestConsumerActor_ErrorsWithoutStack(t *testing.T) {
+	db, err := gorm.Open(mysql.New(mysql.Config{DSN: "root@tcp(127.0.0.1:1)/x", SkipInitializeWithVersion: true}), &gorm.Config{DisableAutomaticPing: true})
+	require.NoError(t, err)
+	err = NewConsumerActor(ConsumerConfig{GroupID: "g", DB: db}).handleHeartbeat(t.Context())
+	require.Error(t, err)
+	require.Equal(t, err.Error(), fmt.Sprintf("%+v", err))
 }
 
 // 忘记启动协调器或忘记订阅时，消费者一直收不到消息，须有提示。

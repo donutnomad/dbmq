@@ -54,7 +54,8 @@ type ProducerConfig struct {
 	// 须限制 DDL 的 lock_wait_timeout，也可缩短这些会话的 wait_timeout。
 	// 发送后不要只回滚到保存点（如 gorm 的嵌套事务返回错误）而继续执行该事务：REPEATABLE READ 下，MySQL 会锁住消息表的末尾，
 	// 使所有生产者的发送停顿，直到该事务结束。无法避免时，该事务应使用 READ COMMITTED
-	// 事务中有语句报错时须回滚该事务，不能忽略后继续发送：死锁已使 MySQL 回滚整个事务，其后的消息会各自立即写入
+	// 事务中有语句报错时须回滚该事务，不能忽略后继续发送：死锁已使 MySQL 回滚整个事务，其后的消息会各自立即写入。
+	// DSN 的 readTimeout 与连接池的 SetConnMaxIdleTime 见 ConsumerConfig.DB
 	DB repo.DB
 	// Redis 用于实时通知（可选）的连接，支持单机、Sentinel、Cluster。不要使用 redis.Ring：分片全部宕机时它会 panic。
 	// 不要关闭读超时（ReadTimeout 设为 -1）：Redis 主机挂起而连接没有断开时，发送通知会一直阻塞，恢复后该分区仍不再有通知，
@@ -123,7 +124,9 @@ type ConsumerConfig struct {
 	// 在业务事务中提交进度时，连接池的上限须大于同时进行的业务事务数：全部连接都被事务占用时，
 	// 事务等待消费者处理提交，消费者的心跳又在等待空闲连接，每次最长停顿 HeartbeatOperationTimeout。
 	// 还应在 DSN 中设置 readTimeout（须长于最慢的语句）：事务的 COMMIT 不受 ctx 限制，数据库主机挂起时会一直等待，
-	// 而心跳照常进行，分区不会移交，消费随之停住
+	// 而心跳照常进行，分区不会移交，消费随之停住。
+	// 连接池还应设置 SetConnMaxIdleTime（如 30 秒）：切换主库或防火墙丢弃会话后，池中的旧连接可能全部没有应答，
+	// 每条连接要等到超时才会丢弃，空闲连接越多恢复越慢，30 条约需 2 分钟
 	DB repo.DB
 	// Redis 用于实时通知（可选）的连接，支持单机、Sentinel、Cluster。不要使用 redis.Ring，也不要关闭读超时（ReadTimeout 设为 -1），见 ProducerConfig.Redis
 	Redis                     redis.UniversalClient

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -15,7 +16,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cockroachdb/errors"
 	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
 	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
 	"github.com/donutnomad/dbmq/internal/domain/message"
@@ -626,13 +626,13 @@ func (a *ConsumerActor) handleHeartbeat(ctx context.Context) error {
 	defer cancelUpsert()
 	defer context.AfterFunc(ctx, func() { time.AfterFunc(time.Second, cancelUpsert) })()
 	if err := a.heartbeatRepo.Upsert(upsertCtx, a.config.GroupID, a.id, a.topics); err != nil {
-		return errors.Wrap(err, "upsert heartbeat")
+		return fmt.Errorf("upsert heartbeat: %w", err)
 	}
 
 	// 从数据库获取我们自己的状态
 	hb, err := a.heartbeatRepo.Get(heartbeatCtx, a.config.GroupID, a.id)
 	if err != nil {
-		return errors.Wrap(err, "get heartbeat")
+		return fmt.Errorf("get heartbeat: %w", err)
 	}
 	if hb == nil {
 		a.logger().Warn("心跳写入后读取失败", "consumer-id", a.id)
@@ -1065,9 +1065,17 @@ func (a *ConsumerActor) deliver(messages []ConsumerMessage, onMessage func([]Con
 		a.deliveryMu.Unlock()
 	}()
 
+	// 期间心跳照常进行，分区不会移交，消费停住却没有任何错误
+	slow := time.AfterFunc(slowCallbackAfter, func() {
+		a.logger().Warn("onMessage 长时间没有返回，在此之前不会收到新消息，分区也不会移交。若在等待数据库，检查 DSN 是否设置了 readTimeout",
+			"group-id", a.config.GroupID, "consumer-id", a.id, "topic", messages[0].Topic, "partition", messages[0].Partition, "count", len(messages), "elapsed", slowCallbackAfter)
+	})
+	defer slow.Stop()
 	onMessage(messages)
 	return true
 }
+
+const slowCallbackAfter = 5 * time.Minute // onMessage 执行多久仍未返回时记录警告
 
 // inDelivery 当前 goroutine 是否正在执行 onMessage
 func (a *ConsumerActor) inDelivery() bool {
@@ -1543,7 +1551,7 @@ func (a *ConsumerActor) doRebalance(ctx context.Context, newGeneration uint, new
 
 	// 状态转换到 Rebalancing
 	if err := a.stateMachine.Transition(StateRebalancing); err != nil {
-		return errors.Wrapf(err, "state transition failed: %s -> %s", prevState, StateRebalancing)
+		return fmt.Errorf("state transition failed: %s -> %s: %w", prevState, StateRebalancing, err)
 	}
 	a.signalRebalance()
 
@@ -1565,7 +1573,7 @@ func (a *ConsumerActor) doRebalance(ctx context.Context, newGeneration uint, new
 		if transErr := a.stateMachine.Transition(StateJoining); transErr != nil {
 			a.logger().Warn("进入重试状态失败", "error", transErr, "from", StateRebalancing, "to", StateJoining, "consumer-id", a.id)
 		}
-		return errors.Wrap(err, "fetch offsets for new assignment")
+		return fmt.Errorf("fetch offsets for new assignment: %w", err)
 	}
 
 	// 处理通知订阅（失败不阻止重平衡，但记录日志）
@@ -1580,7 +1588,7 @@ func (a *ConsumerActor) doRebalance(ctx context.Context, newGeneration uint, new
 
 	// 状态转换到 Ready
 	if err := a.stateMachine.Transition(StateReady); err != nil {
-		return errors.Wrapf(err, "state transition failed: %s -> %s", StateRebalancing, StateReady)
+		return fmt.Errorf("state transition failed: %s -> %s: %w", StateRebalancing, StateReady, err)
 	}
 
 	// 区分初始化完成和普通重新均衡
@@ -1619,7 +1627,7 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 	unknown := lo.Filter(revokedPartitions, func(p types.PartitionInfo, _ int) bool { return lo.HasKey(a.unconfirmed, p) })
 	progress, serverID, err := a.progressRepo.GetCommittedOffsets(ctx, a.config.GroupID, slices.Concat(newPartitions, unknown))
 	if err != nil {
-		return errors.Wrap(err, "get committed offsets")
+		return fmt.Errorf("get committed offsets: %w", err)
 	}
 	current := lo.Filter(progress, func(c *consumerprogress.Progress, _ int) bool { return !slices.Contains(unknown, c.PartitionInfo()) })
 	record(current)
@@ -1641,12 +1649,12 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 			offsets[p] = startSeq - 1
 		}
 		if err := a.progressRepo.BatchCommitOffsetsWithWatermark(ctx, a.config.GroupID, newGenerationID, initial); err != nil {
-			return errors.Wrap(err, "batch commit initial watermark")
+			return fmt.Errorf("batch commit initial watermark: %w", err)
 		}
 		// 以数据库中的为准：上一个持有者可能刚登记了更早的位置，它已投递而未提交的消息须重新投递
 		registered, id, err := a.progressRepo.GetCommittedOffsets(ctx, a.config.GroupID, addedPartitions)
 		if err != nil {
-			return errors.Wrap(err, "get registered offsets")
+			return fmt.Errorf("get registered offsets: %w", err)
 		}
 		if id != serverID {
 			return errors.New("database server changed while registering consumer progress")
@@ -1721,7 +1729,7 @@ func (a *ConsumerActor) determineStartSeq(ctx context.Context, partitions []type
 	if len(needFetchFromDB) > 0 {
 		byPartitions, err := a.messageRepo.GetLatestSeqs(ctx, needFetchFromDB)
 		if err != nil {
-			return nil, errors.Wrap(err, "get latest message seqs")
+			return nil, fmt.Errorf("get latest message seqs: %w", err)
 		}
 		for partition, latest := range byPartitions {
 			ret[partition] = latest + 1 // 从最新消息的下一条开始
@@ -1798,7 +1806,7 @@ const commitTimeout = 5 * time.Second
 // lockedForgetAfter 到了重试时间却这么久没有重试，说明等待的调用者已放弃，再次遇到的是另一次加锁，重新计时
 const lockedForgetAfter = time.Second
 
-var errProgressLocked = errors.Wrap(context.DeadlineExceeded, "consumer progress is locked by another transaction")
+var errProgressLocked = fmt.Errorf("consumer progress is locked by another transaction: %w", context.DeadlineExceeded)
 
 var (
 	errOutdated         = errors.New("consumer progress was reloaded after these messages were delivered: they will be redelivered unless already processed by another consumer")
@@ -1820,7 +1828,7 @@ func (a *ConsumerActor) commitInLoop(ctx context.Context, partitions []types.Par
 		skipped, err := a.progressRepo.Commit(commitCtx, a.config.GroupID, a.generationID, a.serverID, offsetsOf(a.withKnown(a.offsetsToCommit)), false)
 		cancel()
 		if err != nil {
-			return errors.Wrap(err, "batch commit offsets")
+			return fmt.Errorf("batch commit offsets: %w", err)
 		}
 		a.offsetsToCommit = omit(a.offsetsToCommit, skipped.Stale) // 没有写入，由之后的持有者处理
 		a.handleCommitted(PendingCommit{GenerationID: a.generationID, Offsets: omit(a.offsetsToCommit, skipped.Locked), Epoch: a.epoch})
@@ -2325,7 +2333,7 @@ func (a *ConsumerActor) tryCommit(ctx context.Context, offsets acked, count int6
 		return retryAt, context.Canceled
 	}
 	if a.commitTimedOut > count { // 数据库无响应时，若排队的逐个等到超时，Close 也要等它们全部结束
-		return retryAt, errors.Wrap(context.DeadlineExceeded, "batch commit offsets")
+		return retryAt, fmt.Errorf("batch commit offsets: %w", context.DeadlineExceeded)
 	}
 	prepare := NewPrepareCommitCmd(ctx, false, offsets)
 	pending, err := sendCmd(a, prepare, prepare.ResultChan())
@@ -2352,7 +2360,7 @@ func (a *ConsumerActor) tryCommit(ctx context.Context, offsets acked, count int6
 			failed := NewCommitFailedCmd(a.loopCtx, pending, nil)
 			failed.Lost = true
 			a.commitFailed(failed)
-			return retryAt, errors.Wrap(err, "the messages will be redelivered")
+			return retryAt, fmt.Errorf("the messages will be redelivered: %w", err)
 		}
 		if err != nil {
 			if ctx.Err() == nil {
@@ -2361,7 +2369,7 @@ func (a *ConsumerActor) tryCommit(ctx context.Context, offsets acked, count int6
 					a.commitTimedOut = current
 				}
 			}
-			return retryAt, errors.Wrap(err, "batch commit offsets")
+			return retryAt, fmt.Errorf("batch commit offsets: %w", err)
 		}
 		a.commitFailing = 0
 		now := time.Now()
@@ -2453,9 +2461,9 @@ func (a *ConsumerActor) commitInTx(ctx context.Context, offsets acked, floors ma
 	switch {
 	case errors.Is(err, consumerprogress.ErrLost):
 		failed.Lost = true
-		err = errors.Wrap(err, "the messages will be redelivered")
+		err = fmt.Errorf("the messages will be redelivered: %w", err)
 	case err != nil:
-		return errors.Wrap(err, "batch commit offsets")
+		return fmt.Errorf("batch commit offsets: %w", err)
 	case len(skipped.Stale) > 0:
 		failed.Stale = true
 		err = errPartitionRevoked
