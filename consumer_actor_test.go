@@ -2508,7 +2508,7 @@ func TestConsumer_PollLoop_ZeroTimeoutDoesNotSpin(t *testing.T) {
 	mocks.message.fetchBatchFn = func(context.Context, []message.FetchRequest) ([]*message.Message, error) {
 		return []*message.Message{}, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second) // 首次 Poll 在 1 秒后
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	err := (&Consumer{config: actor.config, actor: actor}).PollLoop(ctx, 0, func([]ConsumerMessage) {})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -2516,6 +2516,26 @@ func TestConsumer_PollLoop_ZeroTimeoutDoesNotSpin(t *testing.T) {
 	defer mocks.message.mu.Unlock()
 	assert.NotEmpty(t, mocks.message.fetchBatchCalls)
 	assert.LessOrEqual(t, len(mocks.message.fetchBatchCalls), 12)
+}
+
+// ctx 的期限很短时（定时任务、单个请求中调用），PollLoop 也能收到积压的消息。
+func TestConsumer_PollLoop_ShortContext(t *testing.T) {
+	mocks := newMockConsumerRepos()
+	actor := startReadyActorWithWaiter(t, mocks, NewFakeClock(time.Now()), nil)
+	defer actor.Stop()
+	mocks.message.mu.Lock()
+	mocks.message.hasNew = true
+	mocks.message.fetchedMessages = []*message.Message{{ID: 1, Seq: 1, Topic: "test-topic", Partition: 0}}
+	mocks.message.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	received := 0
+	err := (&Consumer{config: actor.config, actor: actor}).PollLoop(ctx, time.Minute, func(ms []ConsumerMessage) {
+		received += len(ms)
+		cancel()
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 1, received)
 }
 
 // 数据库不响应时，主循环被心跳占用，CommitMessage 与 PollLoop 仍须在 ctx 到期时返回。
@@ -2546,7 +2566,7 @@ func TestConsumer_ContextHonoredWhileActorBusy(t *testing.T) {
 
 	consumer := &Consumer{config: actor.config, actor: actor}
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond) // PollLoop 首次检查在 1 秒后
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	loop := make(chan error, 1)
 	go func() { loop <- consumer.PollLoop(ctx, time.Second, func([]ConsumerMessage) {}) }()

@@ -58,13 +58,13 @@ func (e *ErrFailedFetchMessage) Unwrap() error {
 // 每个 Consumer 实例同时执行一个 Poll；其他 Poll 会等待当前轮询完成或 context 取消。
 // onMessage 内应通过取消 context 停止循环，Close 由 PollLoop 返回后的外层执行。
 func (c *Consumer) PollLoopTimeout(ctx context.Context, fn func(c *Consumer, lastMessageCount int64) time.Duration, onMessage func(messages []ConsumerMessage)) error {
-	var timeA = time.NewTimer(1 * time.Second)
+	var timeA = time.NewTimer(0)
 	defer timeA.Stop()
 
 	var lastMessageCount int64 = 0
 	var pollImmediately bool
 	var consecutiveFetchFailures int
-	var warned bool
+	var unsubscribed int
 	for {
 		select {
 		case <-ctx.Done():
@@ -74,9 +74,10 @@ func (c *Consumer) PollLoopTimeout(ctx context.Context, fn func(c *Consumer, las
 		case <-timeA.C:
 		}
 		if current := c.actor.getState(ctx); !current.ready() {
-			if current.State == StateUninitialized && !warned {
-				warned = true
-				c.logger().Warn("尚未调用 SubscribeTopics，不会收到消息", "group-id", c.config.GroupID, "consumer-id", c.ID())
+			if current.State == StateUninitialized {
+				if unsubscribed++; unsubscribed == 2 { // 首次检查时可能即将订阅
+					c.logger().Warn("尚未调用 SubscribeTopics，不会收到消息", "group-id", c.config.GroupID, "consumer-id", c.ID())
+				}
 			}
 			c.logger().Debug(fmt.Sprintf("[CONSUMER-%s] PollLoop: not ready", c.config.GroupID))
 			timeA.Reset(1 * time.Second)

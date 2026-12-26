@@ -302,7 +302,7 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 
 通知使用普通的 `PUBLISH`/`SUBSCRIBE`，单机、Sentinel、Cluster 行为一致。**不要改用 `SPUBLISH`/`SSUBSCRIBE`**：一个消费者的多个分区位于不同 slot，而一条连接只能订阅同一节点上的分片频道。
 
-消费者没有积压时，在空闲等待前重置合并状态（`ResetMerge`），之后必须再检查一次是否有新消息（`message.Repo.HasNew`），否则重置前后到达的消息会漏掉唤醒。有积压时不访问 Redis；重置失败后暂停 5 秒，避免 Redis 失联拖慢消费；在此之前通知可能一直被合并掉，因此暂停期不得长于 `idleRecheck`。
+消费者没有积压时，在空闲等待前重置合并状态（`ResetMerge`），之后必须再检查一次是否有新消息（`message.Repo.HasNew`），否则重置前后到达的消息会漏掉唤醒。有积压时不访问 Redis；重置失败后暂停 5 秒，避免 Redis 失联拖慢消费；在此之前通知可能一直被合并掉，因此暂停期不得长于 `idleRecheck`。调用者的 ctx 恰好在重置时到期或取消，不算 Redis 失败；但等待的时间须跨多次 Poll 累计（`resetWaited`），否则 Redis 挂起而 ctx 总是先到期时，每次 Poll 都停在这里，未提交的消息一直不会重新投递。
 
 ### Poll 的等待
 - 等待前先查有没有尚未投递过的新消息，有就立即拉取，与是否启用通知无关；`timeout` 只在没有新消息时生效（自定义 Waiter 除外）

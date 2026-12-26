@@ -86,6 +86,8 @@ type ConsumerActor struct {
 	waited time.Duration
 	// 此时间之前不再重置通知合并状态，见 resetMerge，访问约束同上
 	resetAfter time.Time
+	// 上次重置成功以来，等待重置的累计时间，访问约束同上
+	resetWaited time.Duration
 	// 此时间之前每 unnumberedRecheck 检查一次新消息，见 expectWatch，访问约束同上
 	expectUntil time.Time
 
@@ -1351,27 +1353,36 @@ const (
 //
 // Redis 不可用时不能拖慢消费：go-redis 默认不理会 ctx 的期限，因此在独立的 goroutine 中执行；
 // 失败后一段时间内不再尝试，期间到达的新消息最迟在这段时间结束后被发现。
+//
+// 调用者的 ctx 恰好在此时到期或取消，不算失败，否则之后的通知会被合并掉。但须累计等待的时间：
+// Redis 挂起而调用者的 ctx 总是先到期时，每次 Poll 都停在这里，未提交的消息一直不会重新投递
 func (a *ConsumerActor) resetMerge(ctx context.Context, n mergedNotifier, partitions []types.PartitionInfo) bool {
-	if time.Now().Before(a.resetAfter) {
+	start := time.Now()
+	if start.Before(a.resetAfter) {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(ctx, resetMergeTimeout)
+	resetCtx, cancel := context.WithTimeout(ctx, resetMergeTimeout)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- n.ResetMerge(ctx, partitions) }()
+	go func() { done <- n.ResetMerge(resetCtx, partitions) }()
 	var err error
 	select {
 	case err = <-done:
-	case <-ctx.Done():
-		err = ctx.Err()
+	case <-resetCtx.Done():
+		err = resetCtx.Err()
 	}
 	if err == nil {
+		a.resetWaited = 0
 		return true
 	}
-	if !errors.Is(err, context.Canceled) { // 调用方取消不代表 Redis 不可用
-		a.resetAfter = time.Now().Add(resetMergeCooldown)
-		a.logger().Warn("重置通知合并状态失败，新消息可能延迟数秒才被发现", "error", err, "consumer-id", a.id)
+	a.resetWaited += time.Since(start)
+	// go-redis 可能以 ctx 的期限作为连接的读写期限，此时会比 ctx 略早报错
+	deadline, limited := ctx.Deadline()
+	if expired := ctx.Err() != nil || limited && !time.Now().Before(deadline); expired && a.resetWaited < resetMergeTimeout {
+		return false
 	}
+	a.resetWaited, a.resetAfter = 0, time.Now().Add(resetMergeCooldown)
+	a.logger().Warn("重置通知合并状态失败，新消息可能延迟数秒才被发现", "error", err, "consumer-id", a.id)
 	return false
 }
 
