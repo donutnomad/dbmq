@@ -56,6 +56,13 @@ func getAllPartitionsForConsumers(ctx context.Context, topicRepo topic.Repo, con
 	return allPartitions, partitionHashBuilder.String(), nil
 }
 
+// missingTopics 返回订阅了却没有分区可分配的 Topic。与 calculateAssignments 一样，只忽略大小写的差异
+func missingTopics(consumers []*heartbeat.Heartbeat, partitions []types.PartitionInfo) []string {
+	exists := lo.SliceToMap(partitions, func(p types.PartitionInfo) (string, bool) { return utils.FoldCase(p.Topic), true })
+	names := lo.FlatMap(consumers, func(c *heartbeat.Heartbeat, _ int) []string { return c.SubscribedTopics })
+	return lo.Reject(lo.Uniq(names), func(name string, _ int) bool { return exists[utils.FoldCase(name)] })
+}
+
 // canRebalance 检查是否需要对指定消费组进行重新均衡。
 // 除了成员集合外，还会比较每个成员的订阅主题、Topic/Partition元数据哈希，
 // 以及 generation_id（检测外部触发的重新均衡，如 TriggerRebalance API）。

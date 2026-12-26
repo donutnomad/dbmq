@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/samber/lo"
+	"github.com/stretchr/testify/require"
 )
 
 // Helper function to create a slice of consumer heartbeats for testing.
@@ -598,4 +599,14 @@ func TestCalculateAssignments_Random(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestMissingTopics(t *testing.T) {
+	consumers := []*heartbeat.Heartbeat{
+		{ConsumerID: "a", SubscribedTopics: []string{"orders", "paymens"}},
+		{ConsumerID: "b", SubscribedTopics: []string{"Orders", "paymens", "payments "}},
+	}
+	partitions := []types.PartitionInfo{{Topic: "orders"}, {Topic: "orders", Partition: 1}, {Topic: "payments"}}
+	require.Equal(t, []string{"paymens", "payments "}, missingTopics(consumers, partitions))
+	require.Empty(t, missingTopics(consumers[:1], append(partitions, types.PartitionInfo{Topic: "PAYMENS"})))
 }
