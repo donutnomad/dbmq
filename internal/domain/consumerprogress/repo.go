@@ -21,6 +21,7 @@ type Offset struct {
 	Known    int64      // 已知写入过的位置，数据库中的小于它说明已经回退；-1 表示未知
 	Floor    int64      // 此前在事务中提交过的位置，数据库中的小于它说明该事务已回滚；0 表示没有。只在 wait 为 true 时检查
 	Retry    bool       // 此前在另一个事务中提交过同一位置：数据库中的恰为 Seq 且由这次投递写入时，说明那个事务已提交。只在 wait 为 true 时检查
+	Written  bool       // 已知在同一个数据库实例上，进度曾由这次投递写入到 Seq 或其后，之后可能又由其他投递推进。只在 wait 为 true 时检查
 	Delivery            // Seq 所属的投递
 	Others   []Delivery // 一起提交的同分区的其他投递，只在 wait 为 true 时检查
 }
@@ -46,10 +47,17 @@ func (o Offset) Handled(p *Progress) bool {
 	return !o.Untouched(p) || slices.ContainsFunc(o.Others, func(d Delivery) bool { return !d.Untouched(p) })
 }
 
+// Covered 由进度 p 判断，要提交的消息是否已由这次投递自己越过：其中较晚的一批先提交了。它们不会再投递，提交必须成功，不需要写入。
+// sameServer 表示 p 与 Written 来自同一个数据库实例：故障切换会丢失最近的事务，此时只能以 p 的标识为准
+func (o Offset) Covered(p *Progress, sameServer bool) bool {
+	return p.LastConsumedSeq >= o.Seq && (o.ID != 0 && p.LastDelivery == o.ID || sameServer && o.Written) &&
+		!slices.ContainsFunc(o.Others, func(d Delivery) bool { return !d.Untouched(p) })
+}
+
 // Skipped Commit 没有写入的分区。wait 为 true 时，只要不为空就应回滚，其中也可能包括已写入的分区
 type Skipped struct {
 	Locked   map[types.PartitionInfo]bool // 被其他事务锁住，只在 wait 为 false 时有
-	Stale    map[types.PartitionInfo]bool // 已有新代际的进度
+	Stale    map[types.PartitionInfo]bool // 已有新代际的进度。wait 为 true 时，已知投递的改由 Advanced 判断：代际增加时分区不一定移走
 	Advanced map[types.PartitionInfo]bool // 其中有消息已由其他投递处理过，见 Offset.Handled。只在 wait 为 true 时检查
 	Repeated map[types.PartitionInfo]bool // 见 Offset.Repeated。只在 wait 为 true 时检查
 	Undone   map[types.PartitionInfo]bool // 此前的提交已随事务回滚，写入会越过那些消息，见 Offset.Floor
@@ -65,7 +73,8 @@ type Repo interface {
 	BatchCommitOffsets(ctx context.Context, groupID string, generationID uint, consumedIDs map[types.PartitionInfo]int64) error
 	// Commit 同 BatchCommitOffsets，另外返回没有写入的分区。wait 表示等待行锁，在事务中须为 true，不在事务中须为 false。
 	//
-	// 所在的数据库实例不是 serverID，或数据库中的位置小于已知写入过的位置时返回 ErrLost：此时写入会越过处理结果已丢失的消息。
+	// 所在的数据库实例不是 serverID，或数据库中的位置小于已知写入过的位置时返回 ErrLost：此时写入会越过处理结果已丢失的消息，
+	// 而符合 Offset.Covered 的不需要写入，视为成功。
 	// 其他分区可能已经写入
 	Commit(ctx context.Context, groupID string, generationID uint, serverID string, offsets map[types.PartitionInfo]Offset, wait bool) (Skipped, error)
 	// BatchCommitOffsetsWithWatermark 登记尚无进度的分区的起始位置，已有进度的分区保持不变

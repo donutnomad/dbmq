@@ -1225,9 +1225,9 @@ func TestConsumerActor_RejectedCommit(t *testing.T) {
 
 	// 立即重新投递，并先查询已提交到哪里：同一次投递中较早的一批可能已提交
 	after := actor.handlePollSnapshot(nil, 0)
-	_, ok := actor.deliveredTo(before, q)
+	_, ok := actor.uncommitted(before, q)
 	require.True(t, ok, "作废之前的快照")
-	_, ok = actor.deliveredTo(after, q)
+	_, ok = actor.uncommitted(after, q)
 	require.False(t, ok)
 	require.Contains(t, after.Unconfirmed, q)
 
@@ -1274,7 +1274,8 @@ func TestConsumerActor_StaleCommitThrottled(t *testing.T) {
 	}
 }
 
-// 同一次投递中较早的消息较晚处理完，此时进度已由它自己写入，必须接受，否则业务会丢失；已由其他投递写入的则须由数据库判断。
+// 同一次投递中较早的消息较晚处理完，此时进度已由它自己写入，必须接受，否则业务会丢失，但仍须由数据库核对进度没有变小；
+// 已由其他投递写入的则由数据库判断。
 func TestConsumerActor_LateCommitInTx(t *testing.T) {
 	p := types.PartitionInfo{Topic: "t"}
 	for name, advance := range map[string]func(*ConsumerActor, *delivery, int64){
@@ -1306,43 +1307,53 @@ func TestConsumerActor_LateCommitInTx(t *testing.T) {
 			for d, seq := range map[*delivery]int64{redelivered: 5, next: 15} {
 				pending := actor.handlePrepareCommit(prepare(true, acked{{p, d}: seq}))
 				require.NoError(t, pending.Rejected)
-				require.Empty(t, pending.Offsets)
+				require.True(t, pending.Offsets[p].written)
+				require.EqualValues(t, seq, pending.Offsets[p].floor)
 			}
 			pending := actor.handlePrepareCommit(prepare(true, acked{{p, slow}: 5}))
 			require.NoError(t, pending.Rejected)
-			require.EqualValues(t, 5, pending.Offsets[p].seq, "须由数据库判断")
+			require.EqualValues(t, 5, pending.Offsets[p].seq)
+			require.False(t, pending.Offsets[p].written)
 
-			// 投递已作废或分区已移走，同样必须接受；此前提交过较晚的而不知结果的，由数据库判断
+			// 投递已作废或分区已移走，同样必须接受；此前提交过较晚的而不知结果的，由数据库中的标识判断
 			unsure := &delivery{id: 4, base: 20, epoch: actor.epoch}
 			require.Contains(t, actor.handlePrepareCommit(prepare(true, acked{{p, unsure}: 40})).Offsets, p)
-			late := func(want error) {
+			late := func(written bool) {
 				t.Helper()
 				for d, seq := range map[*delivery]int64{next: 15, unsure: 30} {
 					pending := actor.handlePrepareCommit(prepare(true, acked{{p, d}: seq}))
-					require.ErrorIs(t, pending.Rejected, want)
-					if want == nil && d == unsure {
-						require.EqualValues(t, seq, pending.Offsets[p].floor)
-						require.Error(t, pending.Offsets[p].late)
-					} else {
-						require.Empty(t, pending.Offsets)
-					}
+					require.NoError(t, pending.Rejected)
+					require.Equal(t, written && d == next, pending.Offsets[p].written)
+					require.EqualValues(t, seq, pending.Offsets[p].floor)
+					require.Error(t, pending.Offsets[p].late)
 				}
 				require.Error(t, actor.handlePrepareCommit(prepare(true, acked{{p, next}: 25})).Rejected, "没有提交过较晚的")
 			}
 			actor.reject(acked{{p, next}: 20, {p, unsure}: 40}, false)
-			late(nil)
+			late(true)
 			assign := func(partitions ...types.PartitionInfo) {
 				t.Helper()
 				require.NoError(t, actor.clearAndFetchOffsetsForNewAssignment(context.Background(), actor.generationID+1, partitions))
 			}
+			progress := func(seq int64, by *delivery) {
+				mocks.progress.setCommittedOffsets([]*consumerprogress.Progress{{Topic: "t", LastConsumedSeq: seq, LastDelivery: by.id}})
+			}
+			other := &delivery{id: 99}
+			progress(20, other)
 			assign()
-			late(nil)
+			late(true)
 			assign(p)
-			late(nil)
-			actor.serverID = "a" // 进度可能已随故障切换丢失，写入过也不算数
+			late(true)
+			// 进度可能已随故障切换丢失，或已改小，此前写入过也不算数，除非重新读到的进度仍是它写入的
 			mocks.progress.serverID = "b"
 			assign(p)
-			late(errOutdated)
+			late(false)
+			progress(20, next)
+			assign(p)
+			late(true)
+			progress(10, other)
+			assign(p)
+			late(false)
 		})
 	}
 }
@@ -2355,6 +2366,29 @@ func TestConsumerActor_Poll_InternalFetchTimeoutPreservesCause(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
+// 无法连接数据库时查询立即失败，Poll 须稍等再报错，否则使用方直接循环调用 Poll 时会空转
+func TestConsumerActor_Poll_PausesOnError(t *testing.T) {
+	mocks := newMockConsumerRepos()
+	actor := startReadyActorWithWaiter(t, mocks, NewFakeClock(time.Now()), NoopWaiter{})
+	defer actor.Stop()
+	mocks.message.fetchBatchFn = func(context.Context, []message.FetchRequest) ([]*message.Message, error) {
+		return nil, errors.New("connection refused")
+	}
+	start := time.Now()
+	for range 3 {
+		_, err := actor.Poll(context.Background(), time.Second)
+		require.ErrorAs(t, err, new(*ErrFailedFetchMessage))
+	}
+	require.GreaterOrEqual(t, time.Since(start), 3*pollErrorDelay)
+
+	ctx, cancel := context.WithTimeout(context.Background(), pollErrorDelay/5)
+	defer cancel()
+	start = time.Now()
+	_, err := actor.Poll(ctx, time.Second)
+	require.Error(t, err)
+	require.Less(t, time.Since(start), pollErrorDelay)
+}
+
 func TestConsumer_PollLoop_StopsOnParentCancellation(t *testing.T) {
 	t.Run("before poll", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
@@ -2469,7 +2503,7 @@ func TestConsumer_PollLoop_RebalanceFetchesWithoutLongWait(t *testing.T) {
 // timeout 为 0 且没有消息时，PollLoop 不得不停地查询数据库。
 func TestConsumer_PollLoop_ZeroTimeoutDoesNotSpin(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	actor := startReadyActorWithWaiter(t, mocks, NewFakeClock(time.Now()), nil)
+	actor := startReadyActorWithWaiter(t, mocks, NewFakeClock(time.Now()), NoopWaiter{})
 	defer actor.Stop()
 	mocks.message.fetchBatchFn = func(context.Context, []message.FetchRequest) ([]*message.Message, error) {
 		return []*message.Message{}, nil
@@ -3255,6 +3289,47 @@ func TestConsumerActor_WrittenAfterProgressRowLost(t *testing.T) {
 	require.NoError(t, actor.clearAndFetchOffsetsForNewAssignment(context.Background(), 6, []types.PartitionInfo{p}))
 	require.Equal(t, start, actor.consumedSeqs[p])
 	require.LessOrEqual(t, actor.handlePollSnapshot(nil, 0).Written[p], start)
+}
+
+// 重新投递的比原来少时，提交它们之后，其余的按原来投递的时间计算，不得重新等满 timeout；最近一次投递作废时立即重新投递。
+func TestConsumerActor_ShrunkRedelivery(t *testing.T) {
+	p := types.PartitionInfo{Topic: "t"}
+	mocks := newMockConsumerRepos()
+	actor := NewConsumerActor(ConsumerConfig{GroupID: "g"}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+	snap := PollSnapshotResult{Assignment: []types.PartitionInfo{p}, Offsets: map[types.PartitionInfo]int64{}, Epoch: 1}
+	deliver := func(at time.Duration, seqs ...int64) *delivery {
+		d := &delivery{epoch: 1}
+		actor.pollStart, actor.polled = time.Now(), at
+		actor.recordDelivery(snap, lo.Map(seqs, func(seq int64, _ int) ConsumerMessage { return ConsumerMessage{Topic: "t", Seq: seq, delivery: d} }))
+		return d
+	}
+	uncommitted := func(offset int64) *delivery {
+		snap.Offsets[p] = offset
+		d, ok := actor.uncommitted(snap, p)
+		return lo.Ternary(ok, d.last, nil)
+	}
+	first := deliver(0, 1, 2, 3, 4, 5, 6, 7, 8)
+	second := deliver(time.Minute, 1, 2)
+	require.Same(t, second, uncommitted(1))
+	left, ok := actor.redeliverIn(snap, time.Second)
+	require.True(t, ok)
+	require.Greater(t, left, 500*time.Millisecond)
+	require.Same(t, first, uncommitted(2))
+	snap.Redeliver = map[types.PartitionInfo]bool{p: true}
+	left, ok = actor.redeliverIn(snap, time.Second)
+	require.True(t, ok)
+	require.Negative(t, left)
+
+	third := deliver(time.Minute, 3, 4)
+	require.Same(t, third, uncommitted(2))
+	require.EqualValues(t, 8, actor.delivered[p].end())
+	third.voidAt.Store(1)
+	require.Nil(t, uncommitted(2))
+	require.Same(t, first, uncommitted(4))
+	fourth := deliver(time.Minute, 5, 6, 7, 8, 9)
+	require.Same(t, fourth, uncommitted(8))
+	require.Nil(t, actor.delivered[p].prev)
+	require.Nil(t, uncommitted(9))
 }
 
 // 尚未提交的消息已由其他消费者处理时，其后的投递须报错一次；由本消费者自己写入的进度不算，也不得接连报错

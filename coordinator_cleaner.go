@@ -164,7 +164,9 @@ func (c *cleanerTask) cleanHeartbeats(ctx context.Context, log *slog.Logger) (er
 		deletedCount, err = c.heartbeatRepo.DeleteExpired(stepCtx, c.cfg.HeartbeatRetentionAge, cleanupBatchSize)
 		cancel()
 		if err != nil {
-			log.Error("Failed to clean expired heartbeats", "error", err)
+			if ctx.Err() == nil { // 停止时中断的不算失败
+				log.Error("Failed to clean expired heartbeats", "error", err)
+			}
 			break
 		}
 		totalDeleted += deletedCount

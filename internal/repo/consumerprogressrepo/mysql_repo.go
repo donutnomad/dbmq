@@ -159,51 +159,60 @@ func (r *mysqlRepo) commit(ctx context.Context, groupID string, generationID uin
 		Advanced: make(map[types.PartitionInfo]bool), Repeated: make(map[types.PartitionInfo]bool), Undone: make(map[types.PartitionInfo]bool),
 	}
 	missing := make(map[types.PartitionInfo]consumerprogress.Offset)
-	read := func(partitions []types.PartitionInfo) (map[types.PartitionInfo]*consumerprogress.Progress, error) {
+	// 事务中已知投递的由标识判断，不看代际：等待行锁期间代际可能已增加，而分区没有移走，同一次投递中较晚的一批已用新的代际提交
+	generationMatters := func(o consumerprogress.Offset) bool { return !wait || o.ID == 0 }
+	// check 读取 partitions 的进度，判断能否写入，不能的记入 skipped，不需要写入的见 Offset.Covered。before 表示在写入之前
+	check := func(partitions []types.PartitionInfo, before bool) (covered map[types.PartitionInfo]bool, err error) {
 		rows, id, err := r.read(ctx, groupID, partitions, wait) // 在事务中须加锁读取：事务的快照可能早于数据库中的进度
 		if err != nil {
 			return nil, err
 		}
-		if id != serverID { // 写明实例：连接被代理分发到多个实例时，会一直如此
-			return nil, fmt.Errorf("%w: connected to server %s instead of %s", consumerprogress.ErrLost, id, serverID)
-		}
-		return lo.SliceToMap(rows, func(c *consumerprogress.Progress) (types.PartitionInfo, *consumerprogress.Progress) {
+		progress := lo.SliceToMap(rows, func(c *consumerprogress.Progress) (types.PartitionInfo, *consumerprogress.Progress) {
 			return c.PartitionInfo(), c
-		}), nil
-	}
-	// judge 由进度 c 判断能否写入，不能时记入 skipped。before 表示 c 是写入之前的
-	judge := func(p types.PartitionInfo, c *consumerprogress.Progress, before bool) error {
-		switch o := offsets[p]; {
-		case c.GenerationID > generationID:
-			skipped.Stale[p] = true
-		case c.LastConsumedSeq < o.Known:
-			return fmt.Errorf("%w: progress of %s-%d went back from %d to %d", consumerprogress.ErrLost, p.Topic, p.Partition, o.Known, c.LastConsumedSeq)
-		case before && o.Repeated(c):
-			skipped.Repeated[p] = true
-		case wait && (!o.Untouched(c) || before && o.Handled(c)):
-			skipped.Advanced[p] = true
-		case c.LastConsumedSeq < lowest(o, wait), wait && !before && c.LastConsumedSeq < o.Seq:
-			skipped.Undone[p] = true
-		case !before && c.LastConsumedSeq < o.Seq:
-			skipped.Locked[p] = true
+		})
+		covered = make(map[types.PartitionInfo]bool)
+		for _, p := range partitions {
+			o, c := offsets[p], progress[p]
+			switch {
+			case c != nil && before && o.Repeated(c):
+				skipped.Repeated[p] = true
+			case c != nil && wait && o.Covered(c, id == serverID):
+				covered[p] = true
+			case id != serverID: // 写明实例：连接被代理分发到多个实例时，会一直如此
+				return nil, fmt.Errorf("%w: connected to server %s instead of %s", consumerprogress.ErrLost, id, serverID)
+			case c == nil:
+				if !before {
+					missing[p] = o
+				}
+			case generationMatters(o) && c.GenerationID > generationID:
+				skipped.Stale[p] = true
+			case c.LastConsumedSeq < o.Known:
+				return nil, fmt.Errorf("%w: progress of %s-%d went back from %d to %d", consumerprogress.ErrLost, p.Topic, p.Partition, o.Known, c.LastConsumedSeq)
+			case wait && (!o.Untouched(c) || before && o.Handled(c)):
+				skipped.Advanced[p] = true
+			case c.LastConsumedSeq < lowest(o, wait), wait && !before && c.LastConsumedSeq < o.Seq:
+				skipped.Undone[p] = true
+			case !before && c.LastConsumedSeq < o.Seq:
+				skipped.Locked[p] = true
+			}
 		}
-		return nil
+		return covered, nil
 	}
 	for chunk := range slices.Chunk(sortedPartitions(offsets), commitChunkSize) {
 		// 是否由其他投递处理过、上一个事务是否已提交，写入之后就无从区分；也不能由影响的行数推断，内容没有改变的行不计入。
 		// 因此须先锁住并读取。锁住全部分区，使加锁的顺序与写入时一致，否则可能死锁
-		if wait && lo.SomeBy(chunk, func(p types.PartitionInfo) bool { return offsets[p].Retry || len(offsets[p].Others) > 0 }) {
-			progress, err := read(chunk)
+		if wait && lo.SomeBy(chunk, func(p types.PartitionInfo) bool {
+			return offsets[p].Retry || offsets[p].Written || len(offsets[p].Others) > 0
+		}) {
+			covered, err := check(chunk, true)
 			if err != nil {
 				return skipped, nil, err
 			}
-			for p, c := range progress {
-				if err := judge(p, c, true); err != nil {
-					return skipped, nil, err
-				}
-			}
 			if len(skipped.Stale)+len(skipped.Advanced)+len(skipped.Repeated)+len(skipped.Undone) > 0 {
 				return skipped, nil, nil
+			}
+			if chunk = lo.Reject(chunk, func(p types.PartitionInfo, _ int) bool { return covered[p] }); len(chunk) == 0 {
+				continue
 			}
 		}
 		selects := make([]string, len(chunk))
@@ -214,8 +223,12 @@ func (r *mysqlRepo) commit(ctx context.Context, groupID string, generationID uin
 			o := offsets[p]
 			selects[i] = "(SELECT `group_id`, `topic`, `partition`, GREATEST(`last_consumed_seq`, ?) AS `seq`," +
 				" IF(? > `last_consumed_seq`, IF(" + untouched + ", ?, 0), `last_delivery`) AS `delivery` FROM " + table +
-				" WHERE `group_id` = ? AND `topic` = ? AND `partition` = ? AND `generation_id` <= ? AND `last_consumed_seq` >= ?"
-			args = append(args, o.Seq, o.Seq, o.Base, o.ID, o.ID, groupID, p.Topic, p.Partition, generationID, lowest(o, wait))
+				" WHERE `group_id` = ? AND `topic` = ? AND `partition` = ? AND `last_consumed_seq` >= ?"
+			args = append(args, o.Seq, o.Seq, o.Base, o.ID, o.ID, groupID, p.Topic, p.Partition, lowest(o, wait))
+			if generationMatters(o) {
+				selects[i] += " AND `generation_id` <= ?"
+				args = append(args, generationID)
+			}
 			if wait {
 				selects[i] += " AND " + untouched
 				args = append(args, o.Base, o.ID)
@@ -227,7 +240,7 @@ func (r *mysqlRepo) commit(ctx context.Context, groupID string, generationID uin
 		result := db.Exec("UPDATE /*+ NO_MERGE(`free`) */ ("+strings.Join(selects, " UNION ALL ")+") AS `free`"+
 			" STRAIGHT_JOIN "+table+" AS `p` FORCE INDEX (PRIMARY)"+
 			" ON `p`.`group_id` = `free`.`group_id` AND `p`.`topic` = `free`.`topic` AND `p`.`partition` = `free`.`partition`"+
-			" SET `p`.`last_consumed_seq` = `free`.`seq`, `p`.`last_delivery` = `free`.`delivery`, `p`.`generation_id` = ?, `p`.`updated_at` = ?"+
+			" SET `p`.`last_consumed_seq` = `free`.`seq`, `p`.`last_delivery` = `free`.`delivery`, `p`.`generation_id` = GREATEST(`p`.`generation_id`, ?), `p`.`updated_at` = ?"+
 			" WHERE @@server_uuid = ?", append(args, generationID, time.Now(), serverID)...)
 		if result.Error != nil {
 			return skipped, nil, result.Error
@@ -236,16 +249,8 @@ func (r *mysqlRepo) commit(ctx context.Context, groupID string, generationID uin
 			continue
 		}
 		// 有分区没有写入：实例已变化、进度已回退、见 consumerprogress.Skipped 或进度被删除；内容没有改变的也不计入
-		progress, err := read(chunk)
-		if err != nil {
+		if _, err := check(chunk, false); err != nil {
 			return skipped, nil, err
-		}
-		for _, p := range chunk {
-			if c := progress[p]; c == nil {
-				missing[p] = offsets[p]
-			} else if err := judge(p, c, false); err != nil {
-				return skipped, nil, err
-			}
 		}
 	}
 	return skipped, missing, nil

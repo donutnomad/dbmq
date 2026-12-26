@@ -70,7 +70,7 @@ func newDeps(db interfaces.DB) *Deps {
 }
 
 func NewServer(config ServerConfig) (*Server, error) {
-	db := config.DB
+	db := interfaces.Plain(config.DB)
 	if db == nil {
 		return nil, fmt.Errorf("database connection is required")
 	}

@@ -57,7 +57,9 @@ func (t *coordinatorTask) tryRebalanceGroups(ctx context.Context) {
 	activeGroupIds, err := t.groupRepo.FindAllActiveGroups(findCtx, t.cfg.HeartbeatTimeout)
 	cancel()
 	if err != nil {
-		log.Error("[LEADER] Failed to scan for active groups", "error", err)
+		if ctx.Err() == nil { // 停止时中断的不算失败
+			log.Error("[LEADER] Failed to scan for active groups", "error", err)
+		}
 		return
 	}
 	if len(activeGroupIds) == 0 {
@@ -69,7 +71,7 @@ func (t *coordinatorTask) tryRebalanceGroups(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := t.tryRebalance(ctx, groupID); err != nil && ctx.Err() == nil { // 停止时中断的不算失败
+		if err := t.tryRebalance(ctx, groupID); err != nil && ctx.Err() == nil {
 			log.Error("[LEADER] Rebalance failed for group", "group", groupID, "error", err)
 		}
 	}

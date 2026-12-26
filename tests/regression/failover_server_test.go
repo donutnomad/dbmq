@@ -277,9 +277,10 @@ func TestCommit_InUserTransactionRevoked(t *testing.T) {
 	ms := pollBatch(t, c1, 10)
 
 	// 新的持有者已提交，而本实例尚未得知重新均衡
-	require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress SET generation_id = generation_id + 1").Error)
+	start := committed(t, db, "g", "t", 0)
+	require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress SET generation_id = generation_id + 1, last_consumed_seq = ?, last_delivery = 1", ms[0].Seq).Error)
 	require.Error(t, biz.inTx(db, c1, ms...))
-	require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress SET generation_id = generation_id - 1").Error)
+	require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress SET generation_id = generation_id - 1, last_consumed_seq = ?, last_delivery = 0", start).Error)
 	ms = pollBatch(t, c1, 10)
 
 	c2 := startConsumer(t, cfg, "t")

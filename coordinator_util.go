@@ -102,7 +102,9 @@ func canRebalance(ctx context.Context, snapshot *groupSnapshot, manualAssignment
 	manualAssignments, err := manualAssignmentRepo.GetMatching(ctx, groupID, getHeartbeatConsumerIDs(consumers))
 	if err != nil {
 		// 查询失败时保守触发 rebalance
-		log.Warn("[LEADER] Failed to check manual assignments, triggering rebalance", "error", err)
+		if ctx.Err() == nil {
+			log.Warn("[LEADER] Failed to check manual assignments, triggering rebalance", "error", err)
+		}
 		return true
 	}
 

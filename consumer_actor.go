@@ -52,14 +52,15 @@ type ConsumerActor struct {
 	committedSeqs   map[types.PartitionInfo]int64 // 已知写入数据库的位置；自动提交模式下，consumedSeqs 在写入之前就已前进
 	writtenSeqs     map[types.PartitionInfo]int64 // 进度由本消费者写入到哪里，见 delivery.after
 	unconfirmed     map[types.PartitionInfo]unconfirmed
-	unconfirmedAt   time.Time                     // 最近一次在使用方的事务中提交的时间
-	startSeqs       map[types.PartitionInfo]int64 // 消费组登记各分区时的位置，登记随故障切换丢失时据此恢复
-	serverID        string                        // 读取进度时所在的数据库实例，见 progressLost
-	unassignedSince time.Time                     // 从何时起协调器一直没有处理本消费者，见 warnUnassigned
-	rebalancedBeats int                           // 连续多少次心跳都发现重新均衡，见 warnUnstable
-	epoch           int64                         // 从 1 开始，有投递过的消息不能再提交时递增，见 outdated
-	validEpoch      map[types.PartitionInfo]int64 // 从哪个 epoch 起投递的消息可以提交
-	lostEpoch       int64                         // 到哪个 epoch 为止投递的消息，进度可能已丢失，见 progressLost
+	unconfirmedAt   time.Time                         // 最近一次在使用方的事务中提交的时间
+	writers         map[types.PartitionInfo]*delivery // 各分区最近一次写入进度的投递，见 credit
+	rewinds         map[types.PartitionInfo]int       // 发现各分区的进度变小的次数，见 history
+	startSeqs       map[types.PartitionInfo]int64     // 消费组登记各分区时的位置，登记随故障切换丢失时据此恢复
+	serverID        string                            // 读取进度时所在的数据库实例，见 progressLost
+	unassignedSince time.Time                         // 从何时起协调器一直没有处理本消费者，见 warnUnassigned
+	rebalancedBeats int                               // 连续多少次心跳都发现重新均衡，见 warnUnstable
+	epoch           int64                             // 从 1 开始，有投递过的消息不能再提交时递增，见 outdated
+	validEpoch      map[types.PartitionInfo]int64     // 从哪个 epoch 起投递的消息可以提交
 	topics          []string
 
 	// 依赖（接口）
@@ -71,7 +72,7 @@ type ConsumerActor struct {
 	waiter        Waiter // 等待接口，封装通知或超时等待逻辑
 	customWaiter  bool   // waiter 由 WithWaiter 注入
 
-	// 各分区的投递情况（含未提交），是否仍有效见 deliveredTo，仅由持有 pollPermit 的 goroutine 访问
+	// 各分区的投递情况（含未提交），是否仍有效见 uncommitted，仅由持有 pollPermit 的 goroutine 访问
 	delivered map[types.PartitionInfo]deliveredState
 	// 上次拉取到新消息以来，等待前用于重试的累计时间，访问约束同上。
 	// 没有 Coordinator 在编号时重试总是扑空，累计达到 maxNotifiedFetchRetry 后改为每 unnumberedRecheck 检查一次
@@ -123,12 +124,22 @@ type lockedProgress struct {
 	retryAt time.Time
 }
 
-// deliveredState 记录分区的投递情况
+// deliveredState 记录分区最近一次投递的情况
 type deliveredState struct {
-	maxSeq int64         // 已投递的最大 seq
-	last   *delivery     // 最近一次投递
-	at     time.Time     // 最近一次投递的时间
-	clock  time.Duration // 最近一次投递时的 pollClock，见 redeliverIn
+	maxSeq int64 // 其中最大的 seq
+	last   *delivery
+	at     time.Time
+	clock  time.Duration // 投递时的 pollClock，见 redeliverIn
+	// 更早的一次投递，其中有消息之后没有再投递过，即 maxSeq 更大：一次拉取的总量有限，重新投递的可能比原来的少
+	prev *deliveredState
+}
+
+// end 返回投递过的最大 seq
+func (s deliveredState) end() int64 {
+	for s.prev != nil {
+		s = *s.prev
+	}
+	return s.maxSeq
 }
 
 // next 返回分区 p 的下一次投递
@@ -138,7 +149,7 @@ func (s deliveredState) next(snap PollSnapshotResult, p types.PartitionInfo) *de
 	if last == nil || last.voidAt.Load() != 0 { // 后者已报过错，使用方已放弃那些消息
 		return d
 	}
-	if max(snap.Written[p], last.base) < min(s.maxSeq, base) {
+	if max(snap.Written[p], last.base) < min(s.end(), base) {
 		d.after = last.abandoned
 	} else if base <= last.base { // 从同一位置重新投递，或进度已随故障切换变小：使用方仍可能攒着那些消息
 		d.after = last.after
@@ -156,6 +167,7 @@ type delivery struct {
 	voidAt atomic.Int64 // 从哪个 epoch 起不能再提交，0 表示没有，见 reject。只在主循环中写入
 	held   atomic.Bool  // 作废后仍等满 timeout 才重新投递，见 reject。只在主循环中写入
 	done   int64        // 起点之后、到此为止的进度是由它写入的，只在主循环中访问
+	doneIn history      // 得知 done 时的 ConsumerActor.history，访问约束同上
 
 	// 使用方是否已因提交被拒绝而放弃其中的消息。只在主循环中写入，单元测试中手工构造的为 nil
 	abandoned *atomic.Bool
@@ -169,9 +181,15 @@ type delivery struct {
 
 	// 以下只在主循环中访问
 	txs       map[int64]*sql.Tx // 在使用方的事务中提交过的位置，及最近一次所在的事务，见 retry
-	submitted int64             // 其中最大的，无论成败，见 ConsumerActor.late
+	submitted int64             // 其中最大的，无论成败，见 mayCover
 	outside   int64             // 在事务之外提交到的位置，自动提交模式下为确认到的位置
 }
+
+// written 是否已知进度曾由它写入到 seq 或其后，h 为当前的 ConsumerActor.history
+func (d *delivery) written(seq int64, h history) bool { return seq <= d.done && d.doneIn == h }
+
+// mayCover 进度是否可能已由它写入到 seq 之后：提交过其后的位置，无论是否得知结果
+func (d *delivery) mayCover(seq int64) bool { return seq < max(d.submitted, d.outside) }
 
 // rejectedTx 代替被拒绝的提交所在的事务，使之后同一位置的提交都视为重试，即使仍在那个事务中
 var rejectedTx = new(sql.Tx)
@@ -230,7 +248,9 @@ type position struct {
 	known  int64       // 已知写入数据库的位置，在写入前填入
 	floor  int64       // 见 delivery.floor
 	retry  bool        // 见 delivery.retry
-	late   error       // 进度没有到 floor 时应返回的错误，见 ConsumerActor.late
+	// 已知进度曾由 from 写入到 seq 之后，见 delivery.written
+	written bool
+	late    error // 进度没有到 floor 时应返回的错误，见 ConsumerActor.late
 }
 
 // max 合并同一分区的两个位置
@@ -239,6 +259,9 @@ func (p position) max(other position) position {
 		p, other = other, p
 	}
 	p.others = slices.Clone(p.others)
+	if other.written { // 只要求进度不小于它，已体现在 floor 中
+		other.from = nil
+	}
 	for _, d := range other.deliveries() {
 		if d != nil && d != p.from && !slices.Contains(p.others, d) {
 			p.others = append(p.others, d)
@@ -278,7 +301,7 @@ func (p position) offset() consumerprogress.Offset {
 		return consumerprogress.Delivery{ID: d.id, Base: d.base}
 	}
 	return consumerprogress.Offset{
-		Seq: p.seq, Known: p.known, Floor: p.floor, Retry: p.retry, Delivery: ref(p.from),
+		Seq: p.seq, Known: p.known, Floor: p.floor, Retry: p.retry, Written: p.written, Delivery: ref(p.from),
 		Others: lo.Map(p.others, func(d *delivery, _ int) consumerprogress.Delivery { return ref(d) }),
 	}
 }
@@ -384,6 +407,8 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 		writtenSeqs:     make(map[types.PartitionInfo]int64),
 		lockedProgress:  make(map[types.PartitionInfo]lockedProgress),
 		unconfirmed:     make(map[types.PartitionInfo]unconfirmed),
+		writers:         make(map[types.PartitionInfo]*delivery),
+		rewinds:         make(map[types.PartitionInfo]int),
 		topics:          config.Topics,
 		clock:           NewRealClock(),
 		stopCh:          make(chan struct{}),
@@ -776,7 +801,7 @@ func (a *ConsumerActor) hold(offsets acked) {
 	}
 }
 
-// invalidate 使这些分区此前投递的消息不能再提交
+// invalidate 使这些分区此前投递的消息不能再提交。保留 a.unconfirmed：其中的事务可能尚未结束，之后才写入进度（见 credit）
 func (a *ConsumerActor) invalidate(partitions []types.PartitionInfo) {
 	if len(partitions) == 0 {
 		return
@@ -784,7 +809,6 @@ func (a *ConsumerActor) invalidate(partitions []types.PartitionInfo) {
 	a.epoch++
 	for _, p := range partitions {
 		a.validEpoch[p] = a.epoch
-		delete(a.unconfirmed, p)
 	}
 }
 
@@ -796,8 +820,7 @@ func (a *ConsumerActor) outdated(p types.PartitionInfo, d *delivery) bool {
 // late 返回要在使用方的事务中提交的位置中，投递已作废或分区已移走的，及不能提交时的错误。
 //
 // 同一次投递的消息由多个 goroutine 并行处理时，较晚的可能已先提交：进度已由这次投递越过较早的消息，它们不会再投递，
-// 因此必须接受，否则业务随事务回滚，消息就永久丢失。提交过较晚的、却不知是否成功的，由数据库判断。
-// 有位置不属于这种情况时返回 err
+// 因此必须接受，否则业务随事务回滚，消息就永久丢失。只要提交过较晚的，就由数据库判断。有位置不属于这种情况时返回 err
 func (a *ConsumerActor) late(requested acked) (late map[ackedKey]error, err error) {
 	late = make(map[ackedKey]error)
 	for k, seq := range requested {
@@ -809,8 +832,7 @@ func (a *ConsumerActor) late(requested acked) (late map[ackedKey]error, err erro
 			reason = errOutdated
 		}
 		late[k] = reason
-		// 进度可能已随故障切换丢失的，此前写入过也不算数
-		if k.delivery == nil || k.epoch <= a.lostEpoch || seq > k.done && seq >= k.submitted {
+		if k.delivery == nil || !k.written(seq, a.history(k.PartitionInfo)) && !k.mayCover(seq) {
 			if err == nil || reason == errPartitionRevoked {
 				err = reason
 			}
@@ -823,8 +845,8 @@ func (a *ConsumerActor) late(requested acked) (late map[ackedKey]error, err erro
 func (a *ConsumerActor) credit(c *consumerprogress.Progress) {
 	p := c.PartitionInfo()
 	u := a.unconfirmed[p]
-	for _, d := range u.from {
-		if d.id == c.LastDelivery {
+	for _, d := range append(slices.Clone(u.from), a.writers[p]) { // 此前得知的可能已作废，见 history
+		if d != nil && d.id == c.LastDelivery {
 			a.wrote(p, d, c.LastConsumedSeq)
 		}
 	}
@@ -833,12 +855,27 @@ func (a *ConsumerActor) credit(c *consumerprogress.Progress) {
 	}
 }
 
+// history 标识分区的进度只增不减的一段时期。数据库实例变化或进度变小之后，此前写入的可能已丢失，不能再据此接受提交
+type history struct {
+	serverID string
+	rewinds  int
+}
+
+func (a *ConsumerActor) history(p types.PartitionInfo) history {
+	return history{serverID: a.serverID, rewinds: a.rewinds[p]}
+}
+
 // wrote 登记本消费者已将进度写入到 seq，d 为其中的投递，可为 nil
 func (a *ConsumerActor) wrote(p types.PartitionInfo, d *delivery, seq int64) {
 	a.writtenSeqs[p] = max(a.writtenSeqs[p], seq)
-	if d != nil {
-		d.done = max(d.done, seq)
+	if d == nil {
+		return
 	}
+	if h := a.history(p); d.doneIn != h {
+		d.done, d.doneIn = 0, h
+	}
+	d.done = max(d.done, seq)
+	a.writers[p] = d
 }
 
 // valid 返回可以提交的位置，其余的略去
@@ -912,16 +949,16 @@ func (a *ConsumerActor) pollSnapshot(ctx context.Context, redeliverAfter time.Du
 	}
 	redeliver, inTx := make(map[types.PartitionInfo]bool), make(map[types.PartitionInfo]bool)
 	for _, p := range snap.Assignment {
-		if at, ok := a.uncommitted(snap, p); !ok {
+		if d, ok := a.uncommitted(snap, p); !ok {
 			continue
 		} else if snap.Unconfirmed[p].open() {
 			inTx[p] = true
-			if now := time.Now(); now.Sub(at) > openTxWarnAfter && now.Sub(a.openTxWarnedAt) > openTxWarnAfter {
+			if now := time.Now(); now.Sub(d.at) > openTxWarnAfter && now.Sub(a.openTxWarnedAt) > openTxWarnAfter {
 				a.openTxWarnedAt = now
 				a.logger().Warn("提交过消费进度的业务事务一直没有结束，在此之前不再投递该分区的消息：请确认每个事务都会提交或回滚",
-					"consumer-id", a.id, "topic", p.Topic, "partition", p.Partition, "since", at)
+					"consumer-id", a.id, "topic", p.Topic, "partition", p.Partition, "since", d.at)
 			}
-		} else if time.Since(at) >= redeliverAfter {
+		} else if time.Since(d.at) >= redeliverAfter {
 			redeliver[p] = true
 		}
 	}
@@ -1136,31 +1173,37 @@ func (a *ConsumerActor) currentProgressCh() <-chan struct{} {
 	return a.progressCh
 }
 
-// deliveredTo 返回分区的投递情况，此前投递的已不能提交时 ok 为 false。
+// uncommitted 返回消费位置之后的第一条消息最近是在哪次投递的；没有投递过，或那次投递已不能提交时 ok 为 false。
 //
-// 须按分区判断，不能在重新均衡后全部作废：保留的分区可能有消息正在另一个 goroutine 中处理，立即重投会使它们处理两次
-func (a *ConsumerActor) deliveredTo(snap PollSnapshotResult, p types.PartitionInfo) (d deliveredState, ok bool) {
-	if d, ok = a.delivered[p]; !ok || d.last.epoch < snap.ValidEpoch[p] {
+// 须按分区判断，不能在重新均衡后全部作废：保留的分区可能有消息正在另一个 goroutine 中处理，立即重投会使它们处理两次。
+// 不能只看最近一次投递：重新投递的较少时，提交它们之后，其余的早已等满 timeout，若重新计时，每等满一次 timeout 才前进一小批
+func (a *ConsumerActor) uncommitted(snap PollSnapshotResult, p types.PartitionInfo) (d deliveredState, ok bool) {
+	if d, ok = a.delivered[p]; !ok {
 		return deliveredState{}, false
 	}
-	voidAt := d.last.voidAt.Load()
-	if voidAt != 0 && voidAt <= snap.Epoch && !d.last.held.Load() { // 快照之后才作废的，留待下次快照，以便先读取进度
-		return deliveredState{}, false
+	for d.maxSeq <= snap.Offsets[p] {
+		if d.prev == nil {
+			return deliveredState{}, false
+		}
+		d = *d.prev
 	}
-	return d, true
+	return d, pending(snap, p, d.last)
 }
 
-// uncommitted 分区是否有已投递但未提交的消息，at 为最近一次投递的时间
-func (a *ConsumerActor) uncommitted(snap PollSnapshotResult, p types.PartitionInfo) (at time.Time, ok bool) {
-	d, ok := a.deliveredTo(snap, p)
-	return d.at, ok && d.maxSeq > snap.Offsets[p]
+// pending 投递 d 是否仍可以提交，或须等满 timeout 才重新投递
+func pending(snap PollSnapshotResult, p types.PartitionInfo, d *delivery) bool {
+	if d.epoch < snap.ValidEpoch[p] {
+		return false
+	}
+	voidAt := d.voidAt.Load()
+	return voidAt == 0 || voidAt > snap.Epoch || d.held.Load() // 快照之后才作废的，留待下次快照，以便先读取进度
 }
 
 // awaitingTx 是否有分区只等使用方的事务结束：事务尚未结束，或已投递的消息全部在事务中提交
 func (a *ConsumerActor) awaitingTx(snap PollSnapshotResult) bool {
 	return len(snap.InTx) > 0 || lo.SomeBy(snap.Assignment, func(p types.PartitionInfo) bool {
-		_, ok := a.uncommitted(snap, p)
-		return ok && snap.Unconfirmed[p].seq >= a.delivered[p].maxSeq
+		d, ok := a.uncommitted(snap, p)
+		return ok && snap.Unconfirmed[p].seq >= d.maxSeq
 	})
 }
 
@@ -1170,8 +1213,8 @@ func (a *ConsumerActor) awaitingTx(snap PollSnapshotResult) bool {
 // 否则下一次 Poll 会赶在提交之前立即重投整批
 func (a *ConsumerActor) redeliverIn(snap PollSnapshotResult, timeout time.Duration) (left time.Duration, ok bool) {
 	for _, p := range snap.Assignment {
-		if _, uncommitted := a.uncommitted(snap, p); uncommitted && !snap.InTx[p] {
-			l := timeout - (a.pollClock() - a.delivered[p].clock)
+		if d, uncommitted := a.uncommitted(snap, p); uncommitted && !snap.InTx[p] {
+			l := timeout - (a.pollClock() - d.clock)
 			if !snap.Redeliver[p] { // 刚好在快照之后等满的，由下次快照先读取进度
 				l = max(l, 10*time.Millisecond)
 			}
@@ -1191,10 +1234,21 @@ func (a *ConsumerActor) pollClock() time.Duration {
 // recordDelivery 记录即将返回给使用方的消息
 func (a *ConsumerActor) recordDelivery(snap PollSnapshotResult, messages []ConsumerMessage) {
 	now, clock := time.Now(), a.pollClock()
+	last := make(map[types.PartitionInfo]ConsumerMessage)
 	for _, m := range messages {
-		p := m.PartitionInfo()
-		d, _ := a.deliveredTo(snap, p)
-		a.delivered[p] = deliveredState{maxSeq: max(m.Seq, d.maxSeq), last: m.delivery, at: now, clock: clock}
+		if p := m.PartitionInfo(); m.Seq > last[p].Seq {
+			last[p] = m
+		}
+	}
+	for p, m := range last {
+		s := deliveredState{maxSeq: m.Seq, last: m.delivery, at: now, clock: clock}
+		if d, ok := a.delivered[p]; ok {
+			s.prev = &d
+		}
+		for s.prev != nil && (s.prev.maxSeq <= s.maxSeq || !pending(snap, p, s.prev.last)) {
+			s.prev = s.prev.prev
+		}
+		a.delivered[p] = s
 	}
 }
 
@@ -1240,15 +1294,15 @@ func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResu
 	if len(allMessages) == 0 { // 未提交的消息已被删除，重新计时，避免反复拉取
 		for _, r := range requests {
 			p := types.PartitionInfo{Topic: r.Topic, Partition: r.Partition}
-			if d, ok := a.delivered[p]; ok {
-				d.clock = a.pollClock()
+			if d, ok := a.uncommitted(snap, p); ok {
+				d.clock, d.prev = a.pollClock(), nil
 				a.delivered[p] = d
 			}
 		}
 	}
 	for _, m := range allMessages {
-		d, ok := a.deliveredTo(snap, types.PartitionInfo{Topic: m.Topic, Partition: m.Partition})
-		fresh = fresh || !ok || m.Seq > d.maxSeq
+		d, ok := a.uncommitted(snap, types.PartitionInfo{Topic: m.Topic, Partition: m.Partition})
+		fresh = fresh || !ok || m.Seq > d.end()
 	}
 	if fresh {
 		a.retried = 0
@@ -1398,8 +1452,16 @@ const expectWatch = 20 * time.Second
 // uncommittedWatch 收到事务中的消息的通知后，检查其是否已提交的时长。更晚提交的消息每 idleRecheck 检查一次
 const uncommittedWatch = 5 * time.Second
 
-// notReadyDelay 尚未就绪时，Poll 返回 ErrRebalanceInProgress 之前的最长等待时间
-const notReadyDelay = 100 * time.Millisecond
+// pauseBeforeError 在 Poll 返回错误之前稍等，否则使用方的 Poll 循环会空转。start 与 timeout 为 Poll 的开始时间与参数
+func (a *ConsumerActor) pauseBeforeError(ctx context.Context, start time.Time, timeout time.Duration) {
+	select {
+	case <-time.After(time.Until(start.Add(min(timeout, pollErrorDelay)))):
+	case <-ctx.Done():
+	}
+}
+
+// pollErrorDelay 见 pauseBeforeError
+const pollErrorDelay = 100 * time.Millisecond
 
 // waitForNotification 等待通知、超时、rebalance 广播，或 settled 返回 true。
 // settled 在消费位置前进时调用，可为 nil。
@@ -1564,21 +1626,25 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 		record(registered)
 	}
 
-	for _, c := range progress {
-		a.credit(c)
+	oldServerID := a.serverID
+	if serverID != "" {
+		a.serverID = serverID
 	}
 	for p, seq := range offsets { // 已被改小或随故障切换丢失，包括整行丢失而重新登记的
 		if a.writtenSeqs[p] > seq {
 			a.writtenSeqs[p] = seq
+			a.rewinds[p]++
 		}
+	}
+	for _, c := range progress {
+		a.credit(c)
 	}
 	// 曾移走的分区，此前的投递中可能有提交因此被拒绝，不能再提交其后的消息
 	regained := utils.Subtract(newPartitions, a.assignment)
 	if lost {
 		a.logger().Warn("数据库实例已变化或消费进度已回退，可能刚发生故障切换并丢失了最近的事务，数据库中的进度之后的消息将重新投递",
-			"consumer-id", a.id, "group-id", a.config.GroupID, "old-server", a.serverID, "new-server", serverID)
+			"consumer-id", a.id, "group-id", a.config.GroupID, "old-server", oldServerID, "new-server", serverID)
 		regained = newPartitions
-		a.lostEpoch = a.epoch
 		a.ackDropped = a.ackDropped || len(a.offsetsToCommit) > 0
 		clear(a.offsetsToCommit)
 	}
@@ -1590,10 +1656,6 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 		delete(a.offsetsToCommit, p)
 		delete(a.consumedSeqs, p)
 		// 保留 a.unconfirmed：再次分到时，据此判断其间的进度是否由本消费者写入（见 credit）
-	}
-
-	if serverID != "" {
-		a.serverID = serverID
 	}
 
 	// 更新各分区的消费位置
@@ -1843,13 +1905,13 @@ func (a *ConsumerActor) handlePrepareCommit(c PrepareCommitCmd) PendingCommit {
 				if !a.acceptOffset(k.PartitionInfo, seq) {
 					continue
 				}
-			} else if seq <= k.done {
-				// 同一次投递中较晚处理完的较早的消息：进度已由它自己写入，不会再投递，必须成功。
-				// 除此之外，即使不大于消费位置也要由数据库判断：可能已由其他投递处理过
-				continue
-			} else if err := late[k]; err != nil {
-				pos.floor, pos.late = seq, err
-			} else {
+			} else if a.config.EnableAutoCommit && late[k] == nil && seq <= k.outside {
+				continue // 其后的已确认，不会再投递，进度由自动提交写入
+			} else if pos.written = k.written(seq, a.history(k.PartitionInfo)); pos.written || late[k] != nil {
+				// 同一次投递中较晚处理完的较早的消息：进度已由它自己越过，不会再投递，必须成功。
+				// 仍须由数据库核对进度确实不小于它：可能已随故障切换丢失，或已用 SQL 改小，而本实例尚未得知
+				pos.floor, pos.late = seq, late[k]
+			} else { // 即使不大于消费位置也要由数据库判断：可能已由其他投递处理过
 				k.submitted = max(k.submitted, seq)
 			}
 			offsets[k.PartitionInfo] = offsets[k.PartitionInfo].max(pos)
@@ -1861,6 +1923,9 @@ func (a *ConsumerActor) handlePrepareCommit(c PrepareCommitCmd) PendingCommit {
 		a.dropCommitted(offsets)
 	}
 	for p, pos := range offsets {
+		if pos.written {
+			continue
+		}
 		if requested != nil || !a.config.EnableAutoCommit { // 自动提交模式下，CommitSync 总是包括此前在事务中提交过的
 			pos.retry = pos.from.retry(pos.seq, c.Tx)
 			offsets[p] = pos
@@ -1936,7 +2001,7 @@ func (a *ConsumerActor) acceptOffset(partition types.PartitionInfo, seq int64) b
 // 事务之外的 CommitMessages 则按约定忽略并返回 nil，与之后在事务中处理的消息无关
 func (a *ConsumerActor) handleUpdateOffsets(offsets acked, acknowledged bool) struct{} {
 	for k, seq := range offsets {
-		if acknowledged && k.delivery != nil && seq > k.done && (a.outdated(k.PartitionInfo, k.delivery) || !slices.Contains(a.assignment, k.PartitionInfo) || seq <= a.consumedSeqs[k.PartitionInfo]) {
+		if acknowledged && k.delivery != nil && !k.written(seq, a.history(k.PartitionInfo)) && (a.outdated(k.PartitionInfo, k.delivery) || !slices.Contains(a.assignment, k.PartitionInfo) || seq <= a.consumedSeqs[k.PartitionInfo]) {
 			a.ackDropped = true
 		}
 	}
@@ -1990,6 +2055,11 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 
 	a.pollStart = time.Now()
 	defer func() { a.polled += time.Since(a.pollStart) }()
+	defer func() { // 无法连接数据库时会立即失败
+		if errors.As(err, new(*ErrFailedFetchMessage)) {
+			a.pauseBeforeError(pollCtx, a.pollStart, timeout)
+		}
+	}()
 	deadline := a.pollStart.Add(timeout)
 	if a.customWaiter && a.notifier == nil {
 		// 只在等待结束后拉取，不检查有没有新消息。若 ctx 的期限不大于 timeout，需跨多次 Poll 累计，否则永远不会拉取
@@ -2030,13 +2100,8 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 			if !first || !errors.As(err, new(*ErrRebalanceInProgress)) {
 				return nil, err
 			}
-			// 稍等再报错，否则使用方的 Poll 循环会空转
-			select {
-			case <-time.After(min(max(0, time.Until(a.pollStart.Add(timeout))), notReadyDelay)):
-				return nil, err
-			case <-pollCtx.Done():
-				return nil, pollCtx.Err()
-			}
+			a.pauseBeforeError(pollCtx, a.pollStart, timeout)
+			return nil, cmp.Or(pollCtx.Err(), err)
 		}
 		if first {
 			generation = snap.GenerationID

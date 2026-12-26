@@ -171,7 +171,7 @@ func (c *Consumer) PollLoop(ctx context.Context, timeout time.Duration, onMessag
 //   - 分区有已投递未提交的消息时，新到达的消息不会使 Poll 提前返回，要等提交后，或自上次投递起累计等满 timeout
 //
 // 会返回的错误:
-// - ErrFailedFetchMessage（包括内部数据库查询超时；应优先使用 errors.As 分类）
+// - ErrFailedFetchMessage（包括内部数据库查询超时；应优先使用 errors.As 分类），继续调用 Poll 即可，使用方可自行延长重试的间隔
 // - ErrRebalanceInProgress：尚未分到分区或正在重新均衡，每次启动后都会出现，继续调用 Poll 即可，不要重建消费者
 // - context.DeadlineExceeded（调用方 context 到期，且未匹配 ErrFailedFetchMessage）
 // - context.Canceled（调用方取消或 Consumer 关闭，且未匹配 ErrFailedFetchMessage）
