@@ -3153,6 +3153,25 @@ func TestConsumerActor_InitialPositionRegisteredByOther(t *testing.T) {
 	assert.EqualValues(t, 100, snap.Offsets[partition])
 }
 
+// 分区移走后逐条确认一批消息时，每个分区只提示一次；重新均衡后再次发生的仍须提示。
+func TestConsumerActor_RevokedAckWarnedOnce(t *testing.T) {
+	logs := new(syncBuffer)
+	logger.SetLogger(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer logger.SetLogger(nil)
+	actor := NewConsumerActor(ConsumerConfig{GroupID: "g"})
+	ack := func() {
+		for seq := range int64(100) {
+			actor.handleUpdateOffsets(acked{{types.PartitionInfo{Topic: "t"}, nil}: seq + 1}, true)
+		}
+	}
+	ack()
+	ack()
+	require.Equal(t, 1, strings.Count(logs.String(), "忽略未分配分区的消息确认"))
+	actor.generationID++
+	ack()
+	require.Equal(t, 2, strings.Count(logs.String(), "忽略未分配分区的消息确认"))
+}
+
 // 忘记启动协调器或忘记订阅时，消费者一直收不到消息，须有提示。
 func TestConsumer_WarnWhenIdle(t *testing.T) {
 	logs := new(syncBuffer)

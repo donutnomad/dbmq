@@ -1,10 +1,16 @@
 // dbmq-migrate 执行“按消息 ID 消费 → 按 seq 消费”的停机迁移与回滚。
 //
 //	export DBMQ_MYSQL_DSN='user:pass@tcp(host:3306)/dbname'
-//	go run ./cmd/dbmq-migrate up      # 迁移
-//	go run ./cmd/dbmq-migrate down    # 回滚
+//	go build -o dbmq-migrate ./cmd/dbmq-migrate
+//	./dbmq-migrate up      # 迁移
+//	./dbmq-migrate down    # 回滚
 //
 // 执行前必须停止所有生产者、消费者和协调器，并备份数据库。
+//
+//   - 也可以用 go run 执行，但向 go 进程发送 SIGTERM 只会结束它自己，迁移仍会继续
+//   - 大表耗时较长，应在 tmux 中或用 nohup 执行：终端断开时会中断，重新执行即可
+//   - v0.2.8 及更早版本的协调器没有使用锁表，漏停时无法发现，须人工确认
+//   - 服务账号按表授权的，迁移之后才能为它授予新表的权限：表不存在时 GRANT 会报错
 package main
 
 import (
@@ -28,11 +34,16 @@ const envDSN = "DBMQ_MYSQL_DSN"
 func main() {
 	force := flag.Bool("force", false, "跳过在线消费者与协调器检查")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "用法: %s=<dsn> dbmq-migrate [-force] up|down\n", envDSN)
+		fmt.Fprintf(os.Stderr, "用法: %s=<dsn> dbmq-migrate [-force] up|down\n  up\t迁移到新版的表结构\n  down\t回滚到旧版的表结构\n", envDSN)
 		flag.PrintDefaults()
 	}
 	flag.Parse()
 
+	if flag.NArg() != 1 { // 选项写在操作之后时不会被解析，忽略的话 up --help 会直接开始迁移
+		flag.Usage()
+		fmt.Fprintln(os.Stderr, "失败: 须指定一个操作，选项写在操作之前")
+		os.Exit(2)
+	}
 	if err := run(flag.Arg(0), *force); err != nil {
 		fmt.Fprintln(os.Stderr, "失败:", err)
 		os.Exit(1)
@@ -59,7 +70,11 @@ func run(action string, force bool) error {
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) { // 用 nohup 启动的，终端断开后须继续执行
+		signals = append(signals, syscall.SIGHUP)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), signals...)
 	defer stop()
 
 	admin := dbmq.NewAdminClient(db)

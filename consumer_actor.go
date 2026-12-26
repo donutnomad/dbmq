@@ -49,6 +49,7 @@ type ConsumerActor struct {
 	consumedSeqs    map[types.PartitionInfo]int64
 	offsetsToCommit map[types.PartitionInfo]position
 	ackDropped      bool                          // 手动提交模式下，是否有确认因分区移走、投递作废等被忽略，见 handlePrepareCommit
+	revokedWarned   map[types.PartitionInfo]uint  // 上次提示忽略该分区的确认时的代际，见 acceptOffset
 	committedSeqs   map[types.PartitionInfo]int64 // 已知写入数据库的位置；自动提交模式下，consumedSeqs 在写入之前就已前进
 	writtenSeqs     map[types.PartitionInfo]int64 // 进度由本消费者写入到哪里，见 delivery.after
 	unconfirmed     map[types.PartitionInfo]unconfirmed
@@ -411,6 +412,7 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 		offsetsToCommit: make(map[types.PartitionInfo]position),
 		epoch:           1,
 		validEpoch:      make(map[types.PartitionInfo]int64),
+		revokedWarned:   make(map[types.PartitionInfo]uint),
 		delivered:       make(map[types.PartitionInfo]deliveredState),
 		committedSeqs:   make(map[types.PartitionInfo]int64),
 		writtenSeqs:     make(map[types.PartitionInfo]int64),
@@ -2019,7 +2021,10 @@ func (a *ConsumerActor) rejectAcknowledged() {
 func (a *ConsumerActor) acceptOffset(partition types.PartitionInfo, seq int64) bool {
 	// 分区已被撤销：新 owner 可能已提交更新的进度，迟到的确认不能再提交
 	if !slices.Contains(a.assignment, partition) {
-		a.logger().Warn("忽略未分配分区的消息确认", "topic", partition.Topic, "partition", partition.Partition, "consumer-id", a.id)
+		if warned, ok := a.revokedWarned[partition]; !ok || warned != a.generationID { // 逐条确认一批消息时只提示一次
+			a.revokedWarned[partition] = a.generationID
+			a.logger().Warn("忽略未分配分区的消息确认", "topic", partition.Topic, "partition", partition.Partition, "consumer-id", a.id)
+		}
 		return false
 	}
 	// 乱序确认：更大的 seq 已提交，不能回退
@@ -2258,7 +2263,7 @@ func (a *ConsumerActor) SubscribeTopics(topics ...string) {
 	_, _ = sendCmd(a, cmd, cmd.ResultChan())
 }
 
-// Close 优雅关闭消费者，停止所有循环并最后提交一次偏移量
+// Close 优雅关闭消费者，见 Consumer.Close
 // 此方法是幂等的，多次调用是安全的
 func (a *ConsumerActor) Close() {
 	a.shutdown()

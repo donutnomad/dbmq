@@ -64,7 +64,7 @@ var (
 )
 
 // WithLogEnabled 返回一个启用日志记录的 context
-// 当使用此 context 调用 Send/SendBatch 或消费消息时，会记录详细的调试日志
+// 当使用此 context 调用 Send/SendBatch 时，会记录每条消息的调试日志；对消费不起作用
 func WithLogEnabled(ctx context.Context) context.Context {
 	return context.WithValue(ctx, contextKeyLogEnabled, true)
 }

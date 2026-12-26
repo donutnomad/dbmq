@@ -123,7 +123,8 @@ func (c *Consumer) SubscribeTopics(topics ...string) {
 	c.actor.SubscribeTopics(slices.Clone(topics)...) // 调用方可能复用传入的切片
 }
 
-// Close 优雅关闭消费者，停止所有循环并最后提交一次偏移量。
+// Close 优雅关闭消费者，停止所有循环。自动提交模式下最后提交一次已 Acknowledge 的位置；
+// 手动提交模式下不提交，已 Acknowledge 而没有调用 CommitSync 的消息会重新投递。
 // Close 会等待已开始的 PollLoop onMessage 回调完成。
 // 等待期间仍持有原有的分区，以免剩余的消息被两个消费者同时处理；因此回调不能永不返回，否则这些分区在进程退出前不会被其他消费者接管。
 // onMessage 应取消 PollLoop context，由调用 PollLoop 的外层 goroutine 执行 Close。
