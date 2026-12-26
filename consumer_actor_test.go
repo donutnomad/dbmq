@@ -3332,6 +3332,31 @@ func TestConsumerActor_ShrunkRedelivery(t *testing.T) {
 	require.Nil(t, uncommitted(9))
 }
 
+// 是否曾由自己写入过，由数据库取得行锁之后再判断：等待期间才得知的也算，重试已生效的同一批、进度其后又丢失的则不算
+func TestPosition_WrittenWhileWaiting(t *testing.T) {
+	p := types.PartitionInfo{Topic: "t"}
+	actor := NewConsumerActor(ConsumerConfig{GroupID: "g"})
+	d := &delivery{id: 1}
+	early, retried := position{seq: 5, from: d}.offset(), position{seq: 5, from: d, retry: true}.offset()
+	next := &consumerprogress.Progress{LastConsumedSeq: 20, LastDelivery: 2}
+	check := func(wantEarly, wantRetried bool) {
+		t.Helper()
+		require.Equal(t, wantEarly, early.Covered(next, true))
+		require.Equal(t, wantRetried, retried.Covered(next, true))
+		require.False(t, early.Covered(next, false), "已在另一个实例上")
+	}
+	check(false, false)
+	actor.wrote(p, d, 5)
+	check(true, false)
+	actor.wrote(p, d, 10)
+	check(true, true)
+	actor.endHistory(p)
+	check(false, false)
+	actor.wrote(p, d, 5)
+	check(true, false)
+	require.False(t, position{seq: 5}.offset().Covered(next, true), "重新构造的消息")
+}
+
 // 尚未提交的消息已由其他消费者处理时，其后的投递须报错一次；由本消费者自己写入的进度不算，也不得接连报错
 func TestDelivery_Overtaken(t *testing.T) {
 	p := types.PartitionInfo{Topic: "t"}

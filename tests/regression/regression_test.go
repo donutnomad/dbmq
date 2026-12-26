@@ -690,3 +690,47 @@ func TestPoll_NoSpinWithoutNotification(t *testing.T) {
 		})
 	}
 }
+
+// 重新投递的一批受单次 8MB 上限所限，比原来的少。Poll 等待期间提交了它们，其余的早已等满 timeout，应立即重新投递
+func TestPoll_OverdueTail(t *testing.T) {
+	t.Parallel()
+	const timeout = 4 * time.Second
+	db := newDB(t)
+	createTopic(t, db, "t0", 1, nil)
+	createTopic(t, db, "t1", 1, nil)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g"}, "t0", "t1")
+	waitReady(t, c)
+	p := newProducer(t, db)
+	body := []byte(`"` + strings.Repeat("x", 1<<20) + `"`)
+	for _, topic := range []string{"t0", "t1"} { // 先后各投递一次，都没有提交
+		for range 7 {
+			_, err := p.Send(bg, dbmq.ProducerMessage{Topic: topic, Value: body})
+			require.NoError(t, err)
+		}
+		waitNumbered(t, db)
+		ms, err := c.Poll(bg, timeout)
+		require.NoError(t, err)
+		require.Len(t, ms, 7)
+	}
+	ctx, cancel := context.WithTimeout(bg, timeout+500*time.Millisecond)
+	defer cancel()
+	_, err := c.Poll(ctx, time.Minute)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	ms, err := c.Poll(bg, timeout)
+	require.NoError(t, err)
+	require.Less(t, len(ms), 14)
+
+	committed := make(chan time.Time, 1)
+	go func() {
+		time.Sleep(500 * time.Millisecond) // 处理
+		if err := c.CommitMessages(bg, ms...); err != nil {
+			t.Error(err)
+		}
+		committed <- time.Now()
+	}()
+	rest, err := c.Poll(bg, timeout)
+	require.NoError(t, err)
+	require.Len(t, rest, 14-len(ms))
+	require.Less(t, time.Since(<-committed), time.Second)
+}

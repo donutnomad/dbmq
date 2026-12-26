@@ -202,7 +202,7 @@ func (r *mysqlRepo) commit(ctx context.Context, groupID string, generationID uin
 		// 是否由其他投递处理过、上一个事务是否已提交，写入之后就无从区分；也不能由影响的行数推断，内容没有改变的行不计入。
 		// 因此须先锁住并读取。锁住全部分区，使加锁的顺序与写入时一致，否则可能死锁
 		if wait && lo.SomeBy(chunk, func(p types.PartitionInfo) bool {
-			return offsets[p].Retry || offsets[p].Written || len(offsets[p].Others) > 0
+			return offsets[p].Retry || len(offsets[p].Others) > 0
 		}) {
 			covered, err := check(chunk, true)
 			if err != nil {

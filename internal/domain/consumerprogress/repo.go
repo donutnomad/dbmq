@@ -21,10 +21,15 @@ type Offset struct {
 	Known    int64      // 已知写入过的位置，数据库中的小于它说明已经回退；-1 表示未知
 	Floor    int64      // 此前在事务中提交过的位置，数据库中的小于它说明该事务已回滚；0 表示没有。只在 wait 为 true 时检查
 	Retry    bool       // 此前在另一个事务中提交过同一位置：数据库中的恰为 Seq 且由这次投递写入时，说明那个事务已提交。只在 wait 为 true 时检查
-	Written  bool       // 已知在同一个数据库实例上，进度曾由这次投递写入到 Seq 或其后，之后可能又由其他投递推进。只在 wait 为 true 时检查
 	Delivery            // Seq 所属的投递
 	Others   []Delivery // 一起提交的同分区的其他投递，只在 wait 为 true 时检查
+
+	// 是否已知在同一个数据库实例上，进度曾由这次投递写入到 Seq 或其后，之后可能又由其他投递推进；nil 表示没有。只在 wait 为 true 时检查。
+	// 等待行锁期间可能刚刚得知，因此须在取得锁、读取进度之后调用，可在任意 goroutine 中调用
+	Written func() bool
 }
+
+func (o Offset) written() bool { return o.Written != nil && o.Written() }
 
 // Delivery 见 Offset
 type Delivery struct {
@@ -50,7 +55,7 @@ func (o Offset) Handled(p *Progress) bool {
 // Covered 由进度 p 判断，要提交的消息是否已由这次投递自己越过：其中较晚的一批先提交了。它们不会再投递，提交必须成功，不需要写入。
 // sameServer 表示 p 与 Written 来自同一个数据库实例：故障切换会丢失最近的事务，此时只能以 p 的标识为准
 func (o Offset) Covered(p *Progress, sameServer bool) bool {
-	return p.LastConsumedSeq >= o.Seq && (o.ID != 0 && p.LastDelivery == o.ID || sameServer && o.Written) &&
+	return p.LastConsumedSeq >= o.Seq && (o.ID != 0 && p.LastDelivery == o.ID || sameServer && o.written()) &&
 		!slices.ContainsFunc(o.Others, func(d Delivery) bool { return !d.Untouched(p) })
 }
 

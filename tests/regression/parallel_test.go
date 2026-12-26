@@ -166,28 +166,41 @@ func TestCommit_InUserTransactionOutOfOrderOpen(t *testing.T) {
 	}
 }
 
-// 代际增加而分区没有移走，如有成员启动或停止。较早的取得代际之后、写入之前（如等待行锁），较晚的已用新的代际提交，仍须成功
+// hold 在业务事务中提交 ms，停在写入进度之前（如等待行锁）。resume 使它继续并结束事务，返回提交的结果
+func (s *parallel) hold(ms ...dbmq.ConsumerMessage) (resume func() error) {
+	s.t.Helper()
+	raw, err := s.db.Config.ConnPool.(primaryPool).ConnPool.(*sql.DB).BeginTx(bg, nil)
+	require.NoError(s.t, err)
+	s.t.Cleanup(func() { _ = raw.Rollback() })
+	held := &heldTx{primaryPool: primaryPool{raw, s.p.id}, reached: make(chan struct{}), resume: make(chan struct{})}
+	tx, err := gorm.Open(mysql.New(mysql.Config{Conn: held, SkipInitializeWithVersion: true}),
+		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent), SkipDefaultTransaction: true})
+	require.NoError(s.t, err)
+	result := make(chan error, 1)
+	go func() {
+		if err := s.biz.record(tx, ms...); err != nil {
+			result <- err
+			return
+		}
+		result <- s.c.CommitMessages(context.WithValue(bg, txKey{}, tx), ms...)
+	}()
+	<-held.reached
+	return func() error {
+		close(held.resume)
+		if err := <-result; err != nil {
+			_ = raw.Rollback()
+			return err
+		}
+		return raw.Commit()
+	}
+}
+
+// 代际增加而分区没有移走，如有成员启动或停止。较早的取得代际之后、写入之前，较晚的已用新的代际提交，仍须成功
 func TestCommit_InUserTransactionGenerationIncreased(t *testing.T) {
 	t.Parallel()
 	s := newParallel(t, 300*time.Millisecond)
 	createTopic(t, s.db, "other", 1, nil)
-	raw, err := s.db.Config.ConnPool.(primaryPool).ConnPool.(*sql.DB).BeginTx(bg, nil)
-	require.NoError(t, err)
-	defer raw.Rollback()
-	slow := &heldTx{primaryPool: primaryPool{raw, s.p.id}, reached: make(chan struct{}), resume: make(chan struct{})}
-	tx, err := gorm.Open(mysql.New(mysql.Config{Conn: slow, SkipInitializeWithVersion: true}),
-		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent), SkipDefaultTransaction: true})
-	require.NoError(t, err)
-	first := make(chan error, 1)
-	go func() {
-		if err := s.biz.record(tx, s.ms[:5]...); err != nil {
-			first <- err
-			return
-		}
-		first <- s.c.CommitMessages(context.WithValue(bg, txKey{}, tx), s.ms[:5]...)
-	}()
-	<-slow.reached
-
+	resume := s.hold(s.ms[:5]...)
 	generation := func() (g uint) {
 		require.NoError(t, s.db.Raw("SELECT generation_id FROM mq_consumer_heartbeats WHERE consumer_id = 'c'").Scan(&g).Error)
 		return g
@@ -197,10 +210,22 @@ func TestCommit_InUserTransactionGenerationIncreased(t *testing.T) {
 	require.Greater(t, generation(), before)
 	waitAssigned(t, s.db, s.c, 1)
 	require.NoError(t, s.biz.inTx(s.db, s.c, s.ms[5:]...))
-	close(slow.resume)
-	require.NoError(t, <-first)
-	require.NoError(t, raw.Commit())
+	require.NoError(t, resume())
 	s.finish(10, s.c)
+}
+
+// 较早的等待行锁期间，较晚的先提交，其后的一次投递也已提交，数据库中只剩后者的标识：较早的仍须成功
+func TestCommit_InUserTransactionOutOfOrderOvertaken(t *testing.T) {
+	t.Parallel()
+	s := newParallel(t, 300*time.Millisecond)
+	resume := s.hold(s.ms[:5]...)
+	require.NoError(t, s.biz.inTx(s.db, s.c, s.ms[5:]...))
+	s.learn()
+	send(t, newProducer(t, s.db), "t", 5)
+	waitNumbered(t, s.db)
+	require.NoError(t, s.biz.inTx(s.db, s.c, pollBatch(t, s.c, 5)...))
+	require.NoError(t, resume())
+	s.finish(15, s.c)
 }
 
 // heldTx 在第一条访问消费进度的语句执行之前等待

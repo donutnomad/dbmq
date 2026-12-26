@@ -54,7 +54,7 @@ type ConsumerActor struct {
 	unconfirmed     map[types.PartitionInfo]unconfirmed
 	unconfirmedAt   time.Time                         // 最近一次在使用方的事务中提交的时间
 	writers         map[types.PartitionInfo]*delivery // 各分区最近一次写入进度的投递，见 credit
-	rewinds         map[types.PartitionInfo]int       // 发现各分区的进度变小的次数，见 history
+	histories       map[types.PartitionInfo]*history  // 见 history
 	startSeqs       map[types.PartitionInfo]int64     // 消费组登记各分区时的位置，登记随故障切换丢失时据此恢复
 	serverID        string                            // 读取进度时所在的数据库实例，见 progressLost
 	unassignedSince time.Time                         // 从何时起协调器一直没有处理本消费者，见 warnUnassigned
@@ -166,8 +166,8 @@ type delivery struct {
 
 	voidAt atomic.Int64 // 从哪个 epoch 起不能再提交，0 表示没有，见 reject。只在主循环中写入
 	held   atomic.Bool  // 作废后仍等满 timeout 才重新投递，见 reject。只在主循环中写入
-	done   int64        // 起点之后、到此为止的进度是由它写入的，只在主循环中访问
-	doneIn history      // 得知 done 时的 ConsumerActor.history，访问约束同上
+	done   int64        // 起点之后、到此为止的进度是由它写入的。只在主循环中写入，在其他 goroutine 中读取须持有 mu
+	doneIn *history     // 得知 done 时的 ConsumerActor.history，访问约束同上
 
 	// 使用方是否已因提交被拒绝而放弃其中的消息。只在主循环中写入，单元测试中手工构造的为 nil
 	abandoned *atomic.Bool
@@ -185,8 +185,12 @@ type delivery struct {
 	outside   int64             // 在事务之外提交到的位置，自动提交模式下为确认到的位置
 }
 
-// written 是否已知进度曾由它写入到 seq 或其后，h 为当前的 ConsumerActor.history
-func (d *delivery) written(seq int64, h history) bool { return seq <= d.done && d.doneIn == h }
+// written 是否已知进度曾由它写入到 seq 或其后。retry 表示此前在另一个事务中提交过 seq，见 retry：恰为 seq 时，写入的是那次提交，不算在内
+func (d *delivery) written(seq int64, retry bool) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return (seq < d.done || seq == d.done && !retry) && !d.doneIn.over.Load()
+}
 
 // mayCover 进度是否可能已由它写入到 seq 之后：提交过其后的位置，无论是否得知结果
 func (d *delivery) mayCover(seq int64) bool { return seq < max(d.submitted, d.outside) }
@@ -242,15 +246,14 @@ func (d *delivery) floor(first int64) (floor int64) {
 
 // position 一个分区确认到的位置
 type position struct {
-	seq    int64
-	from   *delivery   // 确认的是哪次投递的消息，手工构造的为 nil
-	others []*delivery // 一起确认的其他投递，不含手工构造的
-	known  int64       // 已知写入数据库的位置，在写入前填入
-	floor  int64       // 见 delivery.floor
-	retry  bool        // 见 delivery.retry
-	// 已知进度曾由 from 写入到 seq 之后，见 delivery.written
-	written bool
-	late    error // 进度没有到 floor 时应返回的错误，见 ConsumerActor.late
+	seq     int64
+	from    *delivery   // 确认的是哪次投递的消息，手工构造的为 nil
+	others  []*delivery // 一起确认的其他投递，不含手工构造的
+	known   int64       // 已知写入数据库的位置，在写入前填入
+	floor   int64       // 见 delivery.floor
+	retry   bool        // 见 delivery.retry
+	written bool        // 准备提交时已知进度曾由 from 写入到 seq 之后，见 delivery.written
+	late    error       // 进度没有到 floor 时应返回的错误，见 ConsumerActor.late
 }
 
 // max 合并同一分区的两个位置
@@ -300,10 +303,14 @@ func (p position) offset() consumerprogress.Offset {
 		}
 		return consumerprogress.Delivery{ID: d.id, Base: d.base}
 	}
-	return consumerprogress.Offset{
-		Seq: p.seq, Known: p.known, Floor: p.floor, Retry: p.retry, Written: p.written, Delivery: ref(p.from),
+	o := consumerprogress.Offset{
+		Seq: p.seq, Known: p.known, Floor: p.floor, Retry: p.retry, Delivery: ref(p.from),
 		Others: lo.Map(p.others, func(d *delivery, _ int) consumerprogress.Delivery { return ref(d) }),
 	}
+	if p.from != nil {
+		o.Written = func() bool { return p.from.written(p.seq, p.retry) }
+	}
+	return o
 }
 
 func offsetsOf(positions map[types.PartitionInfo]position) map[types.PartitionInfo]consumerprogress.Offset {
@@ -408,7 +415,7 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 		lockedProgress:  make(map[types.PartitionInfo]lockedProgress),
 		unconfirmed:     make(map[types.PartitionInfo]unconfirmed),
 		writers:         make(map[types.PartitionInfo]*delivery),
-		rewinds:         make(map[types.PartitionInfo]int),
+		histories:       make(map[types.PartitionInfo]*history),
 		topics:          config.Topics,
 		clock:           NewRealClock(),
 		stopCh:          make(chan struct{}),
@@ -832,7 +839,7 @@ func (a *ConsumerActor) late(requested acked) (late map[ackedKey]error, err erro
 			reason = errOutdated
 		}
 		late[k] = reason
-		if k.delivery == nil || !k.written(seq, a.history(k.PartitionInfo)) && !k.mayCover(seq) {
+		if k.delivery == nil || !k.written(seq, false) && !k.mayCover(seq) {
 			if err == nil || reason == errPartitionRevoked {
 				err = reason
 			}
@@ -856,13 +863,14 @@ func (a *ConsumerActor) credit(c *consumerprogress.Progress) {
 }
 
 // history 标识分区的进度只增不减的一段时期。数据库实例变化或进度变小之后，此前写入的可能已丢失，不能再据此接受提交
-type history struct {
-	serverID string
-	rewinds  int
-}
+type history struct{ over atomic.Bool }
 
-func (a *ConsumerActor) history(p types.PartitionInfo) history {
-	return history{serverID: a.serverID, rewinds: a.rewinds[p]}
+// endHistory 在发现数据库实例变化或进度变小时调用
+func (a *ConsumerActor) endHistory(p types.PartitionInfo) {
+	if h := a.histories[p]; h != nil {
+		h.over.Store(true)
+		delete(a.histories, p)
+	}
 }
 
 // wrote 登记本消费者已将进度写入到 seq，d 为其中的投递，可为 nil
@@ -871,7 +879,14 @@ func (a *ConsumerActor) wrote(p types.PartitionInfo, d *delivery, seq int64) {
 	if d == nil {
 		return
 	}
-	if h := a.history(p); d.doneIn != h {
+	h := a.histories[p]
+	if h == nil {
+		h = new(history)
+		a.histories[p] = h
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.doneIn != h {
 		d.done, d.doneIn = 0, h
 	}
 	d.done = max(d.done, seq)
@@ -1627,13 +1642,16 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 	}
 
 	oldServerID := a.serverID
-	if serverID != "" {
+	if serverID != "" && serverID != a.serverID {
 		a.serverID = serverID
+		for p := range a.histories {
+			a.endHistory(p)
+		}
 	}
 	for p, seq := range offsets { // 已被改小或随故障切换丢失，包括整行丢失而重新登记的
 		if a.writtenSeqs[p] > seq {
 			a.writtenSeqs[p] = seq
-			a.rewinds[p]++
+			a.endHistory(p)
 		}
 	}
 	for _, c := range progress {
@@ -1907,7 +1925,7 @@ func (a *ConsumerActor) handlePrepareCommit(c PrepareCommitCmd) PendingCommit {
 				}
 			} else if a.config.EnableAutoCommit && late[k] == nil && seq <= k.outside {
 				continue // 其后的已确认，不会再投递，进度由自动提交写入
-			} else if pos.written = k.written(seq, a.history(k.PartitionInfo)); pos.written || late[k] != nil {
+			} else if pos.written = k.written(seq, false); pos.written || late[k] != nil {
 				// 同一次投递中较晚处理完的较早的消息：进度已由它自己越过，不会再投递，必须成功。
 				// 仍须由数据库核对进度确实不小于它：可能已随故障切换丢失，或已用 SQL 改小，而本实例尚未得知
 				pos.floor, pos.late = seq, late[k]
@@ -2001,7 +2019,7 @@ func (a *ConsumerActor) acceptOffset(partition types.PartitionInfo, seq int64) b
 // 事务之外的 CommitMessages 则按约定忽略并返回 nil，与之后在事务中处理的消息无关
 func (a *ConsumerActor) handleUpdateOffsets(offsets acked, acknowledged bool) struct{} {
 	for k, seq := range offsets {
-		if acknowledged && k.delivery != nil && !k.written(seq, a.history(k.PartitionInfo)) && (a.outdated(k.PartitionInfo, k.delivery) || !slices.Contains(a.assignment, k.PartitionInfo) || seq <= a.consumedSeqs[k.PartitionInfo]) {
+		if acknowledged && k.delivery != nil && !k.written(seq, false) && (a.outdated(k.PartitionInfo, k.delivery) || !slices.Contains(a.assignment, k.PartitionInfo) || seq <= a.consumedSeqs[k.PartitionInfo]) {
 			a.ackDropped = true
 		}
 	}
@@ -2202,6 +2220,10 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 		waitStart := time.Now()
 		if err := a.waitForNotification(pollCtx, wait, rebalanceCh, progressCh, func() (bool, error) {
 			now, err := a.pollSnapshot(pollCtx, math.MaxInt64)
+			// 部分提交后，其余的可能是更早投递的，应比原定的时间更早重新投递
+			if left, ok := a.redeliverIn(now, timeout); ok && time.Since(waitStart)+left+10*time.Millisecond < wait {
+				return true, err
+			}
 			return now.UnconfirmedAt.After(snap.UnconfirmedAt) && a.awaitingTx(now) || lo.SomeBy(snap.Assignment, func(p types.PartitionInfo) bool {
 				_, before := a.uncommitted(snap, p)
 				_, after := a.uncommitted(now, p)
