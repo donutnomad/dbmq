@@ -55,8 +55,11 @@ type ProducerConfig struct {
 	// 发送后不要只回滚到保存点（如 gorm 的嵌套事务返回错误）而继续执行该事务：REPEATABLE READ 下，MySQL 会锁住消息表的末尾，
 	// 使所有生产者的发送停顿，直到该事务结束。无法避免时，该事务应使用 READ COMMITTED
 	// 事务中有语句报错时须回滚该事务，不能忽略后继续发送：死锁已使 MySQL 回滚整个事务，其后的消息会各自立即写入
-	DB    repo.DB
-	Redis redis.UniversalClient // Redis连接，用于实时通知（可选），支持单机、Sentinel、Cluster。不要使用 redis.Ring：分片全部宕机时它会 panic
+	DB repo.DB
+	// Redis 用于实时通知（可选）的连接，支持单机、Sentinel、Cluster。不要使用 redis.Ring：分片全部宕机时它会 panic。
+	// 不要关闭读超时（ReadTimeout 设为 -1）：Redis 主机挂起而连接没有断开时，发送通知会一直阻塞，恢复后该分区仍不再有通知，
+	// 消息最多晚约 5 秒收到
+	Redis redis.UniversalClient
 }
 
 func (c ProducerConfig) GetNotificationStateTTL() time.Duration {
@@ -121,17 +124,18 @@ type ConsumerConfig struct {
 	// 事务等待消费者处理提交，消费者的心跳又在等待空闲连接，每次最长停顿 HeartbeatOperationTimeout。
 	// 还应在 DSN 中设置 readTimeout（须长于最慢的语句）：事务的 COMMIT 不受 ctx 限制，数据库主机挂起时会一直等待，
 	// 而心跳照常进行，分区不会移交，消费随之停住
-	DB                        repo.DB
-	Redis                     redis.UniversalClient // Redis连接，用于实时通知（可选），支持单机、Sentinel、Cluster。不要使用 redis.Ring：分片全部宕机时它会 panic
-	GroupID                   string                // 消费组ID，同一消费组内的消费者共同消费Topic。各组的名称不能只有大小写、重音、尾部空格或表情不同：数据库会视为同一个
-	ClientID                  string                // 用户自定义的稳定标识，组内必须唯一：相同的 ClientID 会被视为同一个消费者，各自消费全部分区。为空则自动生成
-	NotificationEnabled       bool                  // 是否启用Redis实时通知优化
-	HeartbeatInterval         time.Duration         // 心跳间隔，用于向协调器报告存活状态，默认 3 秒。须明显小于协调器的 HeartbeatTimeout（如三分之一），否则成员会反复被判为离线，消费停摆
-	HeartbeatOperationTimeout time.Duration         // 单次心跳数据库操作的超时时间
-	Topics                    []string              // 不会自动订阅，须调用 SubscribeTopics
-	PollFetchLimit            int                   // 每次Poll操作从单个分区最多拉取的消息数，一次拉取的总字节数另有上限（见 message.Repo.FetchBatch）
-	PollFetchTimeout          time.Duration         // Poll操作中数据库查询的超时时间，默认5秒；须足以传输最大的单条消息
-	ConsumeStrategy           ConsumeStrategy       // 消费策略，决定消费者首次注册时从哪里开始消费
+	DB repo.DB
+	// Redis 用于实时通知（可选）的连接，支持单机、Sentinel、Cluster。不要使用 redis.Ring，也不要关闭读超时（ReadTimeout 设为 -1），见 ProducerConfig.Redis
+	Redis                     redis.UniversalClient
+	GroupID                   string          // 消费组ID，同一消费组内的消费者共同消费Topic。各组的名称不能只有大小写、重音、尾部空格或表情不同：数据库会视为同一个
+	ClientID                  string          // 用户自定义的稳定标识，组内必须唯一：相同的 ClientID 会被视为同一个消费者，各自消费全部分区。为空则自动生成
+	NotificationEnabled       bool            // 是否启用Redis实时通知优化
+	HeartbeatInterval         time.Duration   // 心跳间隔，用于向协调器报告存活状态，默认 3 秒。须明显小于协调器的 HeartbeatTimeout（如三分之一），否则成员会反复被判为离线，消费停摆
+	HeartbeatOperationTimeout time.Duration   // 单次心跳数据库操作的超时时间
+	Topics                    []string        // 不会自动订阅，须调用 SubscribeTopics
+	PollFetchLimit            int             // 每次Poll操作从单个分区最多拉取的消息数，一次拉取的总字节数另有上限（见 message.Repo.FetchBatch）
+	PollFetchTimeout          time.Duration   // Poll操作中数据库查询的超时时间，默认5秒；须足以传输最大的单条消息
+	ConsumeStrategy           ConsumeStrategy // 消费策略，决定消费者首次注册时从哪里开始消费
 
 	// 自动提交相关配置
 	EnableAutoCommit   bool          // 是否在后台自动提交已 Acknowledge 的位置。与 Kafka 不同，只拉取而未 Acknowledge 的不会提交，见 Consumer.Acknowledge
