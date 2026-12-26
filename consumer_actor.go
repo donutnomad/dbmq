@@ -2378,6 +2378,11 @@ func (a *ConsumerActor) tryCommit(ctx context.Context, offsets acked, count int6
 		case a.cmdCh <- NewCommittedCmd(context.Background(), pending):
 		case <-a.stopCh:
 		}
+		if len(skipped.Stale) > 0 {
+			failed := NewCommitFailedCmd(a.loopCtx, pending, nil)
+			failed.Stale = true
+			a.commitFailed(failed)
+		}
 	}
 	for p := range pending.Wanted {
 		if l, ok := a.lockedProgress[p]; ok && (retryAt.IsZero() || l.retryAt.Before(retryAt)) {

@@ -467,3 +467,59 @@ func TestPollLoop_InFlightNotRedelivered(t *testing.T) {
 	_, times = count("a")
 	assert.Equal(t, 30, times, "重新投递了正在处理的消息")
 }
+
+// 分区已移走而原持有者尚未得知时，在事务之外的提交会被忽略。此后不得一直重新投递同一批，直到下一次心跳。
+func TestCommit_RevokedNotRedelivered(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 2, nil)
+	startCoordinator(t, db)
+	c, err := dbmq.NewConsumer(dbmq.ConsumerConfig{DB: db, GroupID: "g", HeartbeatInterval: 3 * time.Second})
+	require.NoError(t, err)
+	t.Cleanup(c.Close)
+	c.SubscribeTopics("t")
+	waitReady(t, c)
+
+	ctx, cancel := context.WithCancel(bg)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	times := make(map[int64]int)
+	run := func(c *dbmq.Consumer, timeout time.Duration, count bool) {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				ms, err := c.Poll(ctx, timeout)
+				if err != nil || len(ms) == 0 {
+					time.Sleep(5 * time.Millisecond)
+					continue
+				}
+				for _, m := range ms {
+					if count {
+						times[m.ID]++
+					}
+				}
+				_ = c.CommitMessages(ctx, ms...)
+			}
+		})
+	}
+	run(c, 0, true)
+	p := newProducer(t, db)
+	wg.Go(func() {
+		for ctx.Err() == nil {
+			_, _ = p.SendBatch(ctx, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")}, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
+	joined := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g"}, "t")
+	run(joined, time.Second, false)
+	waitReady(t, joined)
+	time.Sleep(3500 * time.Millisecond) // 超过原持有者的心跳间隔
+	cancel()
+	wg.Wait()
+	require.NotEmpty(t, times)
+	most := 0
+	for _, n := range times {
+		most = max(most, n)
+	}
+	require.LessOrEqual(t, most, 3, "同一条消息的投递次数")
+}
