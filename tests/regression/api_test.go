@@ -18,6 +18,7 @@ import (
 
 	"github.com/donutnomad/dbmq"
 	"github.com/donutnomad/dbmq/dbmqapi"
+	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/query"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/gin-gonic/gin"
@@ -529,4 +530,34 @@ func TestAPI_GroupMembers(t *testing.T) {
 	require.NotZero(t, m.GenerationID)
 	m.GenerationID = 0
 	require.Equal(t, member{MemberID: c.ID(), Status: "online", SubscribedTopics: []string{"t"}, Assignment: map[string][]int{"t": {0}}}, m)
+}
+
+// 单个消费者持有数千个分区时，一行心跳就超过 sort_buffer_size，由数据库排序会报错 1038。
+func TestAPI_ConsumerWithManyPartitions(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	assignment, err := json.Marshal(lo.Times(8000, func(i int) heartbeatrepo.PartitionInfo {
+		return heartbeatrepo.PartitionInfo{Topic: "orders-created", Partition: uint(i)}
+	}))
+	require.NoError(t, err)
+	for i, c := range []struct {
+		group, id string
+		offline   bool
+	}{{"b", "2", false}, {"a", "3", true}, {"b", "1", false}, {"a", "4", false}} {
+		require.NoError(t, db.Exec(`INSERT INTO mq_consumer_heartbeats (group_id, consumer_id, generation_id, subscribed_topics, assigned_partitions, offline, last_heartbeat)
+			VALUES (?, ?, 1, '["orders-created"]', ?, ?, NOW(3) + INTERVAL ? SECOND)`, c.group, c.id, string(assignment), c.offline, i).Error)
+	}
+	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_generations (group_id, generation_id) VALUES ('a', 1), ('b', 1)").Error)
+
+	q := query.NewConsumerQuery(interfaces.Plain(db))
+	consumers, err := q.GetAllConsumers(bg)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"4", "1", "2", "3"}, lo.Map(consumers, func(c query.ConsumerMetrics, _ int) string { return c.ConsumerID }))
+	assert.Len(t, consumers[0].Assignment, 8000)
+	group, err := q.GetConsumerGroupExtended(bg, "b")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"1", "2"}, lo.Map(group.Members, func(m query.ConsumerMemberExtended, _ int) string { return m.ConsumerID }))
+	for _, path := range []string{"/consumers", "/consumer-groups", "/consumer-groups/b/extended", "/dashboard/data"} {
+		assert.Equal(t, http.StatusOK, newAPI(t, db)("GET", path, "", nil), path)
+	}
 }

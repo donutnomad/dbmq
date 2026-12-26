@@ -82,6 +82,7 @@ type Coordinator struct {
 
 	mu      sync.Mutex    // 保护启动与停止
 	waiting chan struct{} // 正在等待数据库恢复可写，Stop 时关闭
+	running bool
 }
 
 // NewCoordinator 创建一个新的协调器 NodeAddr 是必填参数
@@ -123,7 +124,7 @@ func instanceAddr(nodeAddr string) string {
 func (c *Coordinator) Start() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.waiting != nil {
+	if c.waiting != nil || c.running {
 		return
 	}
 	err := interfaces.ConfirmWritable(c.config.DB)
@@ -155,6 +156,7 @@ func (c *Coordinator) Start() {
 }
 
 func (c *Coordinator) start() {
+	c.running = true
 	c.manager.Online() // Stop 会使其下线
 	c.manager.Start()
 	c.sequencer.start()
@@ -168,6 +170,7 @@ func (c *Coordinator) Stop() {
 		c.waiting = nil
 		return
 	}
+	c.running = false
 	c.manager.Stop()
 	c.manager.Offline() // 任务已全部退出，释放锁，其他实例无需等锁过期即可接管
 	c.sequencer.stop()

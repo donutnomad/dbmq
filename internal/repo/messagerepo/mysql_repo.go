@@ -474,7 +474,7 @@ func (r *mysqlRepo) hasNew(ctx context.Context, requests []message.FetchRequest)
 		" WHERE `id` > (SELECT MAX(`id`) FROM mq_message_batches) - ? AND `last_seq` IS NULL AND (`topic`, `partition`) IN ("+strings.Join(partitions, ", ")+"))")
 	args = append(append(args, recentBatches), partitionArgs...)
 	var found bool
-	err := r.db.WithContext(ctx).Raw("SELECT "+strings.Join(conditions, " OR "), args...).Scan(&found).Error
+	err := r.db.WithContext(ctx).Raw("SELECT "+strings.Join(conditions, " OR ")+interfaces.NoSelectLimit, args...).Scan(&found).Error
 	return found, err
 }
 
@@ -496,20 +496,28 @@ func (r *mysqlRepo) findMessages(ctx context.Context, serverID string, requests 
 			return nil
 		}
 		idx, where, checkArgs := connCheck(serverID)
-		check := "(SELECT " + idx + " AS idx, m.* FROM (SELECT 1) one LEFT JOIN " + MessagePO{}.TableName() + " m ON FALSE WHERE " + where + ") UNION ALL "
-		var rows []row
-		// 必须先检查错误：读取某行时 ctx 到期的话，gorm 会在该行中填入其他查询留下的值，用其中的 idx 取下标会越界
-		if err := r.db.WithContext(ctx).Raw(check+strings.Join(selects, " UNION ALL "), append(checkArgs, args...)...).Scan(&rows).Error; err != nil {
-			return err
-		}
-		for i := range rows {
-			switch rows[i].Idx {
-			case idxServerChanged:
-				return message.ErrServerChanged
-			case idxBadSession:
-				return errBadSession
+		stmt := "(SELECT " + idx + " AS idx, m.* FROM (SELECT 1) one LEFT JOIN " + MessagePO{}.TableName() + " m ON FALSE WHERE " + where + ") UNION ALL " +
+			strings.Join(selects, " UNION ALL ") + interfaces.NoSelectLimit
+		db := r.db.WithContext(ctx)
+		err := interfaces.RetryBadSession(db, func() error {
+			var rows []row
+			// 必须先检查错误：读取某行时 ctx 到期的话，gorm 会在该行中填入其他查询留下的值，用其中的 idx 取下标会越界
+			if err := db.Raw(stmt, append(checkArgs, args...)...).Scan(&rows).Error; err != nil {
+				return err
 			}
-			found[rows[i].Idx][rows[i].ID] = &rows[i].MessagePO
+			for i := range rows {
+				switch rows[i].Idx {
+				case idxServerChanged:
+					return message.ErrServerChanged
+				case idxBadSession:
+					return interfaces.ErrBadSession
+				}
+				found[rows[i].Idx][rows[i].ID] = &rows[i].MessagePO
+			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 		selects, args, count = nil, nil, 0
 		return nil
@@ -550,7 +558,7 @@ func (r *mysqlRepo) GetLatestSeqs(ctx context.Context, partitions []types.Partit
 			Idx    int    `gorm:"column:idx"`
 			MaxSeq *int64 `gorm:"column:max_seq"`
 		}
-		if err := r.db.WithContext(ctx).Raw(strings.Join(selects, " UNION ALL "), args...).Scan(&rows).Error; err != nil {
+		if err := r.db.WithContext(ctx).Raw(strings.Join(selects, " UNION ALL ")+interfaces.NoSelectLimit, args...).Scan(&rows).Error; err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
@@ -794,6 +802,15 @@ func deleteByIDs(tx *gorm.DB, table string, ids []int64, where string, args ...a
 func (r *mysqlRepo) AssignSeqs(ctx context.Context, limit int) (n int, err error) {
 	r.assignMu.Lock()
 	defer r.assignMu.Unlock()
+	err = interfaces.RetryBadSession(r.db.WithContext(ctx), func() error {
+		assigned, err := r.assignSeqs(ctx, limit)
+		n += assigned
+		return err
+	})
+	return n, err
+}
+
+func (r *mysqlRepo) assignSeqs(ctx context.Context, limit int) (n int, err error) {
 	// 删除 Topic 时可能死锁
 	if !r.purgeLagging {
 		start := time.Now()
@@ -897,14 +914,14 @@ func (r *mysqlRepo) lagCandidates(ctx context.Context, size int) (ids []int64, m
 		ids, more = nil, false
 		start := time.Now()
 		var bad []bool
-		if err := tx.Raw("SELECT " + badSession + " FROM " + SequencePO{}.TableName() + " WHERE `id` = 1 FOR UPDATE").Scan(&bad).Error; err != nil {
+		if err := tx.Raw("SELECT " + interfaces.BadSession + " FROM " + SequencePO{}.TableName() + " WHERE `id` = 1 LIMIT 1 FOR UPDATE").Scan(&bad).Error; err != nil {
 			return err
 		}
 		if len(bad) == 0 {
 			return errNoSequenceCounter
 		}
 		if bad[0] {
-			return errBadSession
+			return interfaces.ErrBadSession
 		}
 		roundTrip := time.Since(start)
 		start = time.Now()
@@ -946,11 +963,11 @@ func (r *mysqlRepo) assignCommitted(ctx context.Context, ids []int64, limit int)
 	}
 	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 事务内的查询共用首条查询建立的快照
-		if err := tx.Raw("SELECT `next_seq`, " + nowUs + " AS now_us, " + badSession + " AS bad FROM " + SequencePO{}.TableName() + " WHERE `id` = 1").Scan(&state).Error; err != nil {
+		if err := tx.Raw("SELECT `next_seq`, " + nowUs + " AS now_us, " + interfaces.BadSession + " AS bad FROM " + SequencePO{}.TableName() + " WHERE `id` = 1 LIMIT 1").Scan(&state).Error; err != nil {
 			return err
 		}
 		if state.Bad {
-			return errBadSession
+			return interfaces.ErrBadSession
 		}
 		for chunk := range slices.Chunk(ids, snapshotChunkSize) {
 			var found []BatchPO
@@ -1024,13 +1041,13 @@ func pendingBatches(db *gorm.DB, limit int) (batches []BatchPO, counter, now int
 		Bad     bool   `gorm:"column:bad"`
 	}
 	// 限时 1 秒：长事务期间该查询可能需要数分钟，超时后由 AssignSeqs 换用 assignPurgeLagging
-	err = db.Raw("SELECT /*+ MAX_EXECUTION_TIME(1000) */ `id`, `first_id`, `last_id`, (SELECT `next_seq` FROM "+SequencePO{}.TableName()+" WHERE `id` = 1) AS next_seq, "+nowUs+" AS now_us, "+badSession+" AS bad"+
+	err = db.Raw("SELECT /*+ MAX_EXECUTION_TIME(1000) */ `id`, `first_id`, `last_id`, (SELECT `next_seq` FROM "+SequencePO{}.TableName()+" WHERE `id` = 1) AS next_seq, "+nowUs+" AS now_us, "+interfaces.BadSession+" AS bad"+
 		" FROM "+BatchPO{}.TableName()+" FORCE INDEX (`idx_last_seq`) WHERE `last_seq` IS NULL ORDER BY `id` ASC LIMIT ?", limit).Scan(&rows).Error
 	if err != nil || len(rows) == 0 {
 		return nil, 0, 0, err
 	}
 	if rows[0].Bad { // 会给未提交的批次编号
-		return nil, 0, 0, errBadSession
+		return nil, 0, 0, interfaces.ErrBadSession
 	}
 	if rows[0].NextSeq == nil {
 		return nil, 0, 0, errNoSequenceCounter

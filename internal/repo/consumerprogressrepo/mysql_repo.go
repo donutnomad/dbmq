@@ -3,9 +3,11 @@ package consumerprogressrepo
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -54,7 +56,11 @@ func (r *mysqlRepo) read(ctx context.Context, groupID string, partitions []types
 	for _, p := range partitions {
 		args = append(args, groupID, p.Topic, p.Partition)
 	}
-	query := "SELECT " + strings.Join(columns, ", ") + ", TRUE AS `found`, @@server_uuid AS `server_id` FROM " + ProgressPO{}.TableName() + " WHERE (`group_id`, `topic`, `partition`)"
+	bad := interfaces.BadSession
+	if lock { // 加锁读取的总是已提交的最新值
+		bad = "FALSE"
+	}
+	query := "SELECT " + strings.Join(columns, ", ") + ", TRUE AS `found`, @@server_uuid AS `server_id`, " + bad + " AS `bad` FROM " + ProgressPO{}.TableName() + " WHERE (`group_id`, `topic`, `partition`)"
 	if lock { // 须逐个分区读取：分区较多时，优化器会改为扫描整个索引，从而等待其他分区的锁
 		query = strings.Repeat("("+query+" = (?, ?, ?) FOR UPDATE) UNION ALL ", len(partitions))
 	} else {
@@ -64,8 +70,18 @@ func (r *mysqlRepo) read(ctx context.Context, groupID string, partitions []types
 		ProgressPO
 		Found    bool   `gorm:"column:found"`
 		ServerID string `gorm:"column:server_id"`
+		Bad      bool   `gorm:"column:bad"`
 	}
-	err := r.db.WithContext(ctx).Raw(query+"(SELECT "+strings.Repeat("NULL, ", len(columns))+"FALSE, @@server_uuid)", args...).Scan(&rows).Error
+	query += "(SELECT " + strings.Repeat("NULL, ", len(columns)) + "FALSE, @@server_uuid, " + bad + ")" + interfaces.NoSelectLimit
+	db := r.db.WithContext(ctx)
+	err := interfaces.RetryBadSession(db, func() error {
+		rows = nil
+		err := db.Raw(query, args...).Scan(&rows).Error
+		if err == nil && len(rows) > 0 && rows[0].Bad {
+			err = interfaces.ErrBadSession
+		}
+		return err
+	})
 	if err != nil {
 		return nil, "", err
 	}
@@ -372,16 +388,18 @@ func (r *mysqlRepo) CommitWithSubscriptionRegistration(ctx context.Context, grou
 }
 
 func (r *mysqlRepo) GetLowWatermarks(ctx context.Context, topics []*topic.Topic) (map[types.PartitionInfo]int64, error) {
-	db := r.db.WithContext(ctx)
-	online := db.Model(&heartbeatrepo.HeartbeatPO{}).Where("`offline` = FALSE")
-
 	var members []heartbeatrepo.HeartbeatPO
-	if err := online.Session(&gorm.Session{}).Select("group_id", "subscribed_topics").Find(&members).Error; err != nil {
-		return nil, err
-	}
 	var rows []ProgressPO
-	if err := db.Select("group_id", "topic", "`partition`", "last_consumed_seq").
-		Where("`group_id` IN (?)", online.Session(&gorm.Session{}).Select("group_id")).Find(&rows).Error; err != nil {
+	// 读取有误会使尚未消费的消息被清理，因此不受会话设置影响，见 interfaces.BadSession
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		online := tx.Model(&heartbeatrepo.HeartbeatPO{}).Where("`offline` = FALSE")
+		if err := online.Session(&gorm.Session{}).Select("group_id", "subscribed_topics").Limit(math.MaxInt).Find(&members).Error; err != nil {
+			return err
+		}
+		return tx.Select("group_id", "topic", "`partition`", "last_consumed_seq").
+			Where("`group_id` IN (?)", online.Session(&gorm.Session{}).Select("group_id")).Limit(math.MaxInt).Find(&rows).Error
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
 		return nil, err
 	}
 

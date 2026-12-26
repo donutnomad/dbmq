@@ -138,6 +138,20 @@ func TestReadOnly_Coordinator(t *testing.T) {
 	require.Eventually(t, func() bool { return (coord.IsLeader() || early.IsLeader()) && len(seqsOf(t, db, "t", 0)) == 1 }, 15*time.Second, 50*time.Millisecond)
 	assert.False(t, stopped.IsLeader(), "已停止的不得再启动")
 	require.Eventually(t, func() bool { return countRows(t, db, "mq_coordinator_leader_lock_members") == 2 }, 10*time.Second, 50*time.Millisecond)
+
+	// 已在运行时再次 Start 而恰好无法连接，随后的 Stop 仍须停止工作
+	pool.down.Store(true)
+	for _, c := range []*dbmq.Coordinator{coord, early} {
+		c.Start()
+	}
+	pool.down.Store(false)
+	for _, c := range []*dbmq.Coordinator{coord, early} {
+		c.Stop()
+		assert.False(t, c.IsLeader())
+	}
+	send(t, newProducer(t, db), "t", 1)
+	time.Sleep(1500 * time.Millisecond)
+	assert.Len(t, seqsOf(t, db, "t", 0), 1, "已停止的不得继续编号")
 }
 
 // 业务事务占满连接池，并在其中新建 Producer：不得等待空闲连接，否则每次都要等到超时，期间事务一直持有锁

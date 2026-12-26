@@ -723,7 +723,7 @@ func (a *ConsumerActor) warnNotPolled() {
 	delivering := a.deliveryCount > 0
 	a.deliveryMu.Unlock()
 	now, polls := a.clock.Now(), a.polls.Load()
-	if polls != a.seenPolls || len(a.pollPermit) == 0 || delivering || len(a.assignment) == 0 {
+	if polls != a.seenPolls || len(a.pollPermit) == 0 || delivering || len(a.assignment) == 0 || !a.stateMachine.Is(StateReady) {
 		a.seenPolls, a.notPolledSince = polls, now
 		return
 	}

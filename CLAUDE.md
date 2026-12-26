@@ -414,7 +414,7 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 - 版本 >= 8.0（已在 8.0.26、8.0.46、8.4.9、9.6.0 上通过测试）。SQL 中不要使用 `MD5`、`SHA1`：MySQL 9.6 起不再内置
 - 隔离级别为 READ COMMITTED 或 REPEATABLE READ；READ UNCOMMITTED 会漏读消息，消费者与编号器会拒绝工作
 - 会话不要设置 `sql_select_limit`：查询结果会被截断而不报错，没有返回的消息会被越过。消费者与编号器同样拒绝工作；在全局设置了它的，须在 DSN 中加 `sql_select_limit=18446744073709551615`
-- 以上两项由拉取与编号的每条语句自行核对（`messagerepo.connCheck`），**不能只在首次检查一次**：使用方可能在共用的连接池中执行过 `SET SESSION`，或全局变量修改后新建了连接
+- 以上两项由拉取、编号、读取消费进度的每条语句自行核对（`interfaces.BadSession`），**不能只在首次检查一次**：使用方可能在共用的连接池中执行过 `SET SESSION`，或全局变量修改后新建了连接。不符时断开该连接并重试（`RetryBadSession`），**不能只报错**：`database/sql` 优先使用最近归还的连接，空闲的消费者会每次都用到它，一直停住。计算低水位线（`GetLowWatermarks`）时使用不受这两项影响的事务，否则会清理尚未消费的消息
 - `binlog_format` 为 ROW 或 MIXED；会话的 `autocommit` 不能关闭
 - 所有服务 DSN 的 `charset` 使用 `utf8mb4`：使用 `utf8` 的消费者收到的 Key 和 Header 中，表情会变成 `?`
 - 所有服务 DSN 的 `loc` 必须一致，并与会话 `time_zone` 相符：不一致时，刚发送的消息可能被当作过期清理，监控页显示的时间也不正确

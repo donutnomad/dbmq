@@ -3439,6 +3439,35 @@ func TestConsumer_WarnWhenNotPolled(t *testing.T) {
 	require.Zero(t, beat(notPolledWarnAfter-time.Second))
 	require.Equal(t, 1, beat(time.Second))
 	require.Equal(t, 1, beat(time.Second))
+
+	// PollLoop 的回调长时间没有返回，另有提示，见 deliver
+	mocks.message.mu.Lock()
+	mocks.message.fetchedMessages = []*message.Message{{ID: 1, Seq: 1, Topic: "t"}}
+	mocks.message.mu.Unlock()
+	ctx, cancel = context.WithCancel(context.Background())
+	handling, looped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(looped)
+		_ = c.PollLoop(ctx, time.Millisecond, func([]ConsumerMessage) { close(handling); <-ctx.Done() })
+	}()
+	<-handling
+	beat(0)
+	require.Equal(t, 1, beat(notPolledWarnAfter), "正在处理消息")
+	cancel()
+	<-looped
+
+	// 重新均衡一直失败时 PollLoop 仍在等待就绪，没有调用 Poll
+	mocks.progress.mu.Lock()
+	mocks.progress.getCommittedErr = errors.New("denied")
+	mocks.progress.mu.Unlock()
+	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 3, AssignedPartitions: []types.PartitionInfo{{Topic: "t"}}})
+	for _, after := range []time.Duration{0, notPolledWarnAfter, notPolledWarnAfter} {
+		clock.Advance(after)
+		cmd := NewHeartbeatCmd(context.Background())
+		_, _ = sendCmd(c.actor, cmd, cmd.ResultChan())
+	}
+	require.NotEqual(t, StateReady, c.State())
+	require.Equal(t, 1, strings.Count(logs.String(), "长时间没有调用 Poll"))
 }
 
 // 心跳间隔大于协调器的超时时间时，成员反复被判为离线，每次心跳都发现重新均衡，来不及消费，须有提示

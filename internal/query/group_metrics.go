@@ -281,12 +281,12 @@ func loadGenerations(tx *gorm.DB) ([]groupGeneration, error) {
 // loadHeartbeats 返回各消费组的在线成员，以小写的消费组 ID 为键：数据库比较消费组时不区分大小写
 func loadHeartbeats(tx *gorm.DB, groupIDs []string) (map[string][]heartbeatrepo.HeartbeatPO, error) {
 	var heartbeats []heartbeatrepo.HeartbeatPO
-	if err := onlineHeartbeats(tx).
-		Where("group_id IN ?", groupIDs).
-		Order("group_id ASC, consumer_id ASC").
-		Find(&heartbeats).Error; err != nil {
+	if err := onlineHeartbeats(tx).Where("group_id IN ?", groupIDs).Find(&heartbeats).Error; err != nil {
 		return nil, err
 	}
+	slices.SortFunc(heartbeats, func(a, b heartbeatrepo.HeartbeatPO) int { // 不用 ORDER BY，见 GetAllConsumers
+		return cmp.Compare(a.ConsumerID, b.ConsumerID)
+	})
 	offset, err := heartbeatrepo.ClockOffset(tx.Statement.Context, tx)
 	if err != nil {
 		return nil, err

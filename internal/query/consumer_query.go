@@ -1,8 +1,10 @@
 package query
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
+	"slices"
 	"strings"
 	"time"
 
@@ -222,11 +224,13 @@ func (q *consumerQueryMySQL) GetConsumerGroupExtended(ctx context.Context, group
 		Select("consumer_id, generation_id, subscribed_topics, assigned_partitions, offline, last_heartbeat, offline_at").
 		Where("group_id = ?", groupID).
 		Where("offline = FALSE AND last_heartbeat > NOW(3) - INTERVAL 1 HOUR").
-		Order("offline ASC, last_heartbeat DESC, consumer_id ASC").
 		Find(&members).Error
 	if err != nil {
 		return nil, err
 	}
+	slices.SortFunc(members, func(a, b ConsumerMemberExtended) int { // 不用 ORDER BY，见 GetAllConsumers
+		return cmp.Or(b.LastHeartbeat.Compare(a.LastHeartbeat), cmp.Compare(a.ConsumerID, b.ConsumerID))
+	})
 	offset, err := heartbeatrepo.ClockOffset(ctx, q.db)
 	if err != nil {
 		return nil, err
@@ -298,12 +302,16 @@ func (q *consumerQueryMySQL) GetProgressRecordsDTO(ctx context.Context, groupID 
 
 func (q *consumerQueryMySQL) GetAllConsumers(ctx context.Context) ([]ConsumerMetrics, error) {
 	var heartbeats []heartbeatrepo.HeartbeatPO
-	if err := q.db.WithContext(ctx).
-		Model(&heartbeatrepo.HeartbeatPO{}).
-		Order("offline ASC, group_id ASC, consumer_id ASC").
-		Find(&heartbeats).Error; err != nil {
+	if err := q.db.WithContext(ctx).Find(&heartbeats).Error; err != nil {
 		return nil, err
 	}
+	// 不能用 ORDER BY：每行含有分配到的全部分区，分区达数千个时一行就超过 sort_buffer_size，数据库会报错 1038
+	slices.SortFunc(heartbeats, func(a, b heartbeatrepo.HeartbeatPO) int {
+		if a.Offline != b.Offline {
+			return lo.Ternary(a.Offline, 1, -1)
+		}
+		return cmp.Or(cmp.Compare(a.GroupID, b.GroupID), cmp.Compare(a.ConsumerID, b.ConsumerID))
+	})
 
 	offset, err := heartbeatrepo.ClockOffset(ctx, q.db)
 	if err != nil {
