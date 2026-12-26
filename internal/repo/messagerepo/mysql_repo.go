@@ -536,7 +536,10 @@ func (r *mysqlRepo) findMessages(ctx context.Context, serverID string, requests 
 			args = append(args, serverChanged, serverID)
 		}
 		var rows []row
-		err := r.db.WithContext(ctx).Raw(strings.Join(selects, " UNION ALL "), args...).Scan(&rows).Error
+		// 必须先检查错误：读取某行时 ctx 到期的话，gorm 会在该行中填入其他查询留下的值，用其中的 idx 取下标会越界
+		if err := r.db.WithContext(ctx).Raw(strings.Join(selects, " UNION ALL "), args...).Scan(&rows).Error; err != nil {
+			return err
+		}
 		if slices.ContainsFunc(rows, func(r row) bool { return r.Idx == serverChanged }) {
 			return message.ErrServerChanged
 		}
@@ -544,7 +547,7 @@ func (r *mysqlRepo) findMessages(ctx context.Context, serverID string, requests 
 			found[rows[i].Idx][rows[i].ID] = &rows[i].MessagePO
 		}
 		selects, args, count = nil, nil, 0
-		return err
+		return nil
 	}
 	for i, refs := range pages {
 		found[i] = make(map[int64]*MessagePO, len(refs))
