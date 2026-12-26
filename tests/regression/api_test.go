@@ -103,6 +103,7 @@ func TestAPI_InvalidInput(t *testing.T) {
 		{http.StatusBadRequest, "POST", "/manual-assignments", `{"group_id":"g","consumer_id_pattern":"*","topic":"t","partition":4294967296}`},
 		{http.StatusBadRequest, "POST", "/manual-assignments", `{"group_id":"g","consumer_id_pattern":"*","topic":"t","partition":1}`},
 		{http.StatusNotFound, "POST", "/manual-assignments", `{"group_id":"g","consumer_id_pattern":"*","topic":"missing","partition":0}`},
+		{http.StatusNotFound, "POST", "/manual-assignments", `{"group_id":"g","consumer_id_pattern":"*","topic":"ť","partition":0}`},
 		{http.StatusConflict, "DELETE", "/consumer-groups/g/stale-progress", `{"topic":"t","partition":0}`},
 		{http.StatusConflict, "DELETE", "/consumer-groups/g/detached-progress", `{"topic":"t","partition":0}`},
 		{http.StatusBadRequest, "GET", "/topics/t/messages?from_time=9999-12-31T23:59:59Z", ""},

@@ -66,7 +66,7 @@ func TestTruncate_MessagesOnly(t *testing.T) {
 	send(t, p, "b", 30)
 	assignAll(t, db)
 
-	got, _, err := repo.FetchBatch(bg, "", []message.FetchRequest{{Topic: "a", Limit: 100}, {Topic: "b", Limit: 100}, {Topic: "b", Partition: 1, Limit: 100}})
+	got, _, err := repo.FetchBatch(bg, "", nil, []message.FetchRequest{{Topic: "a", Limit: 100}, {Topic: "b", Limit: 100}, {Topic: "b", Partition: 1, Limit: 100}})
 	require.NoError(t, err)
 	assert.Len(t, got, 30)
 	for _, m := range got {
@@ -192,6 +192,27 @@ func TestIsolation_ReadUncommittedRejected(t *testing.T) {
 	assert.ErrorContains(t, err, "READ-UNCOMMITTED")
 }
 
+// 设置了 sql_select_limit 的会话会截断查询结果而不报错，没有返回的消息会被当作不存在，须明确报错。
+func TestSession_SelectLimitRejected(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	send(t, newProducer(t, db), "t", 1)
+	for value, rejected := range map[string]bool{"1000": true, "18446744073709551615": false} {
+		limited := openDB(t, dbName(t, db), "sql_select_limit", value)
+		defer closeDB(limited)
+		_, assignErr := messagerepo.New(limited).AssignSeqs(bg, 10)
+		_, fetchErr := messagerepo.New(limited).Fetch(bg, "t", 0, 0, 10)
+		for _, err := range []error{assignErr, fetchErr} {
+			if rejected {
+				assert.ErrorContains(t, err, "sql_select_limit = 1000")
+			} else {
+				assert.NoError(t, err)
+			}
+		}
+	}
+}
+
 // 会话时区处于夏令时回拨后的重复一小时内，seq 仍不得小于当前的 Unix 微秒数。
 func TestSequencer_DaylightSaving(t *testing.T) {
 	t.Parallel()
@@ -222,7 +243,7 @@ func TestFetch_Unread(t *testing.T) {
 	send(t, newProducer(t, db), "t", 9) // 轮询，每个分区 3 条
 	assignAll(t, db)
 	unread := func(limits ...int) (got int, ret []bool) {
-		ms, unread, err := repo.FetchBatch(bg, "", lo.Map(limits, func(n, i int) message.FetchRequest {
+		ms, unread, err := repo.FetchBatch(bg, "", nil, lo.Map(limits, func(n, i int) message.FetchRequest {
 			return message.FetchRequest{Topic: "t", Partition: uint(i), Limit: n}
 		}))
 		require.NoError(t, err)
@@ -240,7 +261,7 @@ func TestFetch_Unread(t *testing.T) {
 	})...)
 	require.NoError(t, err)
 	assignAll(t, db)
-	ms, more, err := repo.FetchBatch(bg, "", []message.FetchRequest{{Topic: "big", Limit: 100}})
+	ms, more, err := repo.FetchBatch(bg, "", nil, []message.FetchRequest{{Topic: "big", Limit: 100}})
 	require.NoError(t, err)
 	assert.Less(t, len(ms), 3)
 	assert.True(t, more[types.PartitionInfo{Topic: "big"}])
@@ -265,7 +286,7 @@ func TestFetch_RecoversAfterFailures(t *testing.T) {
 		return message.FetchRequest{Topic: "t", Partition: uint(i), Limit: 500}
 	})
 	fetch := func(ctx context.Context) int {
-		got, _, err := repo.FetchBatch(ctx, "", requests)
+		got, _, err := repo.FetchBatch(ctx, "", nil, requests)
 		require.Equal(t, ctx.Err() != nil, err != nil, err)
 		return len(got)
 	}

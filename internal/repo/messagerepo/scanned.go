@@ -19,6 +19,8 @@ import (
 //
 // 消费序号按可见的顺序递增（见 AssignSeqs），因此该结论一直成立，之后只需查出 seq 之后编号的批次，一次扫描即可得知哪些分区有新消息。
 // 逐个分区查询则每个约需 20 微秒，消费者的分区多时，每条消息都要占用数据库数毫秒的 CPU。
+//
+// ends 只包含上次拉取时仍持有的分区，见 retain
 type scanned struct {
 	serverID string // 所在的数据库实例，切换后序号可能回退
 	seq      int64
@@ -62,6 +64,18 @@ func (s *scanned) covers(req message.FetchRequest) bool {
 	}
 	end, ok := s.ends[partitionOf(req)]
 	return ok && req.AfterSeq >= end
+}
+
+// retain 只保留仍持有的分区。Topic 可能删除后以不同的大小写重建，数据库视为同一个：若新旧名称同时在 ends 中，
+// 以旧名称写入的批次（生产者缓存着旧的元数据）就会归到旧名称，而当作新名称没有消息
+func (s *scanned) retain(assigned []types.PartitionInfo) *scanned {
+	if s == nil {
+		return nil
+	}
+	held := lo.Keyify(assigned)
+	ret := *s
+	ret.ends = lo.PickBy(s.ends, func(p types.PartitionInfo, _ int64) bool { return lo.HasKey(held, p) })
+	return &ret
 }
 
 // next 返回 seq 之前的范围：found 为期间编号的批次，涉及的分区不再列入
@@ -204,8 +218,8 @@ func (q *batchQuery) group(s *scanned, rows []batchRow) (found map[types.Partiti
 //
 // 已知此前没有消息的分区用一次扫描查出（见 scanned），其余的逐个查询，合并为一条语句：各分支仍各自只读索引中的所需部分，
 // 数据库的工作量不变，但网络往返次数不再随分区数增长；否则分区多且网络延迟高的消费者会一直超过 PollFetchTimeout，永远无法消费。
-func (r *mysqlRepo) nextRefs(ctx context.Context, serverID string, requests []message.FetchRequest) ([][]messageRef, error) {
-	known := r.loadScanned()
+func (r *mysqlRepo) nextRefs(ctx context.Context, serverID string, assigned []types.PartitionInfo, requests []message.FetchRequest) ([][]messageRef, error) {
+	known := r.loadScanned().retain(assigned)
 	if known != nil && known.serverID != serverID {
 		known = nil
 	}

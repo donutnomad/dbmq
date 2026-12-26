@@ -30,7 +30,7 @@ const (
 	idChunkSize     = 1000 // 单条 SQL 中 IN 列表的 ID 数
 	fetchChunkSize  = 100  // 单条 SQL 中查询的分区数
 	hasNewChunkSize = 1000 // HasNew 单条 SQL 中查询的分区数，单条语句最多 65535 个参数
-	recentBatches   = 1000 // HasNew 在最近多少个批次中查找未编号的
+	recentBatches   = 200  // HasNew 在最近多少个批次中查找未编号的
 
 	// insertChunkBytes 单条 INSERT 的大致字节数。服务端的 max_allowed_packet 可能只有几 MB，超出时会断开连接
 	insertChunkBytes = 1 << 20
@@ -42,7 +42,7 @@ type mysqlRepo struct {
 	db interfaces.DB
 	// 服务端 auto_increment_increment 的缓存，见 CreateBatch
 	idIncrement atomic.Int64
-	isolationOK atomic.Bool             // 见 checkIsolation
+	sessionOK   atomic.Bool             // 见 checkSession
 	scanned     atomic.Pointer[scanned] // 上次拉取时已确认的范围，可能为 nil
 
 	assignMu      sync.Mutex // 保护以下字段，见 AssignSeqs
@@ -262,26 +262,34 @@ func topicsUnchanged(messages []*message.Message) string {
 }
 
 func (r *mysqlRepo) Fetch(ctx context.Context, topic string, partition uint, afterSeq int64, limit int) ([]*message.Message, error) {
-	messages, _, err := r.FetchBatch(ctx, "", []message.FetchRequest{{Topic: topic, Partition: partition, AfterSeq: afterSeq, Limit: limit}})
+	messages, _, err := r.FetchBatch(ctx, "", nil, []message.FetchRequest{{Topic: topic, Partition: partition, AfterSeq: afterSeq, Limit: limit}})
 	return messages, err
 }
 
 type messageRef struct{ id, seq, size int64 }
 
-// checkIsolation 拒绝默认隔离级别为 READ UNCOMMITTED 的连接：编号执行到一半时，会先读到较大的 seq，
-// 消费位置前进后，较小的 seq 会被永久越过；编号器也会给未提交的批次编号
-func (r *mysqlRepo) checkIsolation(ctx context.Context) error {
-	if r.isolationOK.Load() {
+// checkSession 拒绝以下连接：
+//   - 默认隔离级别为 READ UNCOMMITTED：编号执行到一半时，会先读到较大的 seq，消费位置前进后，较小的 seq 会被永久越过；
+//     编号器也会给未提交的批次编号
+//   - 设置了 sql_select_limit：查询结果被截断而不报错，没有返回的消息会被当作不存在而越过
+func (r *mysqlRepo) checkSession(ctx context.Context) error {
+	if r.sessionOK.Load() {
 		return nil
 	}
-	var level string
-	if err := r.db.WithContext(ctx).Raw("SELECT @@transaction_isolation").Scan(&level).Error; err != nil {
+	var session struct {
+		Isolation string
+		RowLimit  uint64
+	}
+	if err := r.db.WithContext(ctx).Raw("SELECT @@transaction_isolation AS isolation, @@sql_select_limit AS row_limit").Scan(&session).Error; err != nil {
 		return err
 	}
-	if level == "READ-UNCOMMITTED" {
+	if session.Isolation == "READ-UNCOMMITTED" {
 		return errors.New("transaction isolation level READ-UNCOMMITTED would lose messages, use READ-COMMITTED or REPEATABLE-READ")
 	}
-	r.isolationOK.Store(true)
+	if session.RowLimit != math.MaxUint64 {
+		return fmt.Errorf("sql_select_limit = %d would truncate results and lose messages, add sql_select_limit=%d to the DSN to restore the default", session.RowLimit, uint64(math.MaxUint64))
+	}
+	r.sessionOK.Store(true)
 	return nil
 }
 
@@ -301,8 +309,8 @@ const (
 	rowOverhead   = 256 // 每条消息除消息体外的估计字节数。不计入的话，空消息体不受上限约束
 )
 
-func (r *mysqlRepo) FetchBatch(ctx context.Context, serverID string, requests []message.FetchRequest) (ret []*message.Message, unread map[types.PartitionInfo]bool, err error) {
-	if err := r.checkIsolation(ctx); err != nil {
+func (r *mysqlRepo) FetchBatch(ctx context.Context, serverID string, assigned []types.PartitionInfo, requests []message.FetchRequest) (ret []*message.Message, unread map[types.PartitionInfo]bool, err error) {
+	if err := r.checkSession(ctx); err != nil {
 		return nil, nil, err
 	}
 	limit, share, start := r.fetchBytes.Load(), r.fetchShare.Load(), time.Now()
@@ -336,7 +344,7 @@ func (r *mysqlRepo) FetchBatch(ctx context.Context, serverID string, requests []
 	}
 	unread = make(map[types.PartitionInfo]bool)
 	for len(requests) > 0 {
-		pages, err := r.nextRefs(ctx, serverID, requests)
+		pages, err := r.nextRefs(ctx, serverID, assigned, requests)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -814,7 +822,7 @@ func deleteByIDs(tx *gorm.DB, table string, ids []int64, where string, args ...a
 func (r *mysqlRepo) AssignSeqs(ctx context.Context, limit int) (n int, err error) {
 	r.assignMu.Lock()
 	defer r.assignMu.Unlock()
-	if err := r.checkIsolation(ctx); err != nil {
+	if err := r.checkSession(ctx); err != nil {
 		return 0, err
 	}
 	// 删除 Topic 时可能死锁

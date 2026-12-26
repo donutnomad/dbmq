@@ -49,7 +49,8 @@ type ProducerConfig struct {
 	NotificationEnabled  bool          // 启用Redis实时通知优化. 这是一个"即发即忘"的操作，失败不影响消息发送
 	NotificationStateTTL time.Duration // 设置Redis中通知状态键的过期时间, 默认60秒, 精度为毫秒
 	TopicMetadataTTL     time.Duration // Topic 元数据缓存存活时间，默认30秒
-	// DB 数据库连接，用于消息持久化。可以传入已开启的事务，使消息与业务数据一起提交。
+	// DB 数据库连接，用于消息持久化。可以传入已开启的事务，使消息与业务数据一起提交；
+	// 也可以传入按 ctx 返回事务的 DB（写法见 example_test.go 的 txDB），不必为每个事务新建 Producer。
 	// 此时若主机在提交前断电，该事务及其锁会保留到会话的 wait_timeout（默认 8 小时），期间对消息表执行 DDL 会使所有收发排队，
 	// 须限制 DDL 的 lock_wait_timeout，也可缩短这些会话的 wait_timeout。
 	// 发送后不要只回滚到保存点（如 gorm 的嵌套事务返回错误）而继续执行该事务：REPEATABLE READ 下，MySQL 会锁住消息表的末尾，

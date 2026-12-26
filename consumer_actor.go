@@ -136,6 +136,7 @@ type deliveredState struct {
 	last   *delivery
 	at     time.Time
 	clock  time.Duration // 投递时的 pollClock，见 redeliverIn
+	again  bool          // 是重新投递，见 spaceOut
 	// 更早的一次投递，其中有消息之后没有再投递过，即 maxSeq 更大：一次拉取的总量有限，重新投递的可能比原来的少
 	prev *deliveredState
 }
@@ -1276,6 +1277,7 @@ func (a *ConsumerActor) recordDelivery(snap PollSnapshotResult, messages []Consu
 	}
 	for p, m := range last {
 		s := deliveredState{maxSeq: m.Seq, last: m.delivery, at: now, clock: clock}
+		_, s.again = a.uncommitted(snap, p)
 		if d, ok := a.delivered[p]; ok {
 			s.prev = &d
 		}
@@ -1311,7 +1313,7 @@ func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResu
 		})
 	}
 
-	allMessages, unread, err := a.messageRepo.FetchBatch(fetchCtx, snap.ServerID, requests)
+	allMessages, unread, err := a.messageRepo.FetchBatch(fetchCtx, snap.ServerID, snap.Assignment, requests)
 	if err != nil {
 		if errors.Is(err, message.ErrServerChanged) {
 			a.serverChanged(snap)
@@ -1323,11 +1325,6 @@ func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResu
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
-	}
-	for p := range unread { // 重新投递的分区：处理一直失败时，其后的消息投递不了，算作积压的话就一直不等待间隔
-		if _, again := a.uncommitted(snap, p); again {
-			unread[p] = false
-		}
 	}
 	maps.DeleteFunc(a.unread, func(p types.PartitionInfo, _ bool) bool { return !slices.Contains(snap.Assignment, p) })
 	maps.Copy(a.unread, unread) // 没有请求的分区保持不变：它们有未提交的消息，提交后仍须立即读取其余的
@@ -1508,29 +1505,49 @@ const uncommittedWatch = 5 * time.Second
 // spaceOut 使两次投递至少间隔 MinPollInterval，把期间到达的消息合并为一次拉取，并返回是否多半已有新消息，即等待过或有积压。
 //
 // 启用通知时，每条消息都会唤醒订阅它的每个消费组，每次唤醒需要数条查询：每秒只有几十条消息、但消费组较多时，
-// 数据库的 CPU 几乎全部用于此。有积压时不等待；间隔包括使用方的处理时间，消息较少或处理较慢时也不增加延迟。
+// 数据库的 CPU 几乎全部用于此。有积压时不等待，等待期间因提交而可以读取积压的也立即返回。
+// 间隔包括使用方的处理时间，消息较少或处理较慢时也不增加延迟。
 // 未启用通知时，Poll 等满 timeout 才检查一次，不需要限制
 func (a *ConsumerActor) spaceOut(ctx context.Context, timeout time.Duration) (bool, error) {
 	if timeout <= 0 || a.customWaiter {
 		return false, nil
 	}
-	backlog := lo.Contains(lo.Values(a.unread), true)
+	unread := lo.Filter(lo.Keys(a.unread), func(p types.PartitionInfo, _ int) bool { return a.unread[p] })
 	wait := min(time.Until(a.deliveredAt.Add(a.config.GetMinPollInterval())), timeout)
-	if a.notifier == nil || wait <= 0 || lo.SomeBy(lo.Keys(a.unread), func(p types.PartitionInfo) bool {
-		return a.unread[p] && time.Since(a.delivered[p].at) < backlogHold
-	}) {
-		return backlog, nil
+	if a.notifier == nil || wait <= 0 {
+		return lo.SomeBy(unread, func(p types.PartitionInfo) bool { return !a.delivered[p].again }), nil
 	}
-	select {
-	case <-time.After(wait):
-		return true, nil
-	case <-ctx.Done():
-		return false, ctx.Err()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		var progressCh <-chan struct{}
+		if len(unread) > 0 {
+			progressCh = a.currentProgressCh() // 须在快照之前
+			snap, err := a.pollSnapshot(ctx, math.MaxInt64)
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			// 其他错误由之后的 Poll 报告
+			if err == nil && lo.SomeBy(unread, func(p types.PartitionInfo) bool {
+				d, uncommitted := a.uncommitted(snap, p)
+				return !uncommitted || !d.again && time.Since(d.at) < backlogHold
+			}) {
+				return true, nil
+			}
+		}
+		select {
+		case <-timer.C:
+			return true, nil
+		case <-progressCh:
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
 	}
 }
 
-// backlogHold 投递多久之后，该分区的积压不再使 spaceOut 跳过间隔。提交之前读不到其余的积压，
-// 若在另一个 goroutine 中处理很久或一直失败，间隔对其他分区就一直不起作用
+// backlogHold 有积压的分区在投递之后多久以内，即使尚未提交，也不使 spaceOut 等待：多半很快就会提交，在业务事务中提交时又没有信号。
+// 更久的（在另一个 goroutine 中处理很慢）与重新投递的（可能一直失败），提交之前读不到其余的积压，
+// 若也不等待，间隔对其他分区就一直不起作用
 const backlogHold = time.Second
 
 // pauseBeforeError 在 Poll 返回错误之前稍等，否则使用方的 Poll 循环会空转。start 与 timeout 为 Poll 的开始时间与参数

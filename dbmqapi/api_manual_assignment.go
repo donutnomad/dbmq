@@ -3,6 +3,7 @@ package dbmqapi
 import (
 	"context"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/donutnomad/dbmq/internal/domain/manualassignment"
@@ -43,7 +44,7 @@ func (a *manualAssignmentAPI) Create(ctx context.Context, req CreateManualAssign
 	if err != nil {
 		return ManualAssignmentResp{}, err
 	}
-	if t == nil {
+	if t == nil || !strings.EqualFold(t.Name, req.Topic) { // 数据库还会忽略重音等，而分配时只忽略大小写
 		return ManualAssignmentResp{}, notFound("unknown topic: %s", req.Topic)
 	}
 	if *req.Partition >= t.PartitionCount {

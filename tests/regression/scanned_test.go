@@ -28,6 +28,13 @@ func serverUUID(t *testing.T, db *gorm.DB) (id string) {
 	return id
 }
 
+// partitionsIn 返回 requests 中的分区
+func partitionsIn(requests []message.FetchRequest) []types.PartitionInfo {
+	return lo.Map(requests, func(r message.FetchRequest, _ int) types.PartitionInfo {
+		return types.PartitionInfo{Topic: r.Topic, Partition: r.Partition}
+	})
+}
+
 func idsByPartition(ms []*message.Message) map[types.PartitionInfo][]int64 {
 	ret := make(map[types.PartitionInfo][]int64)
 	for _, m := range ms {
@@ -105,7 +112,7 @@ func TestFetch_ScanMatchesFullQuery(t *testing.T) {
 		plain := messagerepo.New(db) // 没有上次的记录，逐个分区查询
 		found, err := plain.HasNew(bg, requests)
 		require.NoError(t, err)
-		ms, _, err := plain.FetchBatch(bg, "", requests)
+		ms, _, err := plain.FetchBatch(bg, "", nil, requests)
 		require.NoError(t, err)
 		return idsByPartition(ms), found
 	}
@@ -114,11 +121,17 @@ func TestFetch_ScanMatchesFullQuery(t *testing.T) {
 	fetched, rounds := 0, 0
 	for deadline := time.Now().Add(duration); time.Now().Before(deadline); rounds++ {
 		var requests []message.FetchRequest
-		share := rand.IntN(4) // 其余的分区有未提交的消息，不拉取
+		var assigned []types.PartitionInfo
+		share := rand.IntN(4)             // 其余的分区有未提交的消息，不拉取
+		rebalanced := rand.IntN(200) == 0 // 或已移交给其他消费者，以后又移回
 		for _, topic := range topics {
 			for p := range uint(partitions) {
-				if rand.IntN(4) >= share {
-					info := types.PartitionInfo{Topic: topic, Partition: p}
+				info := types.PartitionInfo{Topic: topic, Partition: p}
+				fetch := rand.IntN(4) >= share
+				if fetch || !rebalanced {
+					assigned = append(assigned, info)
+				}
+				if fetch {
 					requests = append(requests, message.FetchRequest{Topic: topic, Partition: p, AfterSeq: position[info], Limit: lo.Sample([]int{1, 3, 100})})
 				}
 			}
@@ -136,7 +149,7 @@ func TestFetch_ScanMatchesFullQuery(t *testing.T) {
 			moved := lo.Sample(requests)
 			p := types.PartitionInfo{Topic: moved.Topic, Partition: moved.Partition}
 			moved.Limit = 1000
-			ms, _, err := messagerepo.New(db).FetchBatch(bg, "", []message.FetchRequest{moved})
+			ms, _, err := messagerepo.New(db).FetchBatch(bg, "", nil, []message.FetchRequest{moved})
 			require.NoError(t, err)
 			if len(ms) > 0 {
 				position[p] = lo.Sample(ms).Seq
@@ -149,7 +162,7 @@ func TestFetch_ScanMatchesFullQuery(t *testing.T) {
 		before, hadNew := full(requests)
 		found, err := repo.HasNew(bg, requests)
 		require.NoError(t, err)
-		ms, _, err := repo.FetchBatch(bg, server, requests)
+		ms, _, err := repo.FetchBatch(bg, server, assigned, requests)
 		require.NoError(t, err)
 		after, hasNew := full(requests)
 		require.True(t, found || !hadNew, "有新消息却没有查到")
@@ -202,7 +215,7 @@ func TestFetch_ScanInsteadOfEachPartition(t *testing.T) {
 	})
 	fetch := func() []*message.Message {
 		t.Helper()
-		ms, _, err := repo.FetchBatch(bg, server, requests)
+		ms, _, err := repo.FetchBatch(bg, server, partitionsIn(requests), requests)
 		require.NoError(t, err)
 		return ms
 	}
@@ -256,36 +269,47 @@ func TestFetch_ScanAfterHandover(t *testing.T) {
 		if step.position > 0 {
 			req.AfterSeq = seqs[step.position-1]
 		}
-		ms, _, err := repo.FetchBatch(bg, serverUUID(t, db), []message.FetchRequest{req})
+		ms, _, err := repo.FetchBatch(bg, serverUUID(t, db), []types.PartitionInfo{{Topic: "t"}}, []message.FetchRequest{req})
 		require.NoError(t, err)
 		require.Len(t, ms, step.want, "%+v", step)
 	}
 }
 
-// 数据库按不区分大小写匹配 Topic。批次中的名称与请求的不同时（如删除后以不同的大小写重建），不能漏掉。
-func TestFetch_ScanTopicNameVariants(t *testing.T) {
+// 数据库按不区分大小写匹配 Topic。批次中的名称与请求的不同时不能漏掉：Topic 删除后可以用不同的大小写重建，
+// 之后生产者缓存的元数据过期之前，仍以旧名称写入；消费者还持有其他 Topic 的分区时，保留着上次拉取的记录。
+func TestFetch_ScanTopicRenamed(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	server := serverUUID(t, db)
-	createTopic(t, db, "Orders", 2, nil)
+	createTopic(t, db, "orders", 2, nil)
+	createTopic(t, db, "x", 1, nil)
 	repo := messagerepo.New(db)
-	requests := []message.FetchRequest{{Topic: "Orders", Limit: 10}, {Topic: "Orders", Partition: 1, Limit: 10}}
-	ms, _, err := repo.FetchBatch(bg, server, requests)
-	require.NoError(t, err)
-	require.Empty(t, ms)
-	for i, name := range []string{"orders", "ORDERS"} {
-		require.NoError(t, db.Exec("UPDATE mq_topics SET topic_name = ?", name).Error)
-		require.NoError(t, repo.CreateBatch(bg, []*message.Message{{Topic: name, Partition: 1, Body: []byte("1")}}))
-		found, err := repo.HasNew(bg, requests)
+	requests := func(name string) []message.FetchRequest {
+		return []message.FetchRequest{{Topic: name, Limit: 10}, {Topic: name, Partition: 1, Limit: 10}, {Topic: "x", Limit: 10}}
+	}
+	fetch := func(name string) []*message.Message {
+		t.Helper()
+		ms, _, err := repo.FetchBatch(bg, server, partitionsIn(requests(name)), requests(name))
 		require.NoError(t, err)
-		require.True(t, found)
-		assignAll(t, db)
-		found, err = repo.HasNew(bg, requests)
-		require.NoError(t, err)
-		require.True(t, found)
-		ms, _, err = repo.FetchBatch(bg, server, requests)
-		require.NoError(t, err)
-		require.Len(t, ms, i+1)
-		require.Equal(t, "Orders", ms[0].Topic)
+		return ms
+	}
+	require.Empty(t, fetch("orders"))
+	written := 0
+	for _, name := range []string{"Orders", "ORDERS", "orders"} {
+		require.NoError(t, db.Exec("UPDATE mq_topics SET topic_name = ? WHERE topic_name = ?", name, name).Error)
+		require.Len(t, fetch(name), written)
+		for _, producer := range []string{"orders", "Orders"} {
+			require.NoError(t, repo.CreateBatch(bg, []*message.Message{{Topic: producer, Partition: 1, Body: []byte("1")}}))
+			written++
+			for range 2 { // 编号之前、之后
+				found, err := repo.HasNew(bg, requests(name))
+				require.NoError(t, err)
+				require.True(t, found)
+				assignAll(t, db)
+			}
+			ms := fetch(name)
+			require.Len(t, ms, written, "请求 %s，写入 %s", name, producer)
+			require.Equal(t, name, ms[0].Topic)
+		}
 	}
 }

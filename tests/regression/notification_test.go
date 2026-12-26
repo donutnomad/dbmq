@@ -555,6 +555,41 @@ func TestPoll_SpacingBacklogAndSparse(t *testing.T) {
 	}
 }
 
+// 有积压时不得等待间隔：在业务事务中提交而每批处理超过 1 秒时；因单次拉取的总字节数有限，本次没有取到的分区也算。
+func TestPoll_SpacingReadableBacklog(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		partitions, size int
+		process          time.Duration
+	}{"事务中提交": {1, 10, 1200 * time.Millisecond}, "超过单次的字节数": {4, 5 << 20, 0}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db, rdb, topic := newDB(t), newRedis(t), fmt.Sprintf("regression-space-%d", time.Now().UnixNano())
+			createTopic(t, db, topic, c.partitions, nil)
+			startCoordinator(t, db)
+			p := newProducer(t, db)
+			for range 4 {
+				_, err := p.Send(bg, dbmq.ProducerMessage{Topic: topic, Value: []byte(`"` + strings.Repeat("x", c.size) + `"`)})
+				require.NoError(t, err)
+			}
+			waitNumbered(t, db)
+			consumer := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, Redis: rdb, NotificationEnabled: true, GroupID: "g", PollFetchLimit: 1, MinPollInterval: 5 * time.Second}, topic)
+			waitReady(t, consumer)
+			for received := 0; received < 4; {
+				start := time.Now()
+				ms, err := consumer.Poll(bg, 30*time.Second)
+				require.NoError(t, err)
+				require.Less(t, time.Since(start), 3*time.Second)
+				received += len(ms)
+				time.Sleep(c.process)
+				require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+					return consumer.CommitMessages(context.WithValue(bg, txKey{}, tx), ms...)
+				}))
+			}
+		})
+	}
+}
+
 // 间隔之后直接拉取时，不得重投正在另一个 goroutine 中处理的消息，即使处理时间已超过 timeout。
 func TestPoll_SpacingKeepsInFlight(t *testing.T) {
 	t.Parallel()
@@ -562,16 +597,16 @@ func TestPoll_SpacingKeepsInFlight(t *testing.T) {
 	createTopic(t, db, topic, 1, nil)
 	startCoordinator(t, db)
 	p := newProducer(t, db)
-	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: true, GroupID: "g", MinPollInterval: 1600 * time.Millisecond}, topic)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: true, GroupID: "g", MinPollInterval: 2600 * time.Millisecond}, topic)
 	waitReady(t, c)
 	send(t, p, topic, 1)
 	first := poll(t, c)
 	require.Len(t, first, 1)
-	time.Sleep(1500 * time.Millisecond) // 处理
+	time.Sleep(2500 * time.Millisecond) // 处理
 	next := send(t, p, topic, 1)
 	assignAll(t, db)
 	time.AfterFunc(500*time.Millisecond, func() { _ = c.CommitMessages(bg, first...) })
-	ms, err := c.Poll(bg, time.Second)
+	ms, err := c.Poll(bg, 2*time.Second)
 	require.NoError(t, err)
 	require.Len(t, ms, 1)
 	require.Equal(t, next[0], ms[0].ID, "正在处理的消息被提前重投")

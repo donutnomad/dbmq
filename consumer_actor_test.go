@@ -278,7 +278,7 @@ func (m *mockMessageRepo) Fetch(ctx context.Context, topic string, partition uin
 	return nil, nil
 }
 
-func (m *mockMessageRepo) FetchBatch(ctx context.Context, _ string, requests []message.FetchRequest) ([]*message.Message, map[types.PartitionInfo]bool, error) {
+func (m *mockMessageRepo) FetchBatch(ctx context.Context, _ string, _ []types.PartitionInfo, requests []message.FetchRequest) ([]*message.Message, map[types.PartitionInfo]bool, error) {
 	m.mu.Lock()
 	m.fetchBatchCalls = append(m.fetchBatchCalls, fetchBatchCall{requests: requests})
 	fn := m.fetchBatchFn
@@ -2619,6 +2619,47 @@ func TestConsumer_Poll_SlowBacklogSpacedOut(t *testing.T) {
 	require.NoError(t, c.CommitMessages(t.Context(), slow...))
 	ms, _ := poll()
 	require.Len(t, ms, 5, "提交后须继续读取其余的积压")
+}
+
+// 其余的积压在提交后即可读取，此时不得等待间隔：处理一批的时间再长，或重新投递过一次才成功，都是如此
+func TestConsumer_Poll_CommittedBacklogNotSpacedOut(t *testing.T) {
+	const timeout = 4 * time.Second
+	for name, c := range map[string]struct {
+		process time.Duration // 处理一批的时间
+		fail    bool          // 首次处理失败，重新投递后才提交
+		async   bool          // 在另一个 goroutine 中处理，下一次 Poll 等待间隔期间才提交
+	}{
+		"处理较慢":  {process: backlogHold + 100*time.Millisecond},
+		"重新投递过": {fail: true},
+		"异步提交":  {process: backlogHold + 100*time.Millisecond, async: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			consumer, mocks, last := newSpacedActor(t, time.Hour)
+			last[types.PartitionInfo{Topic: "t"}] = 15
+			mocks.message.hasNew = true
+			ms, err := consumer.Poll(t.Context(), timeout)
+			require.NoError(t, err)
+			require.Len(t, ms, 5)
+			if c.fail {
+				ms, err = consumer.Poll(t.Context(), 100*time.Millisecond)
+				require.NoError(t, err)
+				require.Len(t, ms, 5)
+			}
+			time.Sleep(c.process)
+			if c.async {
+				time.AfterFunc(200*time.Millisecond, func() { _ = consumer.CommitMessages(t.Context(), ms...) })
+			} else {
+				require.NoError(t, consumer.CommitMessages(t.Context(), ms...))
+			}
+			start := time.Now()
+			next, err := consumer.Poll(t.Context(), timeout)
+			require.NoError(t, err)
+			require.Len(t, next, 5)
+			require.EqualValues(t, 6, next[0].Seq)
+			require.Less(t, time.Since(start), timeout/2, "有积压时不应等待间隔")
+		})
+	}
 }
 
 // 等满间隔后拉取扑空时，重置合并状态之前不必再检查一次：两条消息的间隔较长时，每条消息都会多一次查询
