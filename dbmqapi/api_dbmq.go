@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/donutnomad/dbmq"
@@ -350,7 +351,7 @@ func (a *dbmqAPI) ResendMessages(ctx context.Context, req ResendMessagesReq) (Re
 			continue
 		}
 
-		if originalMsg == nil {
+		if originalMsg == nil || msgItem.Topic != "" && !strings.EqualFold(msgItem.Topic, originalMsg.Topic) {
 			errMsg := "message not found"
 			result.Error = &errMsg
 			results = append(results, result)

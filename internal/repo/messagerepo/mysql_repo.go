@@ -30,6 +30,7 @@ const (
 	idChunkSize     = 1000 // 单条 SQL 中 IN 列表的 ID 数
 	fetchChunkSize  = 100  // 单条 SQL 中查询的分区数
 	hasNewChunkSize = 1000 // HasNew 单条 SQL 中查询的分区数，单条语句最多 65535 个参数
+	recentBatches   = 1000 // HasNew 在最近多少个批次中查找未编号的
 
 	// insertChunkBytes 单条 INSERT 的大致字节数。服务端的 max_allowed_packet 可能只有几 MB，超出时会断开连接
 	insertChunkBytes = 1 << 20
@@ -41,7 +42,8 @@ type mysqlRepo struct {
 	db interfaces.DB
 	// 服务端 auto_increment_increment 的缓存，见 CreateBatch
 	idIncrement atomic.Int64
-	isolationOK atomic.Bool // 见 checkIsolation
+	isolationOK atomic.Bool             // 见 checkIsolation
+	scanned     atomic.Pointer[scanned] // 上次拉取时已确认的范围，可能为 nil
 
 	assignMu      sync.Mutex // 保护以下字段，见 AssignSeqs
 	purgeLagging  bool
@@ -338,11 +340,16 @@ func (r *mysqlRepo) FetchBatch(ctx context.Context, serverID string, requests []
 		if err != nil {
 			return nil, nil, err
 		}
-		taken := takeWithin(pages, budget)
+		more := make([]bool, len(pages))
 		for i, refs := range pages {
-			full := len(refs) == requests[i].Limit
-			capped = capped || share > shareUnit && full
-			unread[types.PartitionInfo{Topic: requests[i].Topic, Partition: requests[i].Partition}] = full || taken[i] < len(refs)
+			if more[i] = len(refs) > requests[i].Limit; more[i] {
+				pages[i] = refs[:requests[i].Limit]
+			}
+			capped = capped || share > shareUnit && more[i]
+		}
+		taken := takeWithin(pages, budget)
+		for i, req := range requests {
+			unread[types.PartitionInfo{Topic: req.Topic, Partition: req.Partition}] = more[i] || taken[i] < len(pages[i])
 		}
 		found, err := r.findMessages(ctx, serverID, requests, lo.Map(pages, func(refs []messageRef, i int) []messageRef { return refs[:taken[i]] }))
 		if err != nil {
@@ -368,7 +375,7 @@ func (r *mysqlRepo) FetchBatch(ctx context.Context, serverID string, requests []
 			case n > 0 || len(refs) == 0:
 			case taken[i] == 0:
 				skipped = append(skipped, req)
-			case taken[i] < len(refs) || len(refs) == req.Limit:
+			case taken[i] < len(refs) || more[i]:
 				req.AfterSeq = refs[taken[i]-1].seq
 				retry = append(retry, req)
 			}
@@ -427,72 +434,22 @@ func takeWithin(pages [][]messageRef, budget int64) []int {
 	return taken
 }
 
-// serverChanged 表示实例不符的行的 idx。读取消息的语句都附带一个分支，只在实例不符时返回这样一行，不增加往返。
-// 每条语句都须核对：若读取位置之后才切换，新实例上同一 ID 可能是其他消息
-const serverChanged = -1
-
-// nextRefs 返回各分区 AfterSeq 之后最多 Limit 条消息的位置，按 seq 升序。
-// 合并多个分区的查询：各分支仍各自只读索引中的所需部分，数据库的工作量不变，但网络往返次数不再随分区数增长；
-// 逐个查询时，分区多且网络延迟高的消费者会一直超过 PollFetchTimeout，永远无法消费。
-func (r *mysqlRepo) nextRefs(ctx context.Context, serverID string, requests []message.FetchRequest) ([][]messageRef, error) {
-	type row struct {
-		Idx     int `gorm:"column:idx"`
-		BatchPO `gorm:"embedded"`
-	}
-	batches := make([][]BatchPO, len(requests))
-	for start := 0; start < len(requests); start += fetchChunkSize {
-		chunk := requests[start:min(start+fetchChunkSize, len(requests))]
-		selects := make([]string, len(chunk))
-		var args []any
-		for i, req := range chunk {
-			selects[i] = "(SELECT ? AS idx, `first_id`, `last_id`, `last_seq`, `size_bytes` FROM " + BatchPO{}.TableName() + " FORCE INDEX (`idx_consume`)" +
-				" WHERE `topic` = ? AND `partition` = ? AND `last_seq` > ? ORDER BY `last_seq` ASC LIMIT ?)"
-			args = append(args, start+i, req.Topic, req.Partition, req.AfterSeq, req.Limit)
-		}
-		if serverID != "" {
-			selects = append(selects, "(SELECT ?, 0, 0, 0, 0 FROM DUAL WHERE @@server_uuid <> ?)")
-			args = append(args, serverChanged, serverID)
-		}
-		var rows []row
-		if err := r.db.WithContext(ctx).Raw(strings.Join(selects, " UNION ALL "), args...).Scan(&rows).Error; err != nil {
-			return nil, err
-		}
-		if slices.ContainsFunc(rows, func(r row) bool { return r.Idx == serverChanged }) {
-			return nil, message.ErrServerChanged
-		}
-		for _, row := range rows {
-			batches[row.Idx] = append(batches[row.Idx], row.BatchPO)
-		}
-	}
-	pages := make([][]messageRef, len(requests))
-	for i, req := range requests {
-		slices.SortFunc(batches[i], func(a, b BatchPO) int { return cmp.Compare(*a.LastSeq, *b.LastSeq) })
-		pages[i] = refsAfter(batches[i], req)
-	}
-	return pages, nil
-}
-
-// refsAfter 返回 batches（按 seq 升序）中 AfterSeq 之后最多 Limit 条消息的位置
-func refsAfter(batches []BatchPO, req message.FetchRequest) []messageRef {
-	var refs []messageRef
-	for _, b := range batches {
-		firstSeq := *b.LastSeq - (b.LastID - b.FirstID)
-		size := b.SizeBytes/(b.LastID-b.FirstID+1) + rowOverhead // 批次只记录总大小，取平均值
-		for seq := max(firstSeq, req.AfterSeq+1); seq <= *b.LastSeq; seq++ {
-			if len(refs) == req.Limit {
-				return refs
-			}
-			refs = append(refs, messageRef{id: b.LastID - (*b.LastSeq - seq), seq: seq, size: size})
-		}
-	}
-	return refs
-}
-
 // HasNew 只在最近的批次中查找未编号的批次。
 // 按 last_seq IS NULL 走索引的话，长事务期间会逐条扫过无法 purge 的旧条目（见 AssignSeqs）。
 // 编号之前有大量其他批次写入时会漏判，由消费者在收到通知后持续检查来弥补，编号后即可正常拉取。
 func (r *mysqlRepo) HasNew(ctx context.Context, requests []message.FetchRequest) (bool, error) {
-	for chunk := range slices.Chunk(requests, hasNewChunkSize) {
+	known := r.loadScanned()
+	covered, rest := lo.FilterReject(requests, func(req message.FetchRequest, _ int) bool { return known.covers(req) })
+	if len(covered) > 0 {
+		found, ok, err := r.hasNewSince(ctx, known, covered)
+		if err != nil || found {
+			return found, err
+		}
+		if !ok {
+			rest = requests
+		}
+	}
+	for chunk := range slices.Chunk(rest, hasNewChunkSize) {
 		if found, err := r.hasNew(ctx, chunk); found || err != nil {
 			return found, err
 		}
@@ -500,8 +457,32 @@ func (r *mysqlRepo) HasNew(ctx context.Context, requests []message.FetchRequest)
 	return false, nil
 }
 
+// hasNewSince 用一次扫描检查 known 覆盖的分区（见 scanned），ok 为 false 时须逐个分区查询
+func (r *mysqlRepo) hasNewSince(ctx context.Context, known *scanned, requests []message.FetchRequest) (found, ok bool, err error) {
+	q := newBatchQuery(known.serverID)
+	q.addScan(known, scanLimit(len(requests)))
+	q.addPending(known)
+	rows, seq, err := q.run(r.db.WithContext(ctx))
+	if errors.Is(err, message.ErrServerChanged) {
+		r.scanned.Store(nil)
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	batches, pending, ok := q.group(known, rows)
+	if !ok {
+		r.scanned.Store(known.paused())
+		return false, false, nil
+	}
+	r.scanned.Store(known.next(seq, batches))
+	return slices.ContainsFunc(requests, func(req message.FetchRequest) bool {
+		p := partitionOf(req)
+		return pending[p] || slices.ContainsFunc(batches[p], func(b BatchPO) bool { return *b.LastSeq > req.AfterSeq })
+	}), true, nil
+}
+
 func (r *mysqlRepo) hasNew(ctx context.Context, requests []message.FetchRequest) (bool, error) {
-	const recentBatches = 1000
 	var conditions, partitions []string
 	var args, partitionArgs []any
 	for _, req := range requests {
@@ -537,14 +518,14 @@ func (r *mysqlRepo) findMessages(ctx context.Context, serverID string, requests 
 		}
 		if serverID != "" {
 			selects = append(selects, "(SELECT ?, m.* FROM (SELECT 1) one LEFT JOIN "+MessagePO{}.TableName()+" m ON FALSE WHERE @@server_uuid <> ?)")
-			args = append(args, serverChanged, serverID)
+			args = append(args, idxServerChanged, serverID)
 		}
 		var rows []row
 		// 必须先检查错误：读取某行时 ctx 到期的话，gorm 会在该行中填入其他查询留下的值，用其中的 idx 取下标会越界
 		if err := r.db.WithContext(ctx).Raw(strings.Join(selects, " UNION ALL "), args...).Scan(&rows).Error; err != nil {
 			return err
 		}
-		if slices.ContainsFunc(rows, func(r row) bool { return r.Idx == serverChanged }) {
+		if slices.ContainsFunc(rows, func(r row) bool { return r.Idx == idxServerChanged }) {
 			return message.ErrServerChanged
 		}
 		for i := range rows {

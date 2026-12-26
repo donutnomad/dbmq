@@ -104,7 +104,7 @@ type PartitionStats struct {
 // CreateTopicReq 创建 Topic 请求
 type CreateTopicReq struct {
 	Name          string          `json:"name" binding:"required,min=1,max=255"`  // Topic 名称
-	NumPartitions uint            `json:"numPartitions" binding:"required,min=1"` // 分区数量
+	NumPartitions uint            `json:"numPartitions" binding:"required,min=1"` // 分区数量，最多 100000
 	Config        *TopicConfigReq `json:"config,omitempty"`                       // Topic 配置
 }
 

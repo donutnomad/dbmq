@@ -256,6 +256,7 @@ type mockMessageRepo struct {
 	fetchedMessages  []*message.Message
 	fetchMessagesErr error
 	hasNew           bool
+	hasNewCalls      int
 	fetchBatchFn     func(context.Context, []message.FetchRequest) ([]*message.Message, error)
 }
 
@@ -322,6 +323,7 @@ func (m *mockMessageRepo) getLatestSeqsCallCount() int {
 func (m *mockMessageRepo) HasNew(ctx context.Context, requests []message.FetchRequest) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.hasNewCalls++
 	return m.hasNew, nil
 }
 
@@ -2526,45 +2528,117 @@ func TestConsumer_PollLoop_ZeroTimeoutDoesNotSpin(t *testing.T) {
 	assert.LessOrEqual(t, len(mocks.message.fetchBatchCalls), 12)
 }
 
-// 攒几次 Poll 再一起提交时，之后的 Poll 只读取其他分区，不能因此忘记前面的分区还有积压而等待间隔。
-func TestConsumerActor_Poll_BacklogNotSpacedOut(t *testing.T) {
-	mocks := newMockConsumerRepos()
+// newSpacedActor 返回已分到 Topic t 的两个分区、启用通知的消费者。last 为各分区最后一条消息的 seq，从 1 开始，调用期间不能并发修改
+func newSpacedActor(t *testing.T, interval time.Duration) (c *Consumer, mocks *mockConsumerRepos, last map[types.PartitionInfo]int64) {
+	mocks, last = newMockConsumerRepos(), make(map[types.PartitionInfo]int64)
 	fakeClock := NewFakeClock(time.Now())
-	actor := NewConsumerActor(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Second, PollFetchLimit: 5, MinPollInterval: time.Hour},
+	actor := NewConsumerActor(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Second, PollFetchLimit: 5, MinPollInterval: interval},
 		WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock), WithNotifier(NewFakeNotifier()))
-	backlog, quiet := types.PartitionInfo{Topic: "t"}, types.PartitionInfo{Topic: "t", Partition: 1}
-	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 1, AssignedPartitions: []types.PartitionInfo{backlog, quiet}})
+	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 1, AssignedPartitions: []types.PartitionInfo{{Topic: "t"}, {Topic: "t", Partition: 1}}})
 	actor.Start()
-	defer actor.Stop()
+	t.Cleanup(actor.Stop)
 	actor.SubscribeTopics("t")
 	require.Eventually(t, func() bool { fakeClock.Advance(2 * time.Second); return getActorState(t, actor).State == StateReady }, 3*time.Second, 20*time.Millisecond)
-
-	last := map[types.PartitionInfo]int64{backlog: 15}
 	mocks.message.fetchBatchFn = func(_ context.Context, requests []message.FetchRequest) (ret []*message.Message, _ error) {
 		for _, r := range requests {
-			p := types.PartitionInfo{Topic: r.Topic, Partition: r.Partition}
-			for seq := r.AfterSeq + 1; seq <= min(r.AfterSeq+int64(r.Limit), last[p]); seq++ {
+			for seq := r.AfterSeq + 1; seq <= min(r.AfterSeq+int64(r.Limit), last[types.PartitionInfo{Topic: r.Topic, Partition: r.Partition}]); seq++ {
 				ret = append(ret, &message.Message{ID: seq, Seq: seq, Topic: r.Topic, Partition: r.Partition})
 			}
 		}
 		return ret, nil
 	}
+	return &Consumer{config: actor.config, actor: actor}, mocks, last
+}
+
+// 攒几次 Poll 再一起提交时，之后的 Poll 只读取其他分区，不能因此忘记前面的分区还有积压而等待间隔。
+func TestConsumer_Poll_BacklogNotSpacedOut(t *testing.T) {
+	c, mocks, last := newSpacedActor(t, time.Hour)
 	poll := func() []ConsumerMessage {
 		t.Helper()
 		start := time.Now()
-		ms, err := actor.Poll(t.Context(), 5*time.Second)
+		ms, err := c.Poll(t.Context(), 5*time.Second)
 		require.NoError(t, err)
 		require.Less(t, time.Since(start), 2*time.Second, "有积压时不应等待间隔")
 		return ms
 	}
+	last[types.PartitionInfo{Topic: "t"}] = 15
 	mocks.message.hasNew = true
 	first := poll()
 	require.Len(t, first, 5)
-	last[quiet] = 1
+	last[types.PartitionInfo{Topic: "t", Partition: 1}] = 1
 	second := poll()
 	require.Len(t, second, 1)
-	require.NoError(t, (&Consumer{config: actor.config, actor: actor}).CommitMessages(t.Context(), append(first, second...)...))
+	require.NoError(t, c.CommitMessages(t.Context(), append(first, second...)...))
 	require.Len(t, poll(), 5)
+}
+
+// 一个分区处理一直失败、其后积压满一批时，积压在它成功之前投递不了，其他分区的间隔须照常生效
+func TestConsumer_Poll_FailingBacklogSpacedOut(t *testing.T) {
+	c, mocks, last := newSpacedActor(t, time.Hour)
+	const timeout = 300 * time.Millisecond
+	last[types.PartitionInfo{Topic: "t"}] = 15
+	mocks.message.hasNew = true
+	for range 2 { // 第二次为重新投递
+		ms, err := c.Poll(t.Context(), timeout)
+		require.NoError(t, err)
+		require.Len(t, ms, 5)
+	}
+	last[types.PartitionInfo{Topic: "t", Partition: 1}] = 1
+	start := time.Now()
+	ms, err := c.Poll(t.Context(), timeout)
+	require.NoError(t, err)
+	require.NotEmpty(t, ms)
+	assert.GreaterOrEqual(t, time.Since(start), timeout-10*time.Millisecond)
+}
+
+// 有积压的分区在另一个 goroutine 中处理很久而未提交时，其他分区的间隔同样须生效，不能等到它重新投递
+func TestConsumer_Poll_SlowBacklogSpacedOut(t *testing.T) {
+	const interval = 300 * time.Millisecond
+	c, mocks, last := newSpacedActor(t, interval)
+	last[types.PartitionInfo{Topic: "t"}] = 15
+	mocks.message.hasNew = true
+	poll := func() ([]ConsumerMessage, time.Duration) {
+		t.Helper()
+		start := time.Now()
+		ms, err := c.Poll(t.Context(), time.Minute)
+		require.NoError(t, err)
+		return ms, time.Since(start)
+	}
+	slow, _ := poll()
+	require.Len(t, slow, 5)
+	time.Sleep(backlogHold)
+	for i := range int64(3) {
+		last[types.PartitionInfo{Topic: "t", Partition: 1}] = i + 1
+		ms, took := poll()
+		require.Len(t, ms, 1)
+		if i > 0 { // 第一次距上次投递已超过间隔
+			assert.GreaterOrEqual(t, took, interval-10*time.Millisecond)
+		}
+		require.NoError(t, c.CommitMessages(t.Context(), ms...))
+	}
+	require.NoError(t, c.CommitMessages(t.Context(), slow...))
+	ms, _ := poll()
+	require.Len(t, ms, 5, "提交后须继续读取其余的积压")
+}
+
+// 等满间隔后拉取扑空时，重置合并状态之前不必再检查一次：两条消息的间隔较长时，每条消息都会多一次查询
+func TestConsumer_Poll_SparseChecksOnce(t *testing.T) {
+	c, mocks, last := newSpacedActor(t, 50*time.Millisecond)
+	n := &flakyNotifier{FakeNotifier: NewFakeNotifier()}
+	n.resets.Store(1)
+	c.actor.notifier, c.actor.waiter = n, n
+	last[types.PartitionInfo{Topic: "t"}] = 1
+	mocks.message.hasNew = true
+	ms, err := c.Poll(t.Context(), time.Second)
+	require.NoError(t, err)
+	require.Len(t, ms, 1)
+	require.NoError(t, c.CommitMessages(t.Context(), ms...))
+	mocks.message.hasNew, mocks.message.hasNewCalls = false, 0
+	ms, err = c.Poll(t.Context(), 200*time.Millisecond)
+	require.NoError(t, err)
+	require.Empty(t, ms)
+	assert.EqualValues(t, 2, n.resets.Load(), "须重置合并状态")
+	assert.Equal(t, 1, mocks.message.hasNewCalls, "重置之后仍须检查")
 }
 
 // ctx 的期限很短时（定时任务、单个请求中调用），PollLoop 也能收到积压的消息。
@@ -3352,6 +3426,8 @@ func TestNew_RequiresConfig(t *testing.T) {
 	require.ErrorContains(t, err, "ConsumerConfig.DB")
 	_, err = NewConsumer(ConsumerConfig{})
 	require.ErrorContains(t, err, "ConsumerConfig.GroupID")
+	_, err = NewConsumer(ConsumerConfig{GroupID: "g", ConsumeStrategy: 2})
+	require.ErrorContains(t, err, "ConsumerConfig.ConsumeStrategy", "可能直接取自配置文件，不得崩溃")
 	require.Panics(t, func() { NewCoordinator(CoordinatorConfig{LockTable: "t", NodeAddr: "a"}) })
 
 	var unset *gorm.DB // 没有赋值的变量，作为接口与 nil 比较并不相等

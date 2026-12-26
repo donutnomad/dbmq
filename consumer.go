@@ -69,6 +69,9 @@ func NewConsumer(config ConsumerConfig, opts ...ConsumerOption) (*Consumer, erro
 	if config.GroupID == "" { // 漏配的各个服务会共用同一个消费组，各收到一部分消息
 		return nil, errors.New("ConsumerConfig.GroupID is required")
 	}
+	if s := config.ConsumeStrategy; s != ConsumeFromEarliest && s != ConsumeFromLatest {
+		return nil, fmt.Errorf("invalid ConsumerConfig.ConsumeStrategy: %d", s)
+	}
 	config.DB = interfaces.Plain(config.DB)
 	if err := interfaces.CheckWritable(config.DB); err != nil {
 		return nil, err

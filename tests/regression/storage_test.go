@@ -6,6 +6,7 @@ import (
 	"context"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -210,6 +211,45 @@ func TestSequencer_DaylightSaving(t *testing.T) {
 	seqs := seqsOf(t, db, "t", 0)
 	require.Len(t, seqs, 1)
 	assert.GreaterOrEqual(t, seqs[0], int64(repeated)*1e6)
+}
+
+// 没有读完的分区须准确：漏报会使积压的消费等待间隔；恰好读满时误报，则 PollFetchLimit 很小的消费者从不等待，数据库负载很高
+func TestFetch_Unread(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	repo := messagerepo.New(db)
+	createTopic(t, db, "t", 3, nil)
+	send(t, newProducer(t, db), "t", 9) // 轮询，每个分区 3 条
+	assignAll(t, db)
+	unread := func(limits ...int) (got int, ret []bool) {
+		ms, unread, err := repo.FetchBatch(bg, "", lo.Map(limits, func(n, i int) message.FetchRequest {
+			return message.FetchRequest{Topic: "t", Partition: uint(i), Limit: n}
+		}))
+		require.NoError(t, err)
+		require.Len(t, unread, len(limits))
+		return len(ms), lo.Times(len(limits), func(i int) bool { return unread[types.PartitionInfo{Topic: "t", Partition: uint(i)}] })
+	}
+	n, got := unread(2, 3, math.MaxInt)
+	assert.Equal(t, 8, n)
+	assert.Equal(t, []bool{true, false, false}, got)
+
+	// 因总字节数的上限而没有读完
+	createTopic(t, db, "big", 1, nil)
+	_, err := newProducer(t, db).SendBatch(bg, lo.Times(3, func(int) dbmq.ProducerMessage {
+		return dbmq.ProducerMessage{Topic: "big", Value: []byte(`"` + strings.Repeat("x", 5<<20) + `"`)}
+	})...)
+	require.NoError(t, err)
+	assignAll(t, db)
+	ms, more, err := repo.FetchBatch(bg, "", []message.FetchRequest{{Topic: "big", Limit: 100}})
+	require.NoError(t, err)
+	assert.Less(t, len(ms), 3)
+	assert.True(t, more[types.PartitionInfo{Topic: "big"}])
+
+	// 消息已被删除，只剩批次
+	require.NoError(t, db.Exec("DELETE FROM mq_messages WHERE topic = 't'").Error)
+	n, got = unread(1, 2, 3)
+	assert.Zero(t, n)
+	assert.Equal(t, []bool{false, false, false}, got)
 }
 
 // 拉取失败后会减少单次的数据量。数据库恢复后须很快回到原来的数据量，只有少数分区有积压时也不例外

@@ -27,7 +27,7 @@ type TopicConfig struct {
 // NewTopicRequest 创建Topic的请求结构
 type NewTopicRequest struct {
 	Name          string       // Topic名称
-	NumPartitions int          // 分区数量
+	NumPartitions int          // 分区数量，最多 100000
 	Config        *TopicConfig // Topic配置（可选）
 	ValidateOnly  bool         // 是否仅验证而不实际创建
 }
@@ -59,7 +59,9 @@ type ProducerConfig struct {
 	DB repo.DB
 	// Redis 用于实时通知（可选）的连接，支持单机、Sentinel、Cluster。不要使用 redis.Ring：分片全部宕机时它会 panic。
 	// 不要关闭读超时（ReadTimeout 设为 -1）：Redis 主机挂起而连接没有断开时，发送通知会一直阻塞，恢复后该分区仍不再有通知，
-	// 消息最多晚约 5 秒收到
+	// 消息最多晚约 5 秒收到。
+	// 频道名只含 Topic 与分区：多套部署共用一个 Redis（包括只是 db 编号不同）且 Topic 同名时，会互相唤醒对方的消费者，
+	// 不影响收发，但会增加数据库的负载，应使用不同的 Redis 或 Topic 名称
 	Redis redis.UniversalClient
 }
 
@@ -126,7 +128,8 @@ type ConsumerConfig struct {
 	// 还应在 DSN 中设置 readTimeout（须长于最慢的语句）：事务的 COMMIT 不受 ctx 限制，数据库主机挂起时会一直等待，
 	// 而心跳照常进行，分区不会移交，消费随之停住。
 	// 连接池还应设置 SetConnMaxIdleTime（如 30 秒）：切换主库或防火墙丢弃会话后，池中的旧连接可能全部没有应答，
-	// 每条连接要等到超时才会丢弃，空闲连接越多恢复越慢，30 条约需 2 分钟
+	// 每条连接要等到超时才会丢弃，空闲连接越多恢复越慢，30 条约需 2 分钟。
+	// 数据库 CPU 紧张时，可在 DSN 中设置 interpolateParams=true：每条语句少一次预处理的往返
 	DB repo.DB
 	// Redis 用于实时通知（可选）的连接，支持单机、Sentinel、Cluster。不要使用 redis.Ring，也不要关闭读超时（ReadTimeout 设为 -1），见 ProducerConfig.Redis
 	Redis                     redis.UniversalClient
@@ -140,7 +143,8 @@ type ConsumerConfig struct {
 	PollFetchTimeout          time.Duration   // Poll操作中数据库查询的超时时间，默认5秒；须足以传输最大的单条消息
 	ConsumeStrategy           ConsumeStrategy // 消费策略，决定消费者首次注册时从哪里开始消费
 	// 启用通知且没有积压时，两次投递的最小间隔，默认 50ms，负数表示不限制。每次投递都需要数条查询，消费组较多而每秒只有几十条消息时，
-	// 它决定了数据库的负载。消息持续到达时，延迟最多增加这么多；两条消息的间隔比它长时没有影响
+	// 它决定了数据库的负载。消息持续到达时，延迟最多增加这么多；两条消息的间隔比它长时没有影响。
+	// 不超过 Poll 的 timeout：需要更长的间隔时，timeout 也须相应加长
 	MinPollInterval time.Duration
 
 	// 自动提交相关配置

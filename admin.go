@@ -251,6 +251,9 @@ type TopicDescription struct {
 	CreatedAt     time.Time    `json:"createdAt"`     // 创建时间
 }
 
+// maxPartitions 防止误填：协调器清理消息、管理接口统计时，占用的内存与分区数成正比，误填一个极大的数字会使所有协调器内存耗尽
+const maxPartitions = 100_000
+
 // validateTopicRequest 验证Topic创建请求
 func (ac *AdminClient) validateTopicRequest(ctx context.Context, req NewTopicRequest) error {
 	if req.Name == "" {
@@ -260,8 +263,8 @@ func (ac *AdminClient) validateTopicRequest(ctx context.Context, req NewTopicReq
 	if req.NumPartitions <= 0 {
 		return &ErrInvalidTopic{fmt.Sprintf("number of partitions must be positive, got %d", req.NumPartitions)}
 	}
-	if int64(req.NumPartitions) > math.MaxUint32 { // sql_mode 非严格时，数据库会截断而不报错
-		return &ErrInvalidTopic{fmt.Sprintf("too many partitions: %d", req.NumPartitions)}
+	if req.NumPartitions > maxPartitions {
+		return &ErrInvalidTopic{fmt.Sprintf("too many partitions: %d, at most %d are allowed", req.NumPartitions, maxPartitions)}
 	}
 
 	// 验证Topic名称格式（模仿Kafka的验证规则）

@@ -96,6 +96,7 @@ func TestAPI_InvalidInput(t *testing.T) {
 		{http.StatusConflict, "POST", "/topics", `{"name":"T","numPartitions":1}`},
 		{http.StatusBadRequest, "POST", "/topics", `{"name":"` + long + `","numPartitions":1}`},
 		{http.StatusBadRequest, "POST", "/topics", `{"name":"a","numPartitions":4294967296}`},
+		{http.StatusBadRequest, "POST", "/topics", `{"name":"a","numPartitions":100001}`},
 		{http.StatusNotFound, "DELETE", "/topics/missing", ""},
 		{http.StatusConflict, "POST", "/manual-assignments", `{"group_id":"g","consumer_id_pattern":"*","topic":"t","partition":0}`},
 		{http.StatusBadRequest, "POST", "/manual-assignments", `{"group_id":"` + long + `","consumer_id_pattern":"*","topic":"t","partition":0}`},
@@ -134,6 +135,25 @@ func TestAPI_MessagesOfAllPartitions(t *testing.T) {
 		require.Equal(t, http.StatusOK, call("GET", "/topics/t/messages"+query, "", &resp))
 		assert.Equal(t, want, resp.Total, query)
 	}
+}
+
+// 填错消息 ID 时，不得把另一个 Topic 的消息重发出去
+func TestAPI_ResendTopicMismatch(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	call := newAPI(t, db)
+	createTopic(t, db, "orders", 1, nil)
+	createTopic(t, db, "other", 1, nil)
+	send(t, newProducer(t, db), "orders", 1)
+	want := int64(1)
+	for topic, ok := range map[string]bool{"other": false, "missing": false, "orders": true, "Orders": true, "": true} {
+		var resp dbmqapi.ResendMessagesResp
+		call("POST", "/messages/resend", fmt.Sprintf(`{"messages":[{"topic":%q,"messageId":1}]}`, topic), &resp)
+		assert.Equal(t, lo.Ternary(ok, 1, 0), resp.SuccessCount, topic)
+		assert.Equal(t, lo.Ternary(ok, 0, 1), resp.FailedCount, topic)
+		want += int64(resp.SuccessCount)
+	}
+	assert.Equal(t, want, countRows(t, db, "mq_messages"))
 }
 
 // sql_mode 非严格时，数据库会截断越界的参数而不报错

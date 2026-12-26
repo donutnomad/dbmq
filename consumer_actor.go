@@ -1324,6 +1324,11 @@ func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResu
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
+	for p := range unread { // 重新投递的分区：处理一直失败时，其后的消息投递不了，算作积压的话就一直不等待间隔
+		if _, again := a.uncommitted(snap, p); again {
+			unread[p] = false
+		}
+	}
 	maps.DeleteFunc(a.unread, func(p types.PartitionInfo, _ bool) bool { return !slices.Contains(snap.Assignment, p) })
 	maps.Copy(a.unread, unread) // 没有请求的分区保持不变：它们有未提交的消息，提交后仍须立即读取其余的
 
@@ -1406,18 +1411,21 @@ func (a *ConsumerActor) resetMerge(ctx context.Context, n mergedNotifier, partit
 }
 
 // prepareWait 返回是否已有可以立即投递的新消息；没有时重置通知合并状态，为空闲等待做准备。
+// checked 表示刚刚拉取过而没有新消息，重置之前不必再检查。
 //
 // 重置后必须再检查一次：重置前到达的消息由检查发现，重置后到达的消息会触发新的通知。
 // 有积压时不访问 Redis，消费速度不受其影响。
 // 有未提交消息的分区不参与：它们的新消息要等提交后或等满 timeout 才投递，不需要唤醒。
-func (a *ConsumerActor) prepareWait(ctx context.Context, snap PollSnapshotResult) (bool, error) {
+func (a *ConsumerActor) prepareWait(ctx context.Context, snap PollSnapshotResult, checked bool) (bool, error) {
 	n, merged := a.notifier.(mergedNotifier)
 	if a.customWaiter && !merged {
 		return false, nil
 	}
-	pending, err := a.hasUndelivered(ctx, snap)
-	if err != nil || pending || !merged {
-		return pending, err
+	if !checked || !merged {
+		pending, err := a.hasUndelivered(ctx, snap)
+		if err != nil || pending || !merged {
+			return pending, err
+		}
 	}
 	settled := lo.Reject(snap.Assignment, func(p types.PartitionInfo, _ int) bool {
 		_, ok := a.uncommitted(snap, p)
@@ -1478,9 +1486,9 @@ func (a *ConsumerActor) fetchNotified(ctx context.Context, snap PollSnapshotResu
 	return a.fetchMessages(ctx, snap)
 }
 
-// notifiedFetchRetryDelays 被通知唤醒但未拉取到消息时的重试间隔
+// notifiedFetchRetryDelays 被通知唤醒但未拉取到消息时的重试间隔。编号大多在 20ms（Leader 的 SequenceInterval）内完成
 var notifiedFetchRetryDelays = []time.Duration{
-	10 * time.Millisecond, 20 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond,
+	10 * time.Millisecond, 10 * time.Millisecond, 20 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond,
 }
 
 // maxNotifiedFetchRetry 重试时间上限，不小于上述间隔之和
@@ -1507,12 +1515,11 @@ func (a *ConsumerActor) spaceOut(ctx context.Context, timeout time.Duration) (bo
 		return false, nil
 	}
 	backlog := lo.Contains(lo.Values(a.unread), true)
-	if a.notifier == nil || backlog {
-		return backlog, nil
-	}
 	wait := min(time.Until(a.deliveredAt.Add(a.config.GetMinPollInterval())), timeout)
-	if wait <= 0 {
-		return false, nil
+	if a.notifier == nil || wait <= 0 || lo.SomeBy(lo.Keys(a.unread), func(p types.PartitionInfo) bool {
+		return a.unread[p] && time.Since(a.delivered[p].at) < backlogHold
+	}) {
+		return backlog, nil
 	}
 	select {
 	case <-time.After(wait):
@@ -1521,6 +1528,10 @@ func (a *ConsumerActor) spaceOut(ctx context.Context, timeout time.Duration) (bo
 		return false, ctx.Err()
 	}
 }
+
+// backlogHold 投递多久之后，该分区的积压不再使 spaceOut 跳过间隔。提交之前读不到其余的积压，
+// 若在另一个 goroutine 中处理很久或一直失败，间隔对其他分区就一直不起作用
+const backlogHold = time.Second
 
 // pauseBeforeError 在 Poll 返回错误之前稍等，否则使用方的 Poll 循环会空转。start 与 timeout 为 Poll 的开始时间与参数
 func (a *ConsumerActor) pauseBeforeError(ctx context.Context, start time.Time, timeout time.Duration) {
@@ -2216,7 +2227,8 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 
 		// 直接拉取，省去一次检查。有分区可以重投时仍须检查：没有新消息时不能提前重投，否则它们可能正在处理；
 		// 也不能在拉取时排除它们，否则其他分区一直有新消息时，失败的消息永远不会重投
-		if likely && len(snap.Redeliver) == 0 {
+		fetched := likely && len(snap.Redeliver) == 0
+		if fetched {
 			likely = false
 			messages, fresh, err := a.fetchMessages(pollCtx, snap)
 			if refetch(err) {
@@ -2234,7 +2246,7 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 		// 已有可以立即投递的新消息时不等待，直接返回
 		maxWait := time.Duration(math.MaxInt64)
 		if timeout > 0 {
-			pending, err := a.prepareWait(pollCtx, snap)
+			pending, err := a.prepareWait(pollCtx, snap, fetched)
 			if err != nil {
 				return nil, err
 			}
