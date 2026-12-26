@@ -38,6 +38,7 @@ func main() {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	signal.Ignore(syscall.SIGPIPE) // 否则 nohup dbmq-migrate up | tee log 的终端断开后，下一次输出就会使它退出
 
 	if flag.NArg() != 1 { // 选项写在操作之后时不会被解析，忽略的话 up --help 会直接开始迁移
 		flag.Usage()

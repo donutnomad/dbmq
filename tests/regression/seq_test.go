@@ -890,6 +890,51 @@ func TestMigration_DownWithReorderedSeq(t *testing.T) {
 	assert.Less(t, legacyProgress(t, db), late, "未消费的消息 %d 会被旧版跳过", late)
 }
 
+// 回滚被未提交的发送挡住时，须说明原因，结束后重跑即可。
+func TestMigration_DownBlockedByRowLock(t *testing.T) {
+	t.Parallel()
+	db := newLegacyDB(t, 3, 1)
+	require.NoError(t, dbmq.NewAdminClient(db).MigrateToSeq(bg, false))
+	tx := db.Begin()
+	defer tx.Rollback()
+	send(t, newProducer(t, tx), "t", 1)
+	limited := openDB(t, dbName(t, db), "innodb_lock_wait_timeout", "1")
+	defer closeDB(limited)
+	require.ErrorContains(t, dbmq.NewAdminClient(limited).RollbackFromSeq(bg, false), "INNODB_TRX")
+	require.NoError(t, tx.Rollback().Error)
+	require.NoError(t, dbmq.NewAdminClient(limited).RollbackFromSeq(bg, false))
+}
+
+// 回滚时，位置会换算到最早的未消费消息之前，那里可能是其他分区的消息。再次升级后，滞后的消费组仍须列出。
+func TestMigration_StaleProgressAfterDown(t *testing.T) {
+	t.Parallel()
+	db := newLegacyDB(t, 3, 3)
+	admin := dbmq.NewAdminClient(db)
+	require.NoError(t, admin.MigrateToSeq(bg, false))
+	backdate(t, db, 10)
+	require.NoError(t, admin.RollbackFromSeq(bg, false))
+	require.NoError(t, db.Exec("INSERT INTO mq_messages (topic, `partition`, message_key, headers, body) VALUES ('t', 1, '', '{}', '1'), ('t', 1, '', '{}', '1'), ('t', 0, '', '{}', '1')").Error)
+	require.NoError(t, admin.MigrateToSeq(bg, false))
+	check := func() {
+		t.Helper()
+		stale, err := query.NewConsumerQuery(db).GetStaleProgress(bg, 5)
+		require.NoError(t, err)
+		require.Len(t, stale, 1)
+		assert.EqualValues(t, 1, stale[0].LagCount)
+		assert.Equal(t, 10, stale[0].StaleDays)
+	}
+	check()
+	require.NoError(t, admin.RollbackFromSeq(bg, false))
+	require.EqualValues(t, 5, legacyProgress(t, db), "最早的未消费消息之前")
+	require.NoError(t, admin.MigrateToSeq(bg, false))
+	check()
+
+	require.NoError(t, db.Exec("DELETE FROM mq_message_batches WHERE last_seq <= 3").Error)
+	stale, err := query.NewConsumerQuery(db).GetStaleProgress(bg, 5)
+	require.NoError(t, err)
+	require.Empty(t, stale, "已消费到的消息已清理")
+}
+
 // 存量消息体经迁移、回滚后内容不变；新版写入的消息体在回滚时由 MySQL 规范化，空消息体变为 null。
 func TestMigration_Body(t *testing.T) {
 	t.Parallel()

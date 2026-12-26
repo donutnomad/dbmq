@@ -99,20 +99,24 @@ func loadLatest(tx *gorm.DB, partitions []lagLookupKey) (map[lagLookupKey]latest
 	return result, err
 }
 
-// loadConsumedAt 查询各位置上消息的创建时间，消息已被清理的位置不在结果中
+// loadConsumedAt 查询各位置上消息的创建时间，消息已被清理的位置不在结果中。
+// 位置上没有消息时取它之前最近的一条：迁移工具回滚时，会把位置换算为最早的未消费消息之前，那里可能是其他分区的消息
 func loadConsumedAt(tx *gorm.DB, positions []seqPosition) (map[seqPosition]time.Time, error) {
 	type row struct {
-		Idx       int       `gorm:"column:idx"`
-		CreatedAt time.Time `gorm:"column:created_at"`
-		FirstSeq  int64     `gorm:"column:first_seq"`
+		Idx       int        `gorm:"column:idx"`
+		CreatedAt *time.Time `gorm:"column:created_at"`
 	}
+	const from = " FROM mq_message_batches FORCE INDEX (`idx_consume`) WHERE `topic` = ? AND `partition` = ? AND `last_seq` "
+	const branch = "SELECT %[1]d AS idx, COALESCE(" +
+		"(SELECT IF(`last_seq` - (`last_id` - `first_id`) <= %[2]d, `created_at`, NULL)" + from + ">= %[2]d ORDER BY `last_seq` LIMIT 1)," +
+		" (SELECT `created_at`" + from + "< %[2]d ORDER BY `last_seq` DESC LIMIT 1)) AS created_at"
 	result := make(map[seqPosition]time.Time)
 	err := unionAll(tx, lo.Uniq(positions), func(i int, pos seqPosition) (string, []any) {
-		return fmt.Sprintf("SELECT %d AS idx, `created_at`, `last_seq` - (`last_id` - `first_id`) AS first_seq FROM "+messagerepo.BatchPO{}.TableName()+
-			" FORCE INDEX (`idx_consume`) WHERE `topic` = ? AND `partition` = ? AND `last_seq` >= %d ORDER BY `last_seq` LIMIT 1", i, pos.seq), []any{pos.partition.Topic, pos.partition.Partition}
+		p := pos.partition
+		return fmt.Sprintf(branch, i, pos.seq), []any{p.Topic, p.Partition, p.Topic, p.Partition}
 	}, func(pos seqPosition, r row) {
-		if r.FirstSeq <= pos.seq {
-			result[pos] = r.CreatedAt
+		if r.CreatedAt != nil {
+			result[pos] = *r.CreatedAt
 		}
 	}, func(r row) int { return r.Idx })
 	return result, err

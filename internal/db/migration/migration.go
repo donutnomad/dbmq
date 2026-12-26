@@ -93,10 +93,16 @@ func limitLockWait(conn *gorm.DB, fn func() error) error {
 		return err
 	}
 	defer conn.Exec("SET SESSION lock_wait_timeout = @dbmq_lock_wait_timeout")
-	err := fn()
+	return explainLockWait(fn())
+}
+
+var errLocked = errors.New("需要的表被未结束的事务占用，请待其结束后重试（可查 information_schema.INNODB_TRX）")
+
+// explainLockWait 说明等待锁超时的原因，MySQL 的原文只有 Lock wait timeout exceeded
+func explainLockWait(err error) error {
 	var mysqlErr *mysqldriver.MySQLError
-	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1205 {
-		return fmt.Errorf("需要修改的表被未结束的事务占用，请待其结束后重试（可查 information_schema.INNODB_TRX）: %w", err)
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1205 && !errors.Is(err, errLocked) {
+		return fmt.Errorf("%w: %w", errLocked, err)
 	}
 	return err
 }

@@ -75,7 +75,7 @@ var (
 func MigrateToSeq(ctx context.Context, db interfaces.DB, force bool) error {
 	return exclusive(ctx, db, rerunLockWait, func(conn *gorm.DB) error {
 		defer reportProgress(ctx, db, conn)()
-		return migrateToSeq(ctx, conn, force)
+		return explainLockWait(migrateToSeq(ctx, conn, force))
 	})
 }
 
@@ -209,7 +209,7 @@ func migrateToSeq(ctx context.Context, db interfaces.DB, force bool) error {
 func RollbackFromSeq(ctx context.Context, db interfaces.DB, force bool) error {
 	return exclusive(ctx, db, rerunLockWait, func(conn *gorm.DB) error {
 		defer reportProgress(ctx, db, conn)()
-		return rollbackFromSeq(ctx, conn, force)
+		return explainLockWait(rollbackFromSeq(ctx, conn, force))
 	})
 }
 
@@ -347,11 +347,11 @@ func reportProgress(ctx context.Context, db interfaces.DB, conn *gorm.DB) (stop 
 				return
 			}
 			var state string // 查询自己账号的连接不需要额外的权限
-			err := db.WithContext(ctx).Raw("SELECT COALESCE(STATE, '') FROM information_schema.PROCESSLIST WHERE ID = ? AND COMMAND = 'Query'", id).Scan(&state).Error
+			err := db.WithContext(ctx).Raw("SELECT COALESCE(STATE, '') FROM information_schema.PROCESSLIST WHERE ID = ? AND COMMAND <> 'Sleep'", id).Scan(&state).Error
 			elapsed := time.Since(start).Round(time.Second).String()
 			switch {
 			case err != nil || state == "": // 两条语句之间
-			case strings.HasPrefix(state, "Waiting for"):
+			case waitingForLock(state):
 				log.Warn("正在等待锁：有未结束的事务、查询或备份占用了表，结束它们之后才会继续", "已用时", elapsed, "数据库状态", state)
 			default:
 				log.Info("仍在执行", "已用时", elapsed, "数据库状态", state)
@@ -362,6 +362,11 @@ func reportProgress(ctx context.Context, db interfaces.DB, conn *gorm.DB) (stop 
 		cancel()
 		<-done
 	}
+}
+
+// waitingForLock 判断 PROCESSLIST 中的状态是否为等待锁。以 Waiting for 开头的不都是，如等待半同步复制的应答
+func waitingForLock(state string) bool {
+	return strings.HasPrefix(state, "Waiting for") && (strings.HasSuffix(state, "lock") || strings.HasSuffix(state, "flush"))
 }
 
 // tableSize 返回表的估计行数与字节数，只用于日志
@@ -452,13 +457,16 @@ func exclusive(ctx context.Context, db interfaces.DB, wait int, fn func(conn *go
 		}()
 
 		// 主机断电时 MySQL 收不到断开信号，下面的锁会保留到 wait_timeout（默认 8 小时）。空闲时间不超过 heartbeatObservation
-		// 回滚需要整表 UPDATE，sql_safe_updates 会拒绝执行；检查消息体需要扫描整张表，不能受 max_execution_time 限制
+		// 回滚需要整表 UPDATE，sql_safe_updates 会拒绝执行；检查消息体需要扫描整张表，不能受 max_execution_time 限制；
+		// information_schema 中表的大小默认缓存 24 小时
 		if err := conn.Exec("SET @dbmq_wait_timeout = @@SESSION.wait_timeout, SESSION wait_timeout = 30," +
 			" @dbmq_safe_updates = @@SESSION.sql_safe_updates, SESSION sql_safe_updates = 0," +
-			" @dbmq_max_execution_time = @@SESSION.max_execution_time, SESSION max_execution_time = 0").Error; err != nil {
+			" @dbmq_max_execution_time = @@SESSION.max_execution_time, SESSION max_execution_time = 0," +
+			" @dbmq_stats_expiry = @@SESSION.information_schema_stats_expiry, SESSION information_schema_stats_expiry = 0").Error; err != nil {
 			return err
 		}
-		defer conn.WithContext(context.Background()).Exec("SET SESSION wait_timeout = @dbmq_wait_timeout, SESSION sql_safe_updates = @dbmq_safe_updates, SESSION max_execution_time = @dbmq_max_execution_time")
+		defer conn.WithContext(context.Background()).Exec("SET SESSION wait_timeout = @dbmq_wait_timeout, SESSION sql_safe_updates = @dbmq_safe_updates, SESSION max_execution_time = @dbmq_max_execution_time," +
+			" SESSION information_schema_stats_expiry = @dbmq_stats_expiry")
 		var locked int
 		if err := conn.Raw(fmt.Sprintf("SELECT COALESCE(GET_LOCK(%s, %d), 0)", name, wait)).Scan(&locked).Error; err != nil {
 			return err
