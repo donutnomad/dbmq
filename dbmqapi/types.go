@@ -317,7 +317,7 @@ type DeleteDetachedProgressReq struct {
 // CreateManualAssignmentReq 创建手动分区分配请求
 type CreateManualAssignmentReq struct {
 	GroupID           string `json:"group_id" binding:"required"`            // 消费组 ID
-	ConsumerIDPattern string `json:"consumer_id_pattern" binding:"required"` // 消费者 ID 模式
+	ConsumerIDPattern string `json:"consumer_id_pattern" binding:"required"` // 消费者 ID，或以 * 结尾的前缀，如 worker-*
 	Topic             string `json:"topic" binding:"required"`               // Topic 名称
 	Partition         *uint  `json:"partition" binding:"required"`           // 分区号，漏写时不能当作分区 0
 }

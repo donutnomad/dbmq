@@ -60,6 +60,8 @@ type ConsumerActor struct {
 	serverID        string                            // 读取进度时所在的数据库实例，见 progressLost
 	unassignedSince time.Time                         // 从何时起协调器一直没有处理本消费者，见 warnUnassigned
 	rebalancedBeats int                               // 连续多少次心跳都发现重新均衡，见 warnUnstable
+	notPolledSince  time.Time                         // 从何时起没有调用 Poll，见 warnNotPolled
+	seenPolls       int64                             // 上次心跳时的 polls
 	epoch           int64                             // 从 1 开始，有投递过的消息不能再提交时递增，见 outdated
 	validEpoch      map[types.PartitionInfo]int64     // 从哪个 epoch 起投递的消息可以提交
 	topics          []string
@@ -107,6 +109,7 @@ type ConsumerActor struct {
 	loopCtx         context.Context // 心跳与自动提交循环的生命周期：关闭时先等进行中的回调结束，期间仍须保持心跳
 	loopCancel      context.CancelFunc
 	pollPermit      chan struct{}
+	polls           atomic.Int64                           // 已结束的 Poll 次数
 	commitPermit    chan struct{}                          // 见 commit
 	commitCount     atomic.Int64                           // 已开始的写入次数
 	commitFailing   time.Duration                          // 上次写入成功以来，失败的写入累计耗时，仅由持有 commitPermit 的 goroutine 访问
@@ -653,6 +656,7 @@ func (a *ConsumerActor) handleHeartbeat(ctx context.Context) error {
 	currentGen := a.generationID
 	dbGen := hb.GenerationID
 	a.warnUnassigned(dbGen)
+	a.warnNotPolled()
 	a.warnUnstable(dbGen != currentGen)
 
 	if dbGen == currentGen {
@@ -706,6 +710,27 @@ func (a *ConsumerActor) warnUnassigned(dbGen uint) {
 		a.logger().Warn("加入消费组后一直没有分配分区，无法消费：请确认有 Coordinator 正在运行，并连接同一个数据库",
 			"consumer-id", a.id, "group-id", a.config.GroupID)
 		a.unassignedSince = now
+	}
+}
+
+// notPolledWarnAfter 分到分区后这么久没有调用 Poll 时记录警告
+const notPolledWarnAfter = 5 * time.Minute
+
+// warnNotPolled 持有分区却不再调用 Poll 时提示原因，如 Poll 循环出错退出后没有调用 Close：心跳照常进行，分区不会移交，消费停住却没有任何错误。
+// onMessage 没有返回的见 deliver
+func (a *ConsumerActor) warnNotPolled() {
+	a.deliveryMu.Lock()
+	delivering := a.deliveryCount > 0
+	a.deliveryMu.Unlock()
+	now, polls := a.clock.Now(), a.polls.Load()
+	if polls != a.seenPolls || len(a.pollPermit) == 0 || delivering || len(a.assignment) == 0 {
+		a.seenPolls, a.notPolledSince = polls, now
+		return
+	}
+	if now.Sub(a.notPolledSince) >= notPolledWarnAfter {
+		a.logger().Warn("长时间没有调用 Poll，持有的分区不会移交，其中的消息一直积压。不再消费时须调用 Close",
+			"consumer-id", a.id, "group-id", a.config.GroupID, "partitions", len(a.assignment), "elapsed", notPolledWarnAfter)
+		a.notPolledSince = now
 	}
 }
 
@@ -1180,6 +1205,7 @@ func (a *ConsumerActor) acquirePoll(ctx context.Context) error {
 }
 
 func (a *ConsumerActor) releasePoll() {
+	a.polls.Add(1)
 	a.pollPermit <- struct{}{}
 }
 

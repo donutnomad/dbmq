@@ -3394,6 +3394,53 @@ func TestConsumer_WarnWhenIdle(t *testing.T) {
 	require.Equal(t, 1, strings.Count(logs.String(), "Coordinator"))
 }
 
+// Poll 循环出错退出而没有 Close 时，心跳照常进行，分区不会移交，须有提示；一直在 Poll、没有分到分区的不提示。
+func TestConsumer_WarnWhenNotPolled(t *testing.T) {
+	logs := new(syncBuffer)
+	logger.SetLogger(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer logger.SetLogger(nil)
+	mocks := newMockConsumerRepos()
+	clock := NewFakeClock(time.Now())
+	c, err := NewConsumer(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Hour},
+		WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), WithConsumerClock(clock))
+	require.NoError(t, err)
+	defer c.Close()
+	beat := func(after time.Duration) int {
+		clock.Advance(after)
+		cmd := NewHeartbeatCmd(context.Background())
+		result, err := sendCmd(c.actor, cmd, cmd.ResultChan())
+		require.NoError(t, errors.Join(err, result))
+		return strings.Count(logs.String(), "长时间没有调用 Poll")
+	}
+	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 1})
+	c.SubscribeTopics("t")
+	require.Eventually(t, func() bool { return c.State() == StateReady }, 5*time.Second, time.Millisecond)
+	beat(0)
+	require.Zero(t, beat(notPolledWarnAfter), "没有分到分区")
+
+	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 2, AssignedPartitions: []types.PartitionInfo{{Topic: "t"}}})
+	beat(0)
+	beat(0)
+	for range 3 {
+		_, err := c.Poll(context.Background(), 0)
+		require.NoError(t, err)
+		require.Zero(t, beat(notPolledWarnAfter))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	polling := make(chan struct{})
+	go func() { defer close(polling); _, _ = c.Poll(ctx, time.Hour) }()
+	require.Eventually(t, func() bool { return len(c.actor.pollPermit) == 0 }, 5*time.Second, time.Millisecond)
+	beat(0)
+	require.Zero(t, beat(notPolledWarnAfter), "正在 Poll")
+	cancel()
+	<-polling
+
+	require.Zero(t, beat(0))
+	require.Zero(t, beat(notPolledWarnAfter-time.Second))
+	require.Equal(t, 1, beat(time.Second))
+	require.Equal(t, 1, beat(time.Second))
+}
+
 // 心跳间隔大于协调器的超时时间时，成员反复被判为离线，每次心跳都发现重新均衡，来不及消费，须有提示
 func TestConsumer_WarnWhenUnstable(t *testing.T) {
 	logs := new(syncBuffer)

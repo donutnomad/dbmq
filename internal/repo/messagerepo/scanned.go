@@ -3,6 +3,8 @@ package messagerepo
 import (
 	"cmp"
 	"context"
+	"errors"
+	"fmt"
 	"maps"
 	"math"
 	"slices"
@@ -115,7 +117,8 @@ type batchRow struct {
 
 // batchRow.Idx 不小于 0 时为 addPartition 的 idx，否则：
 const (
-	idxServerChanged = -1 - iota // 不是指定的实例，见 newBatchQuery
+	idxServerChanged = -1 - iota // 不是指定的实例，见 connCheck
+	idxBadSession                // 见 badSession
 	idxCounter                   // last_seq 为已分配的最大序号
 	idxScanned                   // addScan 查到的批次
 	idxPending                   // addPending 查到的批次
@@ -126,14 +129,30 @@ const batchColumns = "`topic`, `partition`, `first_id`, `last_id`, `last_seq`, `
 
 func newBatchQuery(serverID string) *batchQuery {
 	q := &batchQuery{}
-	q.add("SELECT ? AS idx, '' AS `topic`, 0 AS `partition`, 0 AS `first_id`, 0 AS `last_id`, `next_seq` - 1 AS `last_seq`, 0 AS `size_bytes` FROM "+
-		SequencePO{}.TableName()+" WHERE `id` = 1", idxCounter)
-	if serverID != "" {
-		// 只在实例不符时返回一行，不增加往返。每条语句都须核对：若读取位置之后才切换，新实例上同一 ID 可能是其他消息
-		q.add("SELECT ?, '', 0, 0, 0, 0, 0 FROM DUAL WHERE @@server_uuid <> ?", idxServerChanged, serverID)
-	}
+	idx, where, args := connCheck(serverID)
+	q.add("SELECT "+idx+" AS idx, '' AS `topic`, 0 AS `partition`, 0 AS `first_id`, 0 AS `last_id`, 0 AS `last_seq`, 0 AS `size_bytes` FROM DUAL WHERE "+where, args...)
+	q.add("SELECT ?, '', 0, 0, 0, `next_seq` - 1, 0 FROM "+SequencePO{}.TableName()+" WHERE `id` = 1", idxCounter)
 	return q
 }
+
+// connCheck 核对语句所在的连接：不能用于拉取时，该分支返回一行，idx 为原因，否则没有结果，因此不增加往返。
+// 每条语句都须核对：连接池中的各条连接可能不同；若读取位置之后才切换，新实例上同一 ID 可能是其他消息。
+// 须是 UNION ALL 的第一个分支，否则会被 sql_select_limit 截去。serverID 为空则不核对实例
+func connCheck(serverID string) (idx, where string, args []any) {
+	idx, where = fmt.Sprintf("IF(%s, %d, %d)", badSession, idxBadSession, idxServerChanged), badSession
+	if serverID != "" {
+		where, args = where+" OR @@server_uuid <> ?", []any{serverID}
+	}
+	return idx, where, args
+}
+
+// badSession 会造成漏读的会话设置：
+//   - READ UNCOMMITTED：编号执行到一半时，会先读到较大的 seq 或已推进的计数器，较小的 seq 会被永久越过
+//   - sql_select_limit：查询结果被截断而不报错，没有返回的消息会被当作不存在
+const badSession = "(@@transaction_isolation = 'READ-UNCOMMITTED' OR @@sql_select_limit < 18446744073709551615)"
+
+var errBadSession = errors.New("a database connection uses transaction isolation READ-UNCOMMITTED or sql_select_limit, which would lose messages: " +
+	"use READ-COMMITTED or REPEATABLE-READ, add sql_select_limit=18446744073709551615 to the DSN if it is set globally, and do not change them with SET SESSION on a shared connection pool")
 
 func (q *batchQuery) add(query string, args ...any) {
 	q.selects = append(q.selects, "("+query+")")
@@ -174,6 +193,8 @@ func (q *batchQuery) run(db *gorm.DB) (rows []batchRow, seq int64, err error) {
 		switch row.Idx {
 		case idxServerChanged:
 			return nil, 0, message.ErrServerChanged
+		case idxBadSession:
+			return nil, 0, errBadSession
 		case idxCounter:
 			seq = *row.LastSeq
 		}

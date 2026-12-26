@@ -178,37 +178,85 @@ func TestSequencer_RolledBackAssignKeepsOrder(t *testing.T) {
 	assert.Equal(t, first.Offset, ms[0].ID)
 }
 
-// READ UNCOMMITTED 会读到编号执行到一半的结果而漏读消息，须明确报错。
-func TestIsolation_ReadUncommittedRejected(t *testing.T) {
+// READ UNCOMMITTED 会读到编号执行到一半的结果，sql_select_limit 会截断结果而不报错，都会漏读消息，须明确报错。
+// 连接在使用期间也可能变化：使用方在共用的连接池中执行 SET SESSION，或全局变量修改后新建了连接。
+func TestSession_LossyRejected(t *testing.T) {
 	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 1, nil)
-	send(t, newProducer(t, db), "t", 1)
-	ru := openDB(t, dbName(t, db), "transaction_isolation", "'READ-UNCOMMITTED'")
-	defer closeDB(ru)
-	_, err := messagerepo.New(ru).AssignSeqs(bg, 10)
-	assert.ErrorContains(t, err, "READ-UNCOMMITTED")
-	_, err = messagerepo.New(ru).Fetch(bg, "t", 0, 0, 10)
-	assert.ErrorContains(t, err, "READ-UNCOMMITTED")
+	for _, setting := range []string{"transaction_isolation = 'READ-UNCOMMITTED'", "sql_select_limit = 1", "sql_select_limit = 1000"} {
+		t.Run(setting, func(t *testing.T) {
+			t.Parallel()
+			base := newDB(t)
+			createTopic(t, base, "t", 2, nil)
+			db := openDB(t, dbName(t, base))
+			defer closeDB(db)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+			repo, server := messagerepo.New(db), serverUUID(t, db)
+			requests := []message.FetchRequest{{Topic: "t", Limit: 10}, {Topic: "t", Partition: 1, Limit: 10}}
+			fetch := func(requests ...message.FetchRequest) (int, error) {
+				ms, _, err := repo.FetchBatch(bg, server, partitionsIn(requests), requests)
+				return len(ms), err
+			}
+			send(t, newProducer(t, base), "t", 1)
+			_, err = repo.AssignSeqs(bg, 10)
+			require.NoError(t, err)
+			n, err := fetch(requests...)
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+
+			require.NoError(t, db.Exec("SET SESSION "+setting).Error)
+			send(t, newProducer(t, base), "t", 1)
+			_, err = repo.AssignSeqs(bg, 10)
+			assert.ErrorContains(t, err, "would lose messages")
+			for range 2 { // 有、没有上次拉取的记录
+				_, err = fetch(requests...)
+				assert.ErrorContains(t, err, "would lose messages")
+				repo = messagerepo.New(db)
+			}
+			_, err = repo.Fetch(bg, "t", 0, 0, 10)
+			assert.ErrorContains(t, err, "would lose messages")
+
+			require.NoError(t, db.Exec("SET SESSION transaction_isolation = DEFAULT, sql_select_limit = DEFAULT").Error)
+			_, err = repo.AssignSeqs(bg, 10)
+			require.NoError(t, err)
+			n, err = fetch(requests...)
+			require.NoError(t, err)
+			require.Equal(t, 2, n)
+		})
+	}
 }
 
-// 设置了 sql_select_limit 的会话会截断查询结果而不报错，没有返回的消息会被当作不存在，须明确报错。
-func TestSession_SelectLimitRejected(t *testing.T) {
+// 核对会话的条件不得误拒正常的连接。
+func TestSession_Accepted(t *testing.T) {
 	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 1, nil)
-	send(t, newProducer(t, db), "t", 1)
-	for value, rejected := range map[string]bool{"1000": true, "18446744073709551615": false} {
-		limited := openDB(t, dbName(t, db), "sql_select_limit", value)
-		defer closeDB(limited)
-		_, assignErr := messagerepo.New(limited).AssignSeqs(bg, 10)
-		_, fetchErr := messagerepo.New(limited).Fetch(bg, "t", 0, 0, 10)
-		for _, err := range []error{assignErr, fetchErr} {
-			if rejected {
-				assert.ErrorContains(t, err, "sql_select_limit = 1000")
-			} else {
-				assert.NoError(t, err)
-			}
+	base := newDB(t)
+	createTopic(t, base, "t", 2, nil)
+	send(t, newProducer(t, base), "t", 1)
+	assignAll(t, base)
+	server := serverUUID(t, base)
+	requests := []message.FetchRequest{{Topic: "t", Limit: 10}, {Topic: "t", Partition: 1, Limit: 10}}
+	for _, params := range [][]string{
+		{"interpolateParams", "true"},
+		{"charset", "utf8mb4", "collation", "utf8mb4_bin"},
+		{"charset", "latin1"},
+		{"clientFoundRows", "true"},
+		{"sql_select_limit", "18446744073709551615"},
+		{"sql_mode", "'ANSI,TRADITIONAL,NO_BACKSLASH_ESCAPES,NO_UNSIGNED_SUBTRACTION'"},
+		{"sql_mode", "''", "interpolateParams", "true"},
+		{"transaction_isolation", "'SERIALIZABLE'"},
+		{"transaction_isolation", "'READ-COMMITTED'"},
+	} {
+		db := openDB(t, dbName(t, base), params...)
+		defer closeDB(db)
+		repo := messagerepo.New(db)
+		send(t, newProducer(t, base), "t", 1)
+		n, err := repo.AssignSeqs(bg, 10)
+		require.NoError(t, err, params)
+		require.Equal(t, 1, n)
+		for range 2 {
+			_, _, err := repo.FetchBatch(bg, server, partitionsIn(requests), requests)
+			require.NoError(t, err, params)
 		}
 	}
 }

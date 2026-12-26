@@ -36,7 +36,8 @@ func ExampleConsumer_CommitMessages_transaction() {
 	defer consumer.Close()
 	consumer.SubscribeTopics("orders")
 
-	err = consumer.PollLoop(ctx, 30*time.Second, func(messages []dbmq.ConsumerMessage) {
+	// 处理失败的消息约在 timeout 之后重新投递，在此之前该分区的新消息也不会投递，因此不宜过长
+	err = consumer.PollLoop(ctx, 5*time.Second, func(messages []dbmq.ConsumerMessage) {
 		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			for _, m := range messages {
 				// gorm 会把括号中的 []byte 逐个字节展开，因此转为 string
