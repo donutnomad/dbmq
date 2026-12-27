@@ -20,13 +20,9 @@ import (
 type cleanerTopicRepo struct {
 	topic.Repo
 	topics []*topic.Topic
-	fail   func() bool
 }
 
 func (r *cleanerTopicRepo) GetAll(context.Context) ([]*topic.Topic, error) {
-	if r.fail != nil && r.fail() {
-		return nil, errors.New("connection refused")
-	}
 	return r.topics, nil
 }
 
@@ -155,6 +151,14 @@ type cleanerHeartbeatRepo struct {
 	heartbeat.Repo
 	deadlines []time.Duration
 	onDelete  func()
+	serverID  func() (string, error)
+}
+
+func (r *cleanerHeartbeatRepo) ServerID(context.Context) (string, error) {
+	if r.serverID != nil {
+		return r.serverID()
+	}
+	return "a", nil
 }
 
 func (r *cleanerHeartbeatRepo) DeleteExpired(ctx context.Context, _ string, _ time.Duration, limit int) (int64, error) {
@@ -247,9 +251,14 @@ func TestCleaner_WaitsAgainAfterOutage(t *testing.T) {
 		start, heartbeats := time.Now(), &cleanerHeartbeatRepo{}
 		var cleaned []time.Duration
 		heartbeats.onDelete = func() { cleaned = append(cleaned, time.Since(start)) }
-		down := func() bool { return time.Since(start) > 5*time.Second && time.Since(start) < 50*time.Second }
+		heartbeats.serverID = func() (string, error) {
+			if time.Since(start) > 5*time.Second && time.Since(start) < 50*time.Second {
+				return "", errors.New("connection refused")
+			}
+			return "a", nil
+		}
 		task := newCleanerTask(&CoordinatorConfig{HeartbeatTimeout: 30 * time.Second, RetentionCheckInterval: time.Hour, HeartbeatRetentionAge: time.Hour},
-			repos{topicRepo: &cleanerTopicRepo{fail: down}, progressRepo: &cleanerProgressRepo{}, heartbeatRepo: heartbeats})
+			repos{topicRepo: &cleanerTopicRepo{}, progressRepo: &cleanerProgressRepo{}, heartbeatRepo: heartbeats})
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		_ = task.Start(ctx)
@@ -258,16 +267,23 @@ func TestCleaner_WaitsAgainAfterOutage(t *testing.T) {
 	})
 }
 
-// failoverRepos 主库在 at 时切换，低水位线从 100 退回 10
+// failoverRepos 主库在 at 时切换，低水位线从 100 退回 10。again 不为空时，在该时刻再次切换
 type failoverRepos struct {
 	consumerprogress.Repo
-	at      time.Time
-	backlog bool               // 切换之前一直有过期的消息
-	onNew   func(maxSeq int64) // 在新主库上清理
+	at, again time.Time
+	backlog   bool               // 切换之前一直有过期的消息
+	onNew     func(maxSeq int64) // 在最后的主库上清理
 }
 
 func (r *failoverRepos) serverID() string {
-	return lo.Ternary(time.Now().Before(r.at), "old", "new")
+	switch now := time.Now(); {
+	case now.Before(r.at):
+		return "old"
+	case now.Before(r.again):
+		return "middle"
+	default:
+		return "new"
+	}
 }
 
 func (r *failoverRepos) GetLowWatermarks(context.Context, []*topic.Topic) (map[types.PartitionInfo]int64, string, error) {
@@ -286,6 +302,8 @@ func (r failoverMessageRepo) DeleteExpired(_ context.Context, serverID, _ string
 		return 0, message.ErrServerChanged
 	case serverID == "old":
 		return lo.Ternary(r.backlog, int64(limit), 0), nil
+	case serverID == "middle":
+		return 0, errors.New("cleaned before consumers have sent heartbeats")
 	default:
 		r.onNew(maxSeq)
 		return 0, nil
@@ -295,22 +313,26 @@ func (r failoverMessageRepo) DeleteExpired(_ context.Context, serverID, _ string
 // 主库故障切换后，不得按旧主库上的低水位线清理，且须先等在线的消费者更新心跳。
 func TestCleaner_Failover(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		at, resumed time.Duration // 第 30、60、120 秒开始清理
+		name               string
+		at, again, resumed time.Duration // 第 30、60、120 秒开始清理
 	}{
-		{"清理期间", 40 * time.Second, 70 * time.Second},
-		{"两次清理之间", 80 * time.Second, 150 * time.Second},
+		{"清理期间", 40 * time.Second, 0, 70 * time.Second},
+		{"两次清理之间", 80 * time.Second, 0, 150 * time.Second},
+		{"清理期间，等待时再次切换", 40 * time.Second, 60 * time.Second, 90 * time.Second},
+		{"两次清理之间，等待时再次切换", 80 * time.Second, 140 * time.Second, 170 * time.Second},
+		{"成为 Leader 后等待时", 20 * time.Second, 0, 50 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()
 				var resumed []time.Duration
-				db := &failoverRepos{at: start.Add(tc.at), backlog: tc.at < time.Minute, onNew: func(maxSeq int64) {
+				db := &failoverRepos{at: start.Add(tc.at), again: start.Add(tc.again), backlog: tc.at < time.Minute, onNew: func(maxSeq int64) {
 					assert.EqualValues(t, 10, maxSeq)
 					resumed = append(resumed, time.Since(start))
 				}}
 				task := newCleanerTask(&CoordinatorConfig{HeartbeatTimeout: 30 * time.Second, RetentionCheckInterval: time.Minute, DefaultRetentionAge: time.Hour, HeartbeatRetentionAge: time.Hour},
-					repos{topicRepo: &cleanerTopicRepo{topics: []*topic.Topic{{Name: "t", PartitionCount: 1}}}, progressRepo: db, messageRepo: failoverMessageRepo{failoverRepos: db}, heartbeatRepo: &cleanerHeartbeatRepo{}})
+					repos{topicRepo: &cleanerTopicRepo{topics: []*topic.Topic{{Name: "t", PartitionCount: 1}}}, progressRepo: db, messageRepo: failoverMessageRepo{failoverRepos: db},
+						heartbeatRepo: &cleanerHeartbeatRepo{serverID: func() (string, error) { return db.serverID(), nil }}})
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 				defer cancel()
 				_ = task.Start(ctx)

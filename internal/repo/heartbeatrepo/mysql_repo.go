@@ -15,7 +15,8 @@ import (
 )
 
 type mysqlRepo struct {
-	db interfaces.DB
+	db    interfaces.DB
+	beats interfaces.WriteGate
 }
 
 // New 创建 MySQL 实现的心跳仓储
@@ -76,12 +77,14 @@ func (r *mysqlRepo) upsert(ctx context.Context, groupID, consumerID string, subs
 		offline = FALSE,
 		offline_at = NULL,
 		generation_id = ` + generation + "\n"
-	err := r.db.WithContext(ctx).Exec(sql,
-		groupID,
-		consumerID,
-		datatypes.NewJSONSlice(subscribedTopics),
-		datatypes.NewJSONSlice([]PartitionInfo{}),
-	).Error
+	err := r.beats.Do(ctx, r.db, HeartbeatPO{}.TableName(), "`group_id` = ? AND `consumer_id` = ?", []any{groupID, consumerID}, func() error {
+		return r.db.WithContext(ctx).Exec(sql,
+			groupID,
+			consumerID,
+			datatypes.NewJSONSlice(subscribedTopics),
+			datatypes.NewJSONSlice([]PartitionInfo{}),
+		).Error
+	})
 
 	if err != nil {
 		// 添加错误日志
@@ -122,6 +125,11 @@ func (r *mysqlRepo) DeleteExpired(ctx context.Context, serverID string, age time
 		Limit(limit).
 		Delete(&HeartbeatPO{})
 	return result.RowsAffected, result.Error
+}
+
+func (r *mysqlRepo) ServerID(ctx context.Context) (id string, err error) {
+	err = r.db.WithContext(ctx).Raw("SELECT @@server_uuid").Scan(&id).Error
+	return id, err
 }
 
 func (r *mysqlRepo) FindActive(ctx context.Context, groupID string, timeout time.Duration) ([]*heartbeat.Heartbeat, error) {

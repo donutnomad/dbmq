@@ -867,7 +867,7 @@ func (r *mysqlRepo) assignPending(ctx context.Context, limit int) (n int, elapse
 		if err != nil || len(batches) == 0 {
 			return 0, elapsed, err
 		}
-		stmt, _ := assignSeqsSQL(batches, counter, max(counter, now))
+		stmt, _ := assignSeqsSQL(interfaces.LockWaitHint(ctx), batches, counter, max(counter, now))
 		result := db.Exec(stmt)
 		if result.Error != nil {
 			return 0, elapsed, result.Error
@@ -897,11 +897,11 @@ const (
 func (r *mysqlRepo) assignPurgeLagging(ctx context.Context, limit int) (int, error) {
 	assigned := 0
 	for {
-		ids, more, slow, err := r.lagCandidates(ctx, r.lagPage)
+		serverID, ids, more, slow, err := r.lagCandidates(ctx, r.lagPage)
 		if err != nil {
 			return assigned, err
 		}
-		n, err := r.assignCommitted(ctx, ids, limit)
+		n, err := r.assignCommitted(ctx, serverID, ids, limit)
 		assigned += n
 		if err != nil {
 			return assigned, err
@@ -924,21 +924,27 @@ func (r *mysqlRepo) assignPurgeLagging(ctx context.Context, limit int) (int, err
 // 查询期间持有计数行的锁：其他实例正在编号的批次不会出现在结果中，若它随后回滚，就会给更晚提交的批次先编号。
 //
 // 按 ID 降序扫描：扫描到 B 时，先于它写入的 A 已经存在且 ID 更小，稍后必能扫描到。升序扫描则可能先经过 A 的位置，之后 A、B 才写入。
-func (r *mysqlRepo) lagCandidates(ctx context.Context, size int) (ids []int64, more, slow bool, err error) {
+//
+// serverID 为查询时所在的数据库实例，候选只对它有效：其上较早的批次可能已编号，因而不在候选中，编号却随异步复制的故障切换丢失
+func (r *mysqlRepo) lagCandidates(ctx context.Context, size int) (serverID string, ids []int64, more, slow bool, err error) {
 	const pending = " FROM " + batchTable + " FORCE INDEX (`idx_last_seq`) WHERE `last_seq` IS NULL"
 	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		ids, more = nil, false
 		start := time.Now()
-		var bad []bool
-		if err := tx.Raw("SELECT " + interfaces.BadSession + " FROM " + SequencePO{}.TableName() + " WHERE `id` = 1 LIMIT 1 FOR UPDATE").Scan(&bad).Error; err != nil {
+		var counter []struct {
+			ServerID string `gorm:"column:server_id"`
+			Bad      bool   `gorm:"column:bad"`
+		}
+		if err := tx.Raw("SELECT " + interfaces.LockWaitHint(ctx) + "@@server_uuid AS server_id, " + interfaces.BadSession + " AS bad FROM " + SequencePO{}.TableName() + " WHERE `id` = 1 LIMIT 1 FOR UPDATE").Scan(&counter).Error; err != nil {
 			return err
 		}
-		if len(bad) == 0 {
+		if len(counter) == 0 {
 			return errNoSequenceCounter
 		}
-		if bad[0] {
+		if counter[0].Bad {
 			return interfaces.ErrBadSession
 		}
+		serverID = counter[0].ServerID
 		roundTrip := time.Since(start)
 		start = time.Now()
 		if err := tx.Exec("DO 0").Error; err != nil {
@@ -963,27 +969,31 @@ func (r *mysqlRepo) lagCandidates(ctx context.Context, size int) (ids []int64, m
 		return tx.Raw("SELECT `id`"+pending+" AND `id` <= ? ORDER BY `id` DESC", maxID).Scan(&ids).Error
 	}, &sql.TxOptions{Isolation: sql.LevelReadUncommitted})
 	slices.Reverse(ids)
-	return ids, more, slow, err
+	return serverID, ids, more, slow, err
 }
 
-// assignCommitted 为 ids 中已提交且未编号的批次按 ID 顺序编号，每条语句最多 limit 个
-func (r *mysqlRepo) assignCommitted(ctx context.Context, ids []int64, limit int) (assigned int, err error) {
+// assignCommitted 为 ids 中已提交且未编号的批次按 ID 顺序编号，每条语句最多 limit 个。所在的数据库实例已不是 serverID 时不编号
+func (r *mysqlRepo) assignCommitted(ctx context.Context, serverID string, ids []int64, limit int) (assigned int, err error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
 	var batches []BatchPO
 	var state struct {
-		NextSeq int64 `gorm:"column:next_seq"`
-		NowUs   int64 `gorm:"column:now_us"`
-		Bad     bool  `gorm:"column:bad"`
+		NextSeq  int64  `gorm:"column:next_seq"`
+		NowUs    int64  `gorm:"column:now_us"`
+		ServerID string `gorm:"column:server_id"`
+		Bad      bool   `gorm:"column:bad"`
 	}
 	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 事务内的查询共用首条查询建立的快照
-		if err := tx.Raw("SELECT `next_seq`, " + nowUs + " AS now_us, " + interfaces.BadSession + " AS bad FROM " + SequencePO{}.TableName() + " WHERE `id` = 1 LIMIT 1").Scan(&state).Error; err != nil {
+		if err := tx.Raw("SELECT `next_seq`, " + nowUs + " AS now_us, @@server_uuid AS server_id, " + interfaces.BadSession + " AS bad FROM " + SequencePO{}.TableName() + " WHERE `id` = 1 LIMIT 1").Scan(&state).Error; err != nil {
 			return err
 		}
 		if state.Bad {
 			return interfaces.ErrBadSession
+		}
+		if state.ServerID != serverID {
+			return nil // 下次重新查找候选
 		}
 		for chunk := range slices.Chunk(ids, snapshotChunkSize) {
 			var found []BatchPO
@@ -1000,7 +1010,7 @@ func (r *mysqlRepo) assignCommitted(ctx context.Context, ids []int64, limit int)
 	}
 	counter := state.NextSeq
 	for chunk := range slices.Chunk(batches, limit) {
-		stmt, next := assignSeqsSQL(chunk, counter, max(counter, state.NowUs))
+		stmt, next := assignSeqsSQL(interfaces.LockWaitHint(ctx), chunk, counter, max(counter, state.NowUs))
 		result := r.db.WithContext(ctx).Exec(stmt)
 		if result.Error != nil {
 			return assigned, result.Error
@@ -1016,8 +1026,8 @@ func (r *mysqlRepo) assignCommitted(ctx context.Context, ids []int64, limit int)
 
 // assignSeqsSQL 生成从 nextSeq 开始编号的语句，计数器已不是 counter 时不修改任何行。
 // 各批次的 ID 区间互不重叠，整体平移同一偏移量即可得到互不重叠的 seq 区间；序号允许有空洞。
-// next 为执行后计数器的值。
-func assignSeqsSQL(batches []BatchPO, counter, nextSeq int64) (stmt string, next int64) {
+// next 为执行后计数器的值，hints 为优化器提示。
+func assignSeqsSQL(hints string, batches []BatchPO, counter, nextSeq int64) (stmt string, next int64) {
 	ids := make([]int64, len(batches))
 	first, last := batches[0].FirstID, batches[0].LastID
 	for i, b := range batches {
@@ -1026,7 +1036,7 @@ func assignSeqsSQL(batches []BatchPO, counter, nextSeq int64) (stmt string, next
 	}
 	// STRAIGHT_JOIN 保证先锁计数行再锁批次；FORCE INDEX 防止优化器选择全表扫描而被其他未提交的写入阻塞
 	next = nextSeq + last - first + 1
-	return fmt.Sprintf("UPDATE "+SequencePO{}.TableName()+" s STRAIGHT_JOIN "+BatchPO{}.TableName()+" b FORCE INDEX (PRIMARY)"+
+	return fmt.Sprintf("UPDATE "+hints+SequencePO{}.TableName()+" s STRAIGHT_JOIN "+BatchPO{}.TableName()+" b FORCE INDEX (PRIMARY)"+
 		" SET b.`last_seq` = b.`last_id` + %d, s.`next_seq` = %d"+
 		" WHERE s.`id` = 1 AND s.`next_seq` = %d AND b.`id` IN (%s) AND b.`last_seq` IS NULL",
 		nextSeq-first, next, counter, joinInts(ids)), next

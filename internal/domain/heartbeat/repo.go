@@ -23,6 +23,8 @@ type Repo interface {
 	// DeleteExpired 删除超过 age 没有心跳的记录,limit 限制单次最大删除数量,避免长时间锁表。
 	// serverID 不为空时，所在的数据库实例不是它则不删除：故障切换后，复制延迟期间的心跳已丢失，在线的消费者可能尚未更新
 	DeleteExpired(ctx context.Context, serverID string, age time.Duration, limit int) (int64, error)
+	// ServerID 返回当前所在的数据库实例
+	ServerID(ctx context.Context) (string, error)
 	// FindActive 查找活跃消费者
 	FindActive(ctx context.Context, groupID string, timeout time.Duration) ([]*Heartbeat, error)
 	// FindAll 查找所有消费者（包括离线）

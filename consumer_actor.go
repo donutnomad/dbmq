@@ -1547,14 +1547,14 @@ const uncommittedWatch = 5 * time.Second
 //
 // 启用通知时，每条消息都会唤醒订阅它的每个消费组，每次唤醒需要数条查询：每秒只有几十条消息、但消费组较多时，
 // 数据库的 CPU 几乎全部用于此。有积压时不等待，等待期间因提交而可以读取积压的也立即返回。
-// 间隔包括使用方的处理时间，消息较少或处理较慢时也不增加延迟。
+// 间隔包括使用方的处理时间，消息较少或处理较慢时也不增加延迟。它不超过 timeout，须从上次投递算起：ctx 总是先到期时，每次 Poll 重新计时会一直等到间隔结束。
 // 未启用通知时，Poll 等满 timeout 才检查一次，不需要限制
 func (a *ConsumerActor) spaceOut(ctx context.Context, timeout time.Duration) (bool, error) {
 	if timeout <= 0 || a.customWaiter {
 		return false, nil
 	}
 	unread := lo.Filter(lo.Keys(a.unread), func(p types.PartitionInfo, _ int) bool { return a.unread[p] })
-	wait := min(time.Until(a.deliveredAt.Add(a.config.GetMinPollInterval())), timeout)
+	wait := time.Until(a.deliveredAt.Add(min(a.config.GetMinPollInterval(), timeout)))
 	if a.notifier == nil || wait <= 0 {
 		return lo.SomeBy(unread, func(p types.PartitionInfo) bool { return !a.delivered[p].again }), nil
 	}

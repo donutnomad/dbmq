@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -375,6 +376,74 @@ func TestFailover_FirstPoll(t *testing.T) {
 			}
 		})
 	}
+}
+
+// 一次重新均衡随故障切换丢失，而消费者已用它的代际在新主库上写入过进度。上一次重新均衡恰由现在的 Leader 执行时，它看不出变化，
+// 仍须重新均衡，使代际大于进度行中的：否则此后的提交都会被当作旧代际忽略，消费永久停住
+func TestFailover_GenerationLost(t *testing.T) {
+	t.Parallel()
+	for _, auto := range []bool{false, true} {
+		t.Run(fmt.Sprintf("自动提交=%v", auto), func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", 1, nil)
+			p := newPrimary(t, db)
+			startCoordinator(t, p.db)
+			c := startConsumer(t, dbmq.ConsumerConfig{DB: p.db, GroupID: "g", EnableAutoCommit: auto, AutoCommitInterval: 100 * time.Millisecond}, "t")
+			waitReady(t, c)
+			time.Sleep(1500 * time.Millisecond) // 使丢失的代际不大于当前时间
+			require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress p JOIN mq_consumer_group_generations g USING (group_id) SET p.generation_id = g.generation_id + 1").Error)
+			p.failover()
+			send(t, newProducer(t, db), "t", 5)
+			require.Eventually(t, func() bool {
+				ms, _ := c.Poll(bg, 100*time.Millisecond)
+				if c.Acknowledge(ms...); !auto {
+					_ = c.CommitSync(bg)
+				}
+				seqs := seqsOf(t, db, "t", 0)
+				return len(seqs) == 5 && committed(t, db, "g", "t", 0) == slices.Max(seqs)
+			}, 10*time.Second, 20*time.Millisecond, "提交一直被忽略")
+
+			// 只在切换后重新均衡一次
+			generation := func() (id uint) {
+				require.NoError(t, db.Raw("SELECT generation_id FROM mq_consumer_group_generations").Scan(&id).Error)
+				return id
+			}
+			before := generation()
+			time.Sleep(2 * time.Second)
+			assert.Equal(t, before, generation())
+		})
+	}
+}
+
+// purge 滞后时的编号分两个事务：在旧主库上查出候选之后切换的，不得按它为新主库上的批次编号。
+// 旧主库已为较早的批次编号而随切换丢失时，候选中只有较晚的，它先编号会使同一分区的消息乱序
+func TestFailover_LaggingSequencer(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	p, producer := newPrimary(t, db), newProducer(t, db)
+	send(t, producer, "t", 1)
+	send(t, producer, "t", 1)
+	require.NoError(t, db.Exec("UPDATE mq_message_batches SET last_seq = 1 ORDER BY id LIMIT 1").Error) // 旧主库上已编号
+	switched := false
+	require.NoError(t, p.db.Callback().Row().After("gorm:row").Register("switch", func(tx *gorm.DB) {
+		if !switched && strings.Contains(tx.Statement.SQL.String(), "ORDER BY `id` DESC") { // 已查出候选
+			switched = true
+			require.NoError(t, db.Exec("UPDATE mq_message_batches SET last_seq = NULL").Error)
+			p.failover()
+		}
+	}))
+	repo := messagerepo.New(p.db) // 首次按 purge 滞后处理
+	for range 2 {
+		_, err := repo.AssignSeqs(bg, 100)
+		require.NoError(t, err)
+	}
+	require.True(t, switched)
+	var ids []int64
+	require.NoError(t, db.Raw("SELECT id FROM mq_message_batches WHERE last_seq IS NOT NULL ORDER BY last_seq").Scan(&ids).Error)
+	require.Len(t, ids, 2)
+	assert.IsIncreasing(t, ids)
 }
 
 // 拉取消息的每条语句都须核对实例：读取位置之后才切换的，新实例上同一 ID 可能是其他消息，也可能还没有

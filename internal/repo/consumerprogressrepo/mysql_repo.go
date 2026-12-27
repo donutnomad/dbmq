@@ -165,9 +165,10 @@ func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uin
 func (r *mysqlRepo) commit(ctx context.Context, groupID string, generationID uint, serverID string, offsets map[types.PartitionInfo]consumerprogress.Offset, wait bool) (consumerprogress.Skipped, map[types.PartitionInfo]consumerprogress.Offset, error) {
 	table := ProgressPO{}.TableName()
 	db := r.db.WithContext(ctx)
-	lock := " FOR UPDATE SKIP LOCKED)"
+	// NO_MERGE 避免只有一个分区时派生表并入外层，SKIP LOCKED 随之失效
+	lock, hints := " FOR UPDATE SKIP LOCKED)", interfaces.LockWaitHint(ctx, "NO_MERGE(`free`)")
 	if wait {
-		lock = " FOR UPDATE)"
+		lock, hints = " FOR UPDATE)", " /*+ NO_MERGE(`free`) */ "
 	}
 	const untouched = "(`last_consumed_seq` <= ? OR `last_delivery` = ?)" // 见 consumerprogress.Delivery.Untouched
 	skipped := consumerprogress.Skipped{
@@ -251,9 +252,8 @@ func (r *mysqlRepo) commit(ctx context.Context, groupID string, generationID uin
 			}
 			selects[i] += lock
 		}
-		// NO_MERGE 避免只有一个分区时派生表并入外层，SKIP LOCKED 随之失效；
 		// STRAIGHT_JOIN 与 FORCE INDEX 避免表只有几行时优化器先扫描全表，锁住所有分区
-		result := db.Exec("UPDATE /*+ NO_MERGE(`free`) */ ("+strings.Join(selects, " UNION ALL ")+") AS `free`"+
+		result := db.Exec("UPDATE"+hints+"("+strings.Join(selects, " UNION ALL ")+") AS `free`"+
 			" STRAIGHT_JOIN "+table+" AS `p` FORCE INDEX (PRIMARY)"+
 			" ON `p`.`group_id` = `free`.`group_id` AND `p`.`topic` = `free`.`topic` AND `p`.`partition` = `free`.`partition`"+
 			" SET `p`.`last_consumed_seq` = `free`.`seq`, `p`.`last_delivery` = `free`.`delivery`, `p`.`generation_id` = GREATEST(`p`.`generation_id`, ?), `p`.`updated_at` = ?"+

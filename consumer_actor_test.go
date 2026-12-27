@@ -109,6 +109,8 @@ func (m *mockHeartbeatRepo) Delete(ctx context.Context, groupID, consumerID stri
 	return nil
 }
 
+func (m *mockHeartbeatRepo) ServerID(context.Context) (string, error) { return "", nil }
+
 func (m *mockHeartbeatRepo) FindActive(ctx context.Context, groupID string, timeout time.Duration) ([]*heartbeat.Heartbeat, error) {
 	return nil, nil
 }
@@ -2593,6 +2595,28 @@ func TestConsumer_Poll_FailingBacklogSpacedOut(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, ms)
 	assert.GreaterOrEqual(t, time.Since(start), timeout-10*time.Millisecond)
+}
+
+// 间隔不超过 timeout，每次 Poll 的 ctx 都先于 timeout 到期时同样如此，不能每次重新计时
+func TestConsumer_Poll_SpacingLimitedByTimeout(t *testing.T) {
+	c, mocks, last := newSpacedActor(t, time.Hour)
+	const timeout = 300 * time.Millisecond
+	mocks.message.hasNew = true
+	for i := range int64(3) {
+		last[types.PartitionInfo{Topic: "t"}] = i + 1
+		var ms []ConsumerMessage
+		start := time.Now()
+		for len(ms) == 0 && time.Since(start) < 5*time.Second {
+			ctx, cancel := context.WithTimeout(t.Context(), timeout/3)
+			ms, _ = c.Poll(ctx, timeout)
+			cancel()
+		}
+		require.Len(t, ms, 1, "等待的时间超过了 timeout")
+		if i > 0 {
+			assert.GreaterOrEqual(t, time.Since(start), timeout-10*time.Millisecond)
+		}
+		require.NoError(t, c.CommitMessages(t.Context(), ms...))
+	}
 }
 
 // 有积压的分区在另一个 goroutine 中处理很久而未提交时，其他分区的间隔同样须生效，不能等到它重新投递

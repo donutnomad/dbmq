@@ -108,13 +108,21 @@ func (t *coordinatorTask) tryRebalance(parentCtx context.Context, groupID string
 		return fmt.Errorf("[LEADER] failed to get generation: %w", err)
 	}
 
-	var currentGenerationID uint = 0
+	var currentGenerationID uint
+	var serverID string
 	if generation != nil {
-		currentGenerationID = generation.GenerationID
+		currentGenerationID, serverID = generation.GenerationID, generation.ServerID
 	}
 
 	snapshot := t.snapshotInfo.get(groupID)
-	if !canRebalance(ctx, snapshot, t.repos.manualAssignmentRepo, groupID, activeConsumers, partitionHash, currentGenerationID) {
+	if snapshot != nil && snapshot.serverID == "" { // 首次分配之前，数据库中还没有代际
+		snapshot.serverID = serverID
+	}
+	if snapshot != nil && serverID != "" && snapshot.serverID != serverID {
+		// 异步复制的故障切换可能丢失了更新的代际，而消费者已用它在新主库上写入进度，此后的提交都会被当作旧代际忽略。
+		// 现有的代际恰与快照相同时无从察觉：丢失的那次重新均衡由另一个实例执行，之后本实例又成为 Leader
+		log.Info("[LEADER] 数据库实例已变化，强制触发 rebalance", "group_id", groupID)
+	} else if !canRebalance(ctx, snapshot, t.repos.manualAssignmentRepo, groupID, activeConsumers, partitionHash, currentGenerationID) {
 		return nil // 没有变化，无需重新均衡
 	}
 
@@ -145,6 +153,9 @@ func (t *coordinatorTask) tryRebalance(parentCtx context.Context, groupID string
 
 	// 记录新的消费组快照
 	t.snapshotInfo.updateGroupSnapshot(groupID, newGenerationID, activeConsumers, partitionHash, manualAssignments)
+	if snapshot := t.snapshotInfo.get(groupID); snapshot != nil {
+		snapshot.serverID = serverID
+	}
 
 	if len(activeConsumers) > 0 {
 		log.Info(fmt.Sprintf("[LEADER] Rebalance for group '%s' to generation %d completed successfully.", groupID, newGenerationID))
@@ -161,6 +172,7 @@ type groupSnapshot struct {
 	memberTopics         map[string]string // consumerID -> 订阅Topic哈希，用于检测订阅变更
 	partitionHash        string            // 相关Topic及分区数量的哈希，用于检测Topic/分区变化
 	manualAssignmentHash string            // 手动分配规则的哈希，用于检测手动分配变化
+	serverID             string            // 当时所在的数据库实例，用于检测故障切换
 }
 
 type snapshotInfo struct {

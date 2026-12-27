@@ -29,9 +29,13 @@ func New(db interfaces.DB) consumergroup.Repo {
 }
 
 func (r *mysqlRepo) GetGeneration(ctx context.Context, groupID string) (*consumergroup.Generation, error) {
-	var gen GenerationPO
+	var gen struct {
+		GenerationPO
+		ServerID string `gorm:"column:server_id"`
+	}
 	err := r.db.WithContext(ctx).
 		Model(&GenerationPO{}).
+		Select("*, @@server_uuid AS `server_id`").
 		Where("`group_id` = ?", groupID).
 		First(&gen).Error
 	if err != nil {
@@ -40,7 +44,9 @@ func (r *mysqlRepo) GetGeneration(ctx context.Context, groupID string) (*consume
 		}
 		return nil, err
 	}
-	return ToDomain(&gen), nil
+	result := ToDomain(&gen.GenerationPO)
+	result.ServerID = gen.ServerID
+	return result, nil
 }
 
 func (r *mysqlRepo) IncrementGenerationID(ctx context.Context, groupID string) (generationID uint, err error) {

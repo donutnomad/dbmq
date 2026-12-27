@@ -22,7 +22,7 @@ type cleanerTask struct {
 	repos
 	// 每隔多久重新读取保留策略和消费低水位线：清理可能持续很久，期间可能有新的消费组上线，其他分区也会有消息过期
 	reloadInterval time.Duration
-	serverID       string // 上次读取低水位线时所在的数据库实例，见 loadLimits
+	serverID       string // 只能在该数据库实例上清理，见 awaitHeartbeats
 }
 
 func newCleanerTask(cfg *CoordinatorConfig, repos repos) *cleanerTask {
@@ -37,7 +37,6 @@ func (c *cleanerTask) Name() string { return "coordinator cleaner" }
 
 func (c *cleanerTask) Start(ctx context.Context) error {
 	c.awaitHeartbeats(ctx)
-	c.serverID = "" // 上次担任 Leader 时的，已经等待过
 	return gt.TickRun(ctx, gt.CRON_NOW, c.cfg.RetentionCheckInterval, 0, 0, func(ctx context.Context) *gt.TickOptions {
 		c.logger().Debug("[LEADER] Starting message cleanup...")
 		_ = c.clean(ctx) // 已记录日志
@@ -45,20 +44,25 @@ func (c *cleanerTask) Start(ctx context.Context) error {
 	})
 }
 
-// awaitHeartbeats 等到数据库连续可用 HeartbeatTimeout，使在线的消费者都更新过心跳。
+// awaitHeartbeats 等到同一个数据库实例连续可用 HeartbeatTimeout，使在线的消费者都在其上更新过心跳，此后只在该实例上清理。
 //
-// 否则数据库停机时间超过 HeartbeatRetentionAge 时，恢复后它们的心跳会被当作过期而删除，尚未消费的消息随之被清理。
-// 不能只等待固定的时间：等待期间数据库可能又中断，消费者来不及更新心跳
+// 否则以下情形中，在线的消费组会被当作不存在，尚未消费的消息随之被清理：
+//   - 数据库停机时间超过 HeartbeatRetentionAge，恢复后它们的心跳被当作过期而删除；
+//   - 异步复制的故障切换丢失了最近的心跳，其中有刚上线的消费组。
+//
+// 不能只等待固定的时间：等待期间数据库可能又中断或切换，消费者来不及更新心跳
 func (c *cleanerTask) awaitHeartbeats(ctx context.Context) {
 	step := min(time.Second, c.cfg.HeartbeatTimeout)
+	c.serverID = ""
 	for available := time.Duration(0); available < c.cfg.HeartbeatTimeout && ctx.Err() == nil; {
 		gt.SleepCtx(ctx, step)
 		probeCtx, cancel := context.WithTimeout(ctx, cleanStepTimeout)
-		_, err := c.topicRepo.GetAll(probeCtx)
+		id, err := c.heartbeatRepo.ServerID(probeCtx)
 		cancel()
-		if available += step; err != nil {
+		if available += step; err != nil || c.serverID != "" && id != c.serverID {
 			available = 0
 		}
+		c.serverID = id
 	}
 }
 
@@ -115,7 +119,7 @@ func (c *cleanerTask) cleanMessages(ctx context.Context, log *slog.Logger) (dele
 		}
 		if errors.Is(stepErr, message.ErrServerChanged) {
 			c.awaitServer(ctx, log)
-			c.serverID, limits.at = "", time.Time{} // 已经等待过，立即重新读取
+			limits.at = time.Time{} // 立即重新读取
 			queue = append(queue, p)
 			continue
 		}
@@ -149,24 +153,23 @@ type cleanLimits struct {
 	serverID string
 }
 
-// loadLimits 读取各分区当前的清理范围。数据库实例变化后，须先等待再读取，见 awaitServer
+// loadLimits 读取各分区当前的清理范围。数据库实例变化后，须先等待再读取，见 awaitHeartbeats
 func (c *cleanerTask) loadLimits(ctx context.Context, log *slog.Logger) (cleanLimits, error) {
 	for {
 		limits, err := c.readLimits(ctx)
 		if err != nil {
 			return limits, err
 		}
-		changed := c.serverID != "" && c.serverID != limits.serverID
-		c.serverID = limits.serverID
-		if !changed {
+		if c.serverID == "" { // 手动清理没有等待过
+			c.serverID = limits.serverID
+		}
+		if c.serverID == limits.serverID {
 			return limits, nil
 		}
 		c.awaitServer(ctx, log)
 	}
 }
 
-// awaitServer 数据库实例变化后，等在线的消费者都更新过心跳：异步复制的故障切换会丢失最近的心跳，其中可能有刚上线的消费组。
-// 连接被分发到多个实例时会一直如此，等待也避免了不停地重试
 func (c *cleanerTask) awaitServer(ctx context.Context, log *slog.Logger) {
 	log.Warn("Database server changed, waiting for heartbeats before resuming cleanup", "wait", c.cfg.HeartbeatTimeout)
 	c.awaitHeartbeats(ctx)

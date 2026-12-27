@@ -7,11 +7,16 @@ import (
 	"database/sql"
 	"fmt"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/donutnomad/dbmq"
+	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
 	"github.com/donutnomad/dbmq/internal/repo/consumergrouprepo"
+	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
+	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -231,4 +236,113 @@ func TestAdmin_DeleteTopicSafeUpdates(t *testing.T) {
 	}
 	require.NoError(t, dbmq.NewAdminClient(safe).DeleteTopics(bg, []string{"t"}))
 	assert.Zero(t, countRows(t, db, "mq_consumer_group_progress"))
+}
+
+// lockTables 使 tables 的写入一直等待，直到 unlock。reason 为"行锁"时锁住现有的行，如同之前的写入挂在提交阶段；
+// 为"表锁"时如同全局读锁（FLUSH TABLES WITH READ LOCK），只作用于这些表
+func lockTables(t *testing.T, db *gorm.DB, reason string, tables ...string) (unlock func()) {
+	t.Helper()
+	pool, err := db.DB()
+	require.NoError(t, err)
+	conn, err := pool.Conn(bg)
+	require.NoError(t, err)
+	exec := func(stmt string) {
+		_, err := conn.ExecContext(bg, stmt)
+		require.NoError(t, err)
+	}
+	if reason == "行锁" {
+		exec("BEGIN")
+		for _, table := range tables {
+			exec("UPDATE " + table + " SET " + map[string]string{
+				"mq_consumer_heartbeats":             "offline_at = NOW()",
+				"mq_coordinator_leader_lock":         "version = version + 1",
+				"mq_coordinator_leader_lock_members": "pid = pid + 1",
+			}[table])
+		}
+	} else {
+		exec("LOCK TABLES " + strings.Join(tables, " READ, ") + " READ")
+	}
+	return sync.OnceFunc(func() {
+		_, _ = conn.ExecContext(bg, "ROLLBACK")
+		_, _ = conn.ExecContext(bg, "UNLOCK TABLES")
+		_ = conn.Close()
+	})
+}
+
+// waiting 返回数据库中正在执行或等待、含有 text 的语句数
+func waiting(t *testing.T, db *gorm.DB, text string) (n int) {
+	t.Helper()
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM information_schema.processlist WHERE db = DATABASE() AND id <> CONNECTION_ID() AND info LIKE ?", "%"+text+"%").Scan(&n).Error)
+	return n
+}
+
+// 写入被挂起时，心跳与选主的写入超时后仍在数据库中等待，不能每次重试都多出一条，否则会占满 max_connections；写入恢复后须很快恢复正常。
+func TestBlockedWrites_DoNotPileUp(t *testing.T) {
+	t.Parallel()
+	for _, reason := range []string{"行锁", "表锁"} {
+		t.Run(reason, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", 1, nil)
+			coordinator := newCoordinatorTimeout(db, time.Minute)
+			coordinator.Start()
+			t.Cleanup(coordinator.Stop)
+			c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g", HeartbeatOperationTimeout: 500 * time.Millisecond}, "t")
+			waitReady(t, c)
+			unlock := lockTables(t, db, reason, "mq_consumer_heartbeats", "mq_coordinator_leader_lock", "mq_coordinator_leader_lock_members")
+			defer unlock()
+			time.Sleep(13 * time.Second) // 选主每 5 秒一次，时限也是 5 秒
+			assert.LessOrEqual(t, waiting(t, db, "INTO mq_consumer_heartbeats"), 1, "心跳")
+			assert.LessOrEqual(t, waiting(t, db, "mq_consumer_heartbeats"), 3, "心跳及其检查")
+			assert.LessOrEqual(t, waiting(t, db, "INTO mq_coordinator_leader_lock_members"), 1, "选主的成员")
+			// 续约与重新抢锁是两种语句
+			assert.LessOrEqual(t, waiting(t, db, "UPDATE mq_coordinator_leader_lock ")+waiting(t, db, "INTO mq_coordinator_leader_lock "), 1, "选主锁")
+
+			unlock()
+			unlocked := time.Now()
+			require.Eventually(t, func() bool {
+				var fresh int
+				return db.Raw("SELECT COUNT(*) FROM mq_consumer_heartbeats WHERE last_heartbeat > NOW(3) - INTERVAL 400000 MICROSECOND").Scan(&fresh).Error == nil && fresh == 1
+			}, 5*time.Second, 10*time.Millisecond)
+			assert.Less(t, time.Since(unlocked), 2*time.Second)
+			require.Eventually(t, coordinator.IsLeader, 15*time.Second, 50*time.Millisecond)
+			send(t, newProducer(t, db), "t", 3)
+			require.NoError(t, c.CommitMessages(bg, pollBatch(t, c, 3)...))
+		})
+	}
+}
+
+// 等待全局读锁或 DDL 时，ctx 到期后语句不得继续留在数据库中等待：lock_wait_timeout 默认长达一年
+func TestBlockedWrites_EndWithContext(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	send(t, newProducer(t, db), "t", 1)
+	assignAll(t, db)
+	send(t, newProducer(t, db), "t", 1)
+	p := types.PartitionInfo{Topic: "t"}
+	progress := consumerprogressrepo.New(db)
+	require.NoError(t, progress.CommitOffset(bg, "g", 1, p, 1))
+	_, server, err := progress.GetCommittedOffsets(bg, "g", []types.PartitionInfo{p})
+	require.NoError(t, err)
+	lagging, normal := messagerepo.New(db), messagerepo.New(db) // 首次按 purge 滞后处理
+	_, err = normal.AssignSeqs(bg, 100)
+	require.NoError(t, err)
+	send(t, newProducer(t, db), "t", 1)
+	defer lockTables(t, db, "表锁", "mq_message_sequence", "mq_consumer_group_progress", "mq_message_batches")()
+	for _, write := range []func(ctx context.Context) error{
+		func(ctx context.Context) error {
+			_, err := progress.Commit(ctx, "g", 1, server, map[types.PartitionInfo]consumerprogress.Offset{p: {Seq: 5}}, false)
+			return err
+		},
+		func(ctx context.Context) error { _, err := lagging.AssignSeqs(ctx, 100); return err },
+		func(ctx context.Context) error { _, err := normal.AssignSeqs(ctx, 100); return err },
+	} {
+		ctx, cancel := context.WithTimeout(bg, 800*time.Millisecond)
+		require.Error(t, write(ctx))
+		cancel()
+	}
+	time.Sleep(1500 * time.Millisecond)
+	assert.Zero(t, waiting(t, db, "mq_consumer_group_progress"))
+	assert.Zero(t, waiting(t, db, "mq_message_sequence"))
 }

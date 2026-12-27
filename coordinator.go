@@ -100,7 +100,7 @@ func NewCoordinator(config CoordinatorConfig) *Coordinator {
 	config.validate()
 
 	repos := newRepos(config.DB)
-	manager := leader.NewManager(leader.NewMysqlLockStore(config.DB, config.LockTable), leaderLockName, instanceAddr(config.NodeAddr), []leader.LeaderTask{
+	manager := leader.NewManager(newLeaderStore(config.DB, config.LockTable), leaderLockName, instanceAddr(config.NodeAddr), []leader.LeaderTask{
 		newCoordinatorTask(&config, repos),
 		newCleanerTask(&config, repos),
 	})

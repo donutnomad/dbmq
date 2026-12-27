@@ -99,6 +99,8 @@ func (m *rebalanceHeartbeatRepo) Delete(_ context.Context, _, _ string) error {
 	return nil
 }
 
+func (m *rebalanceHeartbeatRepo) ServerID(context.Context) (string, error) { return "", nil }
+
 func (m *rebalanceHeartbeatRepo) FindActive(_ context.Context, _ string, _ time.Duration) ([]*heartbeat.Heartbeat, error) {
 	return m.active, nil
 }
