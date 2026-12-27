@@ -121,6 +121,17 @@ func TestMatchAssignments(t *testing.T) {
 			},
 		},
 		{
+			name: "Topic 的大小写不同时精确规则也优先",
+			assignments: []AssignmentPO{
+				{ConsumerIDPattern: "worker-*", Topic: "orders", Partition: 0},
+				{ConsumerIDPattern: "worker-2", Topic: "Orders", Partition: 0},
+			},
+			consumerIDs: []string{"worker-1", "worker-2"},
+			want: map[string][]types.PartitionInfo{
+				"worker-2": {p("Orders", 0)},
+			},
+		},
+		{
 			name: "精确匹配不做前缀匹配",
 			assignments: []AssignmentPO{
 				{ConsumerIDPattern: "worker", Topic: "orders", Partition: 0},

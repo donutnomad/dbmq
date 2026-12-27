@@ -180,7 +180,9 @@ func (c *Coordinator) IsLeader() bool {
 	return c.manager.IsLeader()
 }
 
-// CleanupExpiredMessages 删除过期的消息与心跳记录，直到全部清理完
+// CleanupExpiredMessages 立即删除过期的消息与心跳记录，直到全部清理完。Leader 会自动定期清理，通常不需要调用。
+//
+// 数据库停机时间超过 HeartbeatRetentionAge 的，恢复后须等 HeartbeatTimeout 再调用：在线的消费者更新心跳之前，它们尚未消费的消息会被清理
 func (c *Coordinator) CleanupExpiredMessages(ctx context.Context) error {
 	return newCleanerTask(&c.config, c.repos).clean(ctx)
 }

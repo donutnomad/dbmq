@@ -33,13 +33,29 @@ func (c *cleanerTask) logger() *slog.Logger {
 func (c *cleanerTask) Name() string { return "coordinator cleaner" }
 
 func (c *cleanerTask) Start(ctx context.Context) error {
-	// 数据库停机后恢复时，先等在线的消费者更新心跳：停机时间超过 HeartbeatRetentionAge 的，心跳会被当作过期而删除，尚未消费的消息随之被清理
-	gt.SleepCtx(ctx, c.cfg.HeartbeatTimeout)
+	c.awaitHeartbeats(ctx)
 	return gt.TickRun(ctx, gt.CRON_NOW, c.cfg.RetentionCheckInterval, 0, 0, func(ctx context.Context) *gt.TickOptions {
 		c.logger().Debug("[LEADER] Starting message cleanup...")
 		_ = c.clean(ctx) // 已记录日志
 		return nil
 	})
+}
+
+// awaitHeartbeats 等到数据库连续可用 HeartbeatTimeout，使在线的消费者都更新过心跳。
+//
+// 否则数据库停机时间超过 HeartbeatRetentionAge 时，恢复后它们的心跳会被当作过期而删除，尚未消费的消息随之被清理。
+// 不能只等待固定的时间：等待期间数据库可能又中断，消费者来不及更新心跳
+func (c *cleanerTask) awaitHeartbeats(ctx context.Context) {
+	step := min(time.Second, c.cfg.HeartbeatTimeout)
+	for available := time.Duration(0); available < c.cfg.HeartbeatTimeout && ctx.Err() == nil; {
+		gt.SleepCtx(ctx, step)
+		probeCtx, cancel := context.WithTimeout(ctx, cleanStepTimeout)
+		_, err := c.topicRepo.GetAll(probeCtx)
+		cancel()
+		if available += step; err != nil {
+			available = 0
+		}
+	}
 }
 
 func (c *cleanerTask) clean(ctx context.Context) error {

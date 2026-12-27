@@ -169,7 +169,7 @@ internal/query/
 
 **消费序号 seq（消费位置）**
 - 自增 `id` 在 INSERT 时分配、COMMIT 后才可见，按 `id` 消费会越过"ID 更小但提交更晚"的消息，造成永久丢失，因此**不能用 `id` 作为消费位置**
-- 编号以批次为单位：一次写入中同一分区的连续消息对应 `mq_message_batches` 一行（`first_id`、`last_id`、`last_seq`），与消息在同一事务写入；批次内消息的 `seq = last_seq - (last_id - id)`。`mq_messages` 写入后不再修改
+- 编号以批次为单位：一次写入中同一分区的连续消息对应 `mq_message_batches` 一行（`first_id`、`last_id`、`last_seq`），与消息在同一事务写入，超过 1000 条时分为多个批次；批次内消息的 `seq = last_seq - (last_id - id)`。`mq_messages` 写入后不再修改
 - 写入时 `last_seq` 为 NULL；提交后由编号器（`coordinator_sequencer.go` → `message.Repo.AssignSeqs`）统一编号，编号后才对消费者可见
 - **必须通过 `message.Repo.CreateBatch` 写入消息**：直接 INSERT `mq_messages` 而没有批次行的消息不会被消费，也不会被清理
 - 每个 Coordinator 实例都运行编号器，由 `mq_message_sequence` 计数行的行锁保证正确，与 Leader 无关；编号由单条自动提交的语句完成，**不能改为普通的多语句事务**：持锁期间主机断电会使所有实例约 15 秒无法编号。唯一的例外是 `lagCandidates`，它必须在扫描期间持有计数行的锁。**没有 Coordinator 运行时，新消息不可消费**
@@ -353,7 +353,7 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 
 ### 消息清理机制
 - 双重条件：消费低水位线（在线且订阅了该 Topic 的消费组中最低的位置，尚无进度的按未消费计）+ 时间保留策略（Topic 的 `retention_ms` 优先于 `retention_hours`，均未配置或为 0 时用 `DefaultRetentionAge`，负数为永久保留）
-- 以批次为单位，消息与批次在同一事务删除；先用 `idx_topic_partition_created` 确认分区有过期消息，再扫描批次
+- 以批次为单位，消息与批次在同一事务删除，因此**批次不能没有上限**（`maxBatchSize`）：一次发送上百万条而数据库较慢时，删除会超时回滚，一直清理不掉；先用 `idx_topic_partition_created` 确认分区有过期消息，再扫描批次
 - 每批约 1000 条，各分区轮流删除，每批之后按耗时休息；每轮持续到清理完为止，每分钟重新读取保留策略和低水位线
 - 是否过期按读取低水位线之前的时刻判断，**不要用当前时间**：其后上线的消费组不在低水位线中，它尚未消费而刚到期的消息会被清理
 - 按主键删除须用 `deleteByIDs`，不能用 `DELETE ... WHERE id IN (...)`：表较小时会退化为全表扫描，被任意未提交的发送阻塞，并进而阻塞编号
@@ -362,7 +362,7 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 ### 心跳记录清理机制
 - 定期清理过期的`mq_consumer_heartbeats`记录
 - 删除条件：`last_heartbeat < (当前时间 - HeartbeatRetentionAge)`
-- 成为 Leader 后等满一个 `HeartbeatTimeout` 才开始清理心跳与消息，**不要立即清理**：数据库停机时间超过 `HeartbeatRetentionAge` 时，恢复后在线消费者的心跳会先被删除，尚未消费的消息随之被清理
+- 成为 Leader 后，等数据库连续可用满一个 `HeartbeatTimeout` 才开始清理心跳与消息（`awaitHeartbeats`），**不要立即清理，也不要只等固定的时间**：数据库停机时间超过 `HeartbeatRetentionAge` 时，恢复后在线消费者的心跳会先被删除，尚未消费的消息随之被清理；等待期间数据库再次中断的，消费者来不及更新心跳
 - 分页删除避免锁表，每批删除500条记录
 - 集成到消息清理循环中，使用相同的清理间隔
 

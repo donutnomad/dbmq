@@ -307,13 +307,15 @@ const groupChunkSize = 100 // 单条语句写入的消费组数
 //
 // 按 Topic 更新或删除进度时，须先用它查出消费组，再按主键写入：没有以 topic 开头的索引，REPEATABLE READ 下直接按 Topic 写入
 // 会扫描并锁住所有消费组的进度，它们直到事务结束都无法提交
+//
+// Limit 使会话的 sql_select_limit 不起作用：漏掉的消费组没有补全进度，latest 策略下会跳过重建后的消息
 func groupsOf(db *gorm.DB, topicName string, excluded []string) ([]string, error) {
 	query := db.Model(&ProgressPO{}).Where("`topic` = ?", topicName)
 	if len(excluded) > 0 {
 		query = query.Where("`group_id` NOT IN ?", excluded)
 	}
 	var groups []string
-	err := query.Distinct("group_id").Order("group_id").Pluck("group_id", &groups).Error
+	err := query.Distinct("group_id").Order("group_id").Limit(math.MaxInt).Pluck("group_id", &groups).Error
 	return groups, err
 }
 

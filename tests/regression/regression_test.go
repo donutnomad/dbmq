@@ -20,6 +20,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/types"
 	"github.com/redis/go-redis/v9"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
@@ -510,6 +511,28 @@ func TestQuery_LagIsPerGroup(t *testing.T) {
 	m, err := q.GetConsumerGroupMetrics(bg, "LAGGING") // group_id 在数据库中不区分大小写
 	require.NoError(t, err)
 	assert.Equal(t, want["lagging"], m.Lag)
+}
+
+// 消费组在线时，Topic 以更少的分区重建，原来的进度仍会保留。各查询都不得列出已不存在的分区
+func TestQuery_RemovedPartitions(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 2, nil)
+	progress, groups := consumerprogressrepo.New(db), consumergrouprepo.New(db)
+	_, err := groups.IncrementGenerationID(bg, "g")
+	require.NoError(t, err)
+	for i := range uint(4) {
+		require.NoError(t, progress.CommitWithSubscriptionRegistration(bg, "g", 1, types.PartitionInfo{Topic: "t", Partition: i}, 1, 1))
+	}
+	q := query.NewConsumerQuery(db)
+	byTopic, err := q.GetConsumerGroupsByTopic(bg, "t")
+	require.NoError(t, err)
+	require.Len(t, byTopic, 1)
+	byGroup, err := q.GetConsumerGroupMetrics(bg, "g")
+	require.NoError(t, err)
+	for _, m := range []query.ConsumerGroupMetrics{byTopic[0], *byGroup} {
+		require.Equal(t, []int{0, 1}, lo.Map(m.PartitionLags, func(l query.PartitionLagMetrics, _ int) int { return l.Partition }))
+	}
 }
 
 // 启用 Redis 通知时，消费者每次空闲等待都应能被新消息唤醒，而非仅 TTL(60s) 内的第一条。

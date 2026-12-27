@@ -2,6 +2,7 @@ package dbmq
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -19,9 +20,15 @@ import (
 type cleanerTopicRepo struct {
 	topic.Repo
 	topics []*topic.Topic
+	fail   func() bool
 }
 
-func (r *cleanerTopicRepo) GetAll(context.Context) ([]*topic.Topic, error) { return r.topics, nil }
+func (r *cleanerTopicRepo) GetAll(context.Context) ([]*topic.Topic, error) {
+	if r.fail != nil && r.fail() {
+		return nil, errors.New("connection refused")
+	}
+	return r.topics, nil
+}
 
 type cleanerProgressRepo struct {
 	consumerprogress.Repo
@@ -231,5 +238,22 @@ func TestCleaner_WaitsForHeartbeats(t *testing.T) {
 		_ = task.Start(ctx)
 		require.NotEmpty(t, cleaned)
 		assert.Equal(t, 40*time.Second, cleaned[0].Round(time.Second))
+	})
+}
+
+// 等待期间数据库又中断的，消费者来不及更新心跳，恢复后须重新等待。
+func TestCleaner_WaitsAgainAfterOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start, heartbeats := time.Now(), &cleanerHeartbeatRepo{}
+		var cleaned []time.Duration
+		heartbeats.onDelete = func() { cleaned = append(cleaned, time.Since(start)) }
+		down := func() bool { return time.Since(start) > 5*time.Second && time.Since(start) < 50*time.Second }
+		task := newCleanerTask(&CoordinatorConfig{HeartbeatTimeout: 30 * time.Second, RetentionCheckInterval: time.Hour, HeartbeatRetentionAge: time.Hour},
+			repos{topicRepo: &cleanerTopicRepo{fail: down}, progressRepo: &cleanerProgressRepo{}, heartbeatRepo: heartbeats})
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		_ = task.Start(ctx)
+		require.NotEmpty(t, cleaned)
+		assert.InDelta(t, 80, cleaned[0].Seconds(), 2)
 	})
 }

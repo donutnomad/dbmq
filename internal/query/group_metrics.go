@@ -92,7 +92,7 @@ func (q *consumerQueryMySQL) groupLags(ctx context.Context) (map[string]int64, e
 			if err := tx.Find(&progress).Error; err != nil {
 				return err
 			}
-			progress, err := withMissing(tx, progress)
+			progress, err := withCurrent(tx, progress)
 			if err != nil {
 				return err
 			}
@@ -117,7 +117,7 @@ func (q *consumerQueryMySQL) GetConsumerGroupsByTopic(ctx context.Context, topic
 		if err := tx.Where("topic = ?", topic).Order("group_id ASC, `partition` ASC").Find(&progress).Error; err != nil || len(progress) == 0 {
 			return err
 		}
-		progress, err := withMissing(tx, progress)
+		progress, err := withCurrent(tx, progress)
 		if err != nil {
 			return err
 		}
@@ -173,7 +173,7 @@ func loadGroupMetrics(tx *gorm.DB, groups []groupGeneration) ([]ConsumerGroupMet
 	if err := tx.Where("group_id IN ?", groupIDs).Find(&progress).Error; err != nil {
 		return nil, err
 	}
-	if progress, err = withMissing(tx, progress); err != nil {
+	if progress, err = withCurrent(tx, progress); err != nil {
 		return nil, err
 	}
 	var topics []topicrepo.TopicPO
@@ -218,7 +218,7 @@ func loadGroupMetrics(tx *gorm.DB, groups []groupGeneration) ([]ConsumerGroupMet
 		for _, topic := range assignedTopics[group] {
 			partitionCount, _ := partitionCounts.lookup(topic, 0)
 			for partition := range partitionCount {
-				i := progressByGroup[group][lagLookupKey{utils.FoldCase(topic), partition}] // 见 withMissing，必定存在
+				i := progressByGroup[group][lagLookupKey{utils.FoldCase(topic), partition}] // 见 withCurrent，必定存在
 				lag := buildPartitionLagMetrics(topic, int(partition), &progress[i], stats.get(topic, partition), counts[i])
 				m.PartitionLags = append(m.PartitionLags, lag)
 				m.Lag += lag.Lag
@@ -229,9 +229,10 @@ func loadGroupMetrics(tx *gorm.DB, groups []groupGeneration) ([]ConsumerGroupMet
 	return metrics, nil
 }
 
-// withMissing 为各消费组已有进度的 Topic 补上没有进度的分区，按未消费计（与清理的低水位线一致），其 UpdatedAt 为零值。
-// 手动规则只覆盖部分分区时，其余分区不会被消费，须能看到其积压
-func withMissing(tx *gorm.DB, progress []consumerprogressrepo.ProgressPO) ([]consumerprogressrepo.ProgressPO, error) {
+// withCurrent 使各消费组已有进度的 Topic 恰好包含现有的全部分区。
+//   - 补上没有进度的分区，按未消费计（与清理的低水位线一致），其 UpdatedAt 为零值：手动规则只覆盖部分分区时，其余分区不会被消费，须能看到其积压
+//   - 去掉已不存在的分区：消费组在线时，Topic 以更少的分区重建后，原来的进度仍会保留
+func withCurrent(tx *gorm.DB, progress []consumerprogressrepo.ProgressPO) ([]consumerprogressrepo.ProgressPO, error) {
 	if len(progress) == 0 {
 		return progress, nil
 	}
@@ -254,7 +255,10 @@ func withMissing(tx *gorm.DB, progress []consumerprogressrepo.ProgressPO) ([]con
 		}
 		existing[key(p)][p.Partition] = true
 	}
-	result := progress
+	result := lo.Filter(progress, func(p consumerprogressrepo.ProgressPO, _ int) bool {
+		count, exists := partitionCounts[utils.FoldCase(p.Topic)]
+		return !exists || p.Partition < count
+	})
 	for _, p := range progress {
 		partitions := existing[key(p)]
 		delete(existing, key(p)) // 每个消费组的每个 Topic 只补一次

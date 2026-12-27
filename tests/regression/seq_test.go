@@ -20,6 +20,7 @@ import (
 	leader "github.com/donutnomad/dbleader"
 	"github.com/donutnomad/dbmq"
 	"github.com/donutnomad/dbmq/dbmqapi"
+	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/query"
 	"github.com/donutnomad/dbmq/internal/repo/consumergrouprepo"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
@@ -27,6 +28,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/types"
 	mysqldriver "github.com/go-sql-driver/mysql"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -272,6 +274,30 @@ func TestCleanup_MessagesAndBatches(t *testing.T) {
 	messages, batches = remaining()
 	assert.EqualValues(t, 20, messages)
 	assert.EqualValues(t, 20, batches)
+}
+
+// 清理时每个批次在一个事务中删除。一次向同一分区发送的消息再多，也须分成多个批次，否则删除可能超时而一直清理不掉
+func TestCleanup_HugeSend(t *testing.T) {
+	t.Parallel()
+	const total = 2500
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	rs, err := newProducer(t, db).SendBatch(bg, lo.Times(total, func(int) dbmq.ProducerMessage { return dbmq.ProducerMessage{Topic: "t", Value: []byte("1")} })...)
+	require.NoError(t, err)
+	assignAll(t, db)
+	repo := messagerepo.New(db)
+	got, err := repo.Fetch(bg, "t", 0, 0, total)
+	require.NoError(t, err)
+	require.Equal(t, lo.Map(rs, func(r dbmq.SendResult, _ int) int64 { return r.Offset }), lo.Map(got, func(m *message.Message, _ int) int64 { return m.ID }), "投递的顺序应与发送的相同")
+
+	backdate(t, db, 8)
+	for left := total; left > 0; {
+		n, err := repo.DeleteExpired(bg, "t", 0, math.MaxInt64, time.Now().Add(-24*time.Hour), 100)
+		require.NoError(t, err)
+		require.Positive(t, n)
+		require.LessOrEqual(t, n, int64(1000))
+		left -= int(n)
+	}
 }
 
 // 非 Leader 实例降低空闲检查频率，但 Leader 不可用时仍须及时编号。

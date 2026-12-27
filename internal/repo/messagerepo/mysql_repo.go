@@ -28,6 +28,7 @@ const (
 	insertChunkSize = 100  // 单条 INSERT 的消息数，另受 insertChunkBytes 限制
 	batchChunkSize  = 500  // 单条 INSERT 的批次数
 	idChunkSize     = 1000 // 单条 SQL 中 IN 列表的 ID 数
+	maxBatchSize    = 1000 // 单个批次的消息数。清理时每个批次在一个事务中删除，没有上限则可能超时而一直清理不掉
 	fetchChunkSize  = 100  // 单条 SQL 中查询的分区数
 	hasNewChunkSize = 1000 // HasNew 单条 SQL 中查询的分区数，单条语句最多 65535 个参数
 	recentBatches   = 200  // HasNew 在最近多少个批次中查找未编号的
@@ -196,7 +197,7 @@ func insertBatches(tx *gorm.DB, pos []*MessagePO, condition string, increment in
 			po.ID = firstID + int64(i)*increment
 			if n := len(batches); n > 0 {
 				last := &batches[n-1]
-				if last.LastID+1 == po.ID && last.Topic == po.Topic && last.Partition == po.Partition {
+				if last.LastID+1 == po.ID && last.Topic == po.Topic && last.Partition == po.Partition && po.ID-last.FirstID < maxBatchSize {
 					last.LastID = po.ID
 					last.SizeBytes += int64(len(po.Body))
 					continue
@@ -736,7 +737,7 @@ func DeleteTopicMessages(ctx context.Context, db interfaces.DB, topic string) (d
 func DeleteTopicRemainder(tx *gorm.DB, topic string) error {
 	for _, t := range []struct{ table, index string }{{MessagePO{}.TableName(), "idx_topic_created"}, {batchTable, "idx_consume"}} {
 		var ids []int64
-		if err := tx.Raw("SELECT `id` FROM "+t.table+" FORCE INDEX (`"+t.index+"`) WHERE `topic` = ?", topic).Scan(&ids).Error; err != nil {
+		if err := tx.Raw("SELECT `id` FROM "+t.table+" FORCE INDEX (`"+t.index+"`) WHERE `topic` = ?"+interfaces.NoSelectLimit, topic).Scan(&ids).Error; err != nil {
 			return err
 		}
 		slices.Sort(ids)

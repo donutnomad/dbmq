@@ -416,3 +416,22 @@ func TestSession_CleanupUncommittedRetention(t *testing.T) {
 	require.NoError(t, newCoordinator(db).CleanupExpiredMessages(bg))
 	assert.EqualValues(t, 20, messagesIn(t, base, "t", 0))
 }
+
+// 管理接口的会话设置了 sql_select_limit 时，删除 Topic 不得残留消息；重建后，各消费组都不得漏收
+func TestSession_RecreateTopicSelectLimit(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	limited := openDB(t, dbName(t, db), "sql_select_limit", "1")
+	defer closeDB(limited)
+	createTopic(t, db, "t", 1, nil)
+	send(t, newProducer(t, db), "t", 5)
+	require.NoError(t, messagerepo.DeleteTopicRemainder(limited, "t"))
+	require.Zero(t, countRows(t, db, "mq_messages"))
+	require.Zero(t, countRows(t, db, "mq_message_batches"))
+
+	for _, group := range []string{"g1", "g2", "g3"} {
+		require.NoError(t, db.Create(&consumerprogressrepo.ProgressPO{GroupID: group, Topic: "t"}).Error)
+	}
+	require.NoError(t, consumerprogressrepo.FillPartitions(limited, "t", 4))
+	require.EqualValues(t, 12, countRows(t, db, "mq_consumer_group_progress"))
+}

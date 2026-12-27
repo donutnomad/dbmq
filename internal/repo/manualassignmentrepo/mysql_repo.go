@@ -8,6 +8,7 @@ import (
 
 	"github.com/donutnomad/dbmq/internal/domain/manualassignment"
 	"github.com/donutnomad/dbmq/internal/interfaces"
+	"github.com/donutnomad/dbmq/internal/pkg/utils"
 	"github.com/donutnomad/dbmq/internal/types"
 )
 
@@ -119,10 +120,10 @@ func (r *mysqlRepo) GetMatching(ctx context.Context, groupID string, consumerIDs
 func matchAssignments(assignments []AssignmentPO, consumerIDs []string) map[string][]types.PartitionInfo {
 	result := make(map[string][]types.PartitionInfo)
 
-	exact := make(map[types.PartitionInfo]bool)
+	exact := make(map[types.PartitionInfo]bool) // 各规则中 Topic 的大小写可能不同
 	for _, a := range assignments {
 		if slices.Contains(consumerIDs, a.ConsumerIDPattern) {
-			exact[types.PartitionInfo{Topic: a.Topic, Partition: a.Partition}] = true
+			exact[types.PartitionInfo{Topic: utils.FoldCase(a.Topic), Partition: a.Partition}] = true
 		}
 	}
 
@@ -134,7 +135,7 @@ func matchAssignments(assignments []AssignmentPO, consumerIDs []string) map[stri
 		}
 
 		if strings.HasSuffix(pattern, "*") {
-			if exact[partition] {
+			if exact[types.PartitionInfo{Topic: utils.FoldCase(partition.Topic), Partition: partition.Partition}] {
 				continue
 			}
 			prefix := strings.TrimSuffix(pattern, "*")
