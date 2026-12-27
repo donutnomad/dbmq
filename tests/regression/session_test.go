@@ -5,7 +5,11 @@ package regression
 import (
 	"context"
 	"database/sql"
+	"net"
+	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +19,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/types"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -91,30 +96,77 @@ func TestSession_Accepted(t *testing.T) {
 	}
 }
 
-// 使用方在共用的连接池中执行过 SET SESSION，只影响其中一条连接：database/sql 优先使用最近归还的连接，
-// 只报错而不断开它的话，空闲的消费者每次都用到它，消费完全停住。
-func TestSession_LossyConnectionDropped(t *testing.T) {
+// 使用方在共用的连接池中并发执行过 SET SESSION，只影响其中一些连接：database/sql 优先使用最近归还的连接，只报错而不断开它们，
+// 或每次失败只断开一条的话，消费会长时间停住。
+func TestSession_LossyConnectionsDropped(t *testing.T) {
 	t.Parallel()
 	for _, setting := range lossySettings {
 		t.Run(strings.Join(setting, "="), func(t *testing.T) {
 			t.Parallel()
 			base := newDB(t)
 			createTopic(t, base, "t", 3, nil)
+			p := newProducer(t, base)
 			db := openDB(t, dbName(t, base)) // 协调器与消费者共用
 			defer closeDB(db)
+			spoil := func(db *gorm.DB, n int) {
+				pool, err := db.DB()
+				require.NoError(t, err)
+				conns := make([]*sql.Conn, n)
+				for i := range conns {
+					conns[i], err = pool.Conn(bg)
+					require.NoError(t, err)
+					_, err = conns[i].ExecContext(bg, "SET SESSION "+setting[0]+" = "+setting[1])
+					require.NoError(t, err)
+				}
+				for _, conn := range conns {
+					require.NoError(t, conn.Close())
+				}
+			}
+
+			// 每种操作都须首次就成功，不能依赖其他操作先丢弃了这些连接
+			alone := openDB(t, dbName(t, base))
+			defer closeDB(alone)
+			repo, server := messagerepo.New(interfaces.Plain(alone)), serverUUID(t, alone)
+			requests := []message.FetchRequest{{Topic: "t", Limit: 10}, {Topic: "t", Partition: 1, Limit: 10}, {Topic: "t", Partition: 2, Limit: 10}}
+			total := 0
+			for range 3 {
+				send(t, p, "t", 3)
+				spoil(alone, 8)
+				n, err := repo.AssignSeqs(bg, 100)
+				require.NoError(t, err)
+				require.Equal(t, 3, n)
+				total += 3
+				spoil(alone, 8)
+				ms, _, err := repo.FetchBatch(bg, server, partitionsIn(requests), requests)
+				require.NoError(t, err)
+				require.Len(t, ms, total)
+				spoil(alone, 8)
+				_, _, err = consumerprogressrepo.New(interfaces.Plain(alone)).GetCommittedOffsets(bg, "g", partitionsIn(requests))
+				require.NoError(t, err)
+				for i := range requests {
+					requests[i].AfterSeq = ms[len(ms)-1].Seq
+				}
+				spoil(alone, 8)
+				_, err = repo.HasNew(bg, requests)
+				require.NoError(t, err)
+				for i := range requests {
+					requests[i].AfterSeq = 0
+				}
+			}
+
 			startCoordinator(t, db)
 			c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g"}, "t")
 			waitReady(t, c)
-			p := newProducer(t, base)
+			require.NoError(t, c.CommitMessages(bg, pollBatch(t, c, total)...))
 			for range 5 {
-				require.NoError(t, db.Exec("SET SESSION "+setting[0]+" = "+setting[1]).Error)
+				spoil(db, 6)
 				for range 4 {
 					send(t, p, "t", 3)
 					got, start := 0, time.Now()
 					for got < 3 {
 						require.Less(t, time.Since(start), 10*time.Second, "消费停住")
 						ms, err := c.Poll(bg, 200*time.Millisecond)
-						if err != nil { // 只丢弃一条，此时可能恰好取到另一条
+						if err != nil { // 其他 goroutine 可能恰好归还了一条
 							require.ErrorIs(t, err, interfaces.ErrBadSession)
 							continue
 						}
@@ -126,6 +178,42 @@ func TestSession_LossyConnectionDropped(t *testing.T) {
 			}
 		})
 	}
+}
+
+// 每条新连接都不对时，不得因不停地重试而不停地新建连接：会耗尽本机端口。
+func TestSession_LossyConnectRate(t *testing.T) {
+	t.Parallel()
+	base := newDB(t)
+	createTopic(t, base, "t", 1, nil)
+	cfg, err := mysqldriver.ParseDSN(os.Getenv(envMySQLDSN))
+	require.NoError(t, err)
+	cfg.DBName, cfg.ParseTime, cfg.Params = dbName(t, base), true, map[string]string{"transaction_isolation": "'READ-UNCOMMITTED'"}
+	var dials atomic.Int64
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dials.Add(1)
+		return new(net.Dialer).DialContext(ctx, network, addr)
+	}
+	connector, err := mysqldriver.NewConnector(cfg)
+	require.NoError(t, err)
+	pool := sql.OpenDB(connector)
+	defer pool.Close()
+	pool.SetMaxIdleConns(8)
+	db, err := gorm.Open(mysql.New(mysql.Config{Conn: pool}), &gorm.Config{Logger: logger.Discard})
+	require.NoError(t, err)
+
+	progress := consumerprogressrepo.New(interfaces.Plain(db))
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for start := time.Now(); time.Since(start) < 3*time.Second; {
+				_, _, err := progress.GetCommittedOffsets(bg, "g", []types.PartitionInfo{{Topic: "t"}})
+				assert.ErrorIs(t, err, interfaces.ErrBadSession)
+			}
+		})
+	}
+	wg.Wait()
+	assert.Less(t, dials.Load(), int64(120))
+	t.Log("新建连接数", dials.Load())
 }
 
 // lossyPool 中符合 use 的语句，或 use("BEGIN") 为真时的事务，由会话设置会造成漏读的连接执行
@@ -271,4 +359,21 @@ func TestSession_CleanupKeepsUnconsumed(t *testing.T) {
 			assert.EqualValues(t, 20, messagesIn(t, base, "t", 0))
 		})
 	}
+}
+
+// 清理时不得读到其他事务中尚未提交、随后回滚的保留时间。
+func TestSession_CleanupUncommittedRetention(t *testing.T) {
+	t.Parallel()
+	base := newDB(t)
+	createTopic(t, base, "t", 1, nil)
+	send(t, newProducer(t, base), "t", 20)
+	assignAll(t, base)
+	backdate(t, base, 2)
+	tx := base.Begin()
+	defer tx.Rollback()
+	require.NoError(t, tx.Exec("UPDATE mq_topics SET configs = JSON_SET(configs, '$.retention_ms', 86400000)").Error)
+	db := openDB(t, dbName(t, base), lossySettings[0]...)
+	defer closeDB(db)
+	require.NoError(t, newCoordinator(db).CleanupExpiredMessages(bg))
+	assert.EqualValues(t, 20, messagesIn(t, base, "t", 0))
 }

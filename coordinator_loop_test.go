@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/domain/consumergroup"
@@ -60,19 +61,22 @@ func TestCoordinator_EveryGroupGetsFullTimeout(t *testing.T) {
 	assert.Empty(t, heartbeats.remaining, "停止后不应继续检查")
 }
 
-type stalledSequenceRepo struct {
+type slowSequenceRepo struct {
 	message.Repo
-	stall time.Duration
-	calls chan time.Time
-	first bool
+	took  []time.Duration // 各次编号的耗时
+	waits []time.Duration // 各次编号之后，过多久再次编号
+	last  time.Time
 }
 
-func (r *stalledSequenceRepo) AssignSeqs(context.Context, int) (int, error) {
-	r.calls <- time.Now()
-	if !r.first {
-		r.first = true
-		time.Sleep(r.stall)
+func (r *slowSequenceRepo) AssignSeqs(context.Context, int) (int, error) {
+	if !r.last.IsZero() {
+		r.waits = append(r.waits, time.Since(r.last))
 	}
+	if len(r.took) > 0 {
+		time.Sleep(r.took[0])
+		r.took = r.took[1:]
+	}
+	r.last = time.Now()
 	return 0, nil
 }
 
@@ -105,13 +109,16 @@ func TestSequencer_Timeout(t *testing.T) {
 	require.Equal(t, minSequenceTimeout, s.timeout)
 }
 
-// 数据库卡顿恢复后，编号须很快继续，不得再等待与卡顿同样长的时间。
-func TestSequencer_ResumesSoonAfterStall(t *testing.T) {
-	const stall = 4 * time.Second
-	repo := &stalledSequenceRepo{stall: stall, calls: make(chan time.Time, 1000)}
-	s := newSequencer(repo, 100*time.Millisecond, func() bool { return true })
-	s.start()
-	defer s.stop()
-	first, second := <-repo.calls, <-repo.calls
-	assert.Less(t, second.Sub(first), stall+1500*time.Millisecond)
+// 数据库偶尔卡顿后，编号须立即按正常间隔继续，不得再等待与卡顿同样长的时间；持续很慢时则降低频率。
+func TestSequencer_Backoff(t *testing.T) {
+	const ms = time.Millisecond
+	synctest.Test(t, func(t *testing.T) {
+		repo := &slowSequenceRepo{took: []time.Duration{0, 400 * ms, 0, 4 * time.Second, 0, 300 * ms, 200 * ms, 200 * ms, 3 * time.Second, 3 * time.Second, 0, 0}}
+		s := newSequencer(repo, 20*ms, func() bool { return true })
+		s.start()
+		time.Sleep(time.Minute)
+		s.stop()
+		require.Greater(t, len(repo.waits), 11)
+		assert.Equal(t, []time.Duration{20 * ms, 20 * ms, 20 * ms, 20 * ms, 20 * ms, 20 * ms, 200 * ms, 200 * ms, 200 * ms, time.Second, 20 * ms}, repo.waits[:11])
+	})
 }

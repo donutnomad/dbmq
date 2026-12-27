@@ -3,6 +3,9 @@ package interfaces
 import (
 	"database/sql/driver"
 	"errors"
+	"sync"
+	"time"
+	"weak"
 
 	"github.com/donutnomad/dbmq/logger"
 	"gorm.io/gorm"
@@ -23,34 +26,56 @@ const NoSelectLimit = " LIMIT 18446744073709551615"
 var ErrBadSession = errors.New("a database connection uses transaction isolation READ-UNCOMMITTED or sql_select_limit, which would lose messages: " +
 	"use READ-COMMITTED or REPEATABLE-READ, add sql_select_limit=18446744073709551615 to the DSN if it is set globally, and do not change them with SET SESSION on a shared connection pool")
 
-// RetryBadSession 执行可以重做的 fn，返回 ErrBadSession 时断开该连接，再执行一次。
+// RetryBadSession 执行可以重做的 fn，返回 ErrBadSession 时丢弃连接池中这样的连接，再重试。
 //
 // 只报错是不够的：database/sql 优先使用最近归还的连接，连接池中只要有一条这样的连接，空闲的消费者就会每次都用到它，消费完全停住。
 // 全局变量或 DSN 如此设置时，新建的连接也一样，仍返回错误。
 func RetryBadSession(db *gorm.DB, fn func() error) error {
 	err := fn()
-	if errors.Is(err, ErrBadSession) && dropBadConn(db) {
+	for i := 0; i < 2 && errors.Is(err, ErrBadSession) && dropBadConns(db); i++ { // 重试期间，使用方可能又归还了一条
 		err = fn()
 	}
 	return err
 }
 
-// dropBadConn 取出连接池中的下一条连接，符合 BadSession 时断开它。在使用方的事务中时不处理
-func dropBadConn(db *gorm.DB) (bad bool) {
+var hopeless sync.Map // 新建的连接也符合 BadSession 的连接池 weak.Pointer[sql.DB] -> 发现的时间
+
+// dropBadConns 逐条取出连接池中的空闲连接，断开符合 BadSession 的，直到取到正常的，返回能否重试。在使用方的事务中时不处理。
+// 不能每次只断开一条：使用方并发执行过 SET SESSION 时有很多条，而各处失败后要等待数秒才重试
+func dropBadConns(db *gorm.DB) bool {
 	pool, ok := db.Statement.ConnPool.(txPool)
 	if !ok {
 		return false
 	}
-	ctx := db.Statement.Context
-	conn, err := pool.Conn(ctx)
-	if err != nil {
+	key := weak.Make(pool.DB)
+	if at, ok := hopeless.Load(key); ok && time.Since(at.(time.Time)) < time.Second { // 否则会不停地新建连接，耗尽本机端口
 		return false
 	}
-	defer conn.Close()
-	if err := conn.QueryRowContext(ctx, "SELECT "+BadSession+NoSelectLimit).Scan(&bad); err != nil || !bad {
-		return false
+	dropped := 0
+	defer func() {
+		if dropped > 0 {
+			logger.GetLogger().Warn("丢弃了连接池中的连接", "count", dropped, "reason", ErrBadSession)
+		}
+	}()
+	ctx, bad := db.Statement.Context, false
+	for range pool.Stats().Idle + 1 { // 最后一条是新建的
+		conn, err := pool.Conn(ctx)
+		if err != nil {
+			return false
+		}
+		bad = false
+		err = conn.QueryRowContext(ctx, "SELECT "+BadSession+NoSelectLimit).Scan(&bad)
+		if bad {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			dropped++
+		}
+		_ = conn.Close()
+		if err == nil && !bad {
+			return true
+		}
 	}
-	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-	logger.GetLogger().Warn("丢弃了连接池中的一条连接", "reason", ErrBadSession)
-	return true
+	if bad {
+		hopeless.Store(key, time.Now())
+	}
+	return false
 }

@@ -2,6 +2,7 @@ package topicrepo
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 
@@ -38,7 +39,8 @@ func (r *mysqlRepo) Get(ctx context.Context, topicName string) (*topic.Topic, er
 
 func (r *mysqlRepo) GetAll(ctx context.Context) ([]*topic.Topic, error) {
 	var topics []TopicPO
-	err := r.db.WithContext(ctx).Find(&topics).Error
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error { return tx.Find(&topics).Error },
+		&sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}

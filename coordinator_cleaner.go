@@ -59,18 +59,19 @@ const cleanStepTimeout = time.Minute
 // 各分区轮流删除一批，避免积压多的分区使其他分区迟迟得不到清理。某个分区失败时继续清理其他分区，最后返回首个错误。
 func (c *cleanerTask) cleanMessages(ctx context.Context, log *slog.Logger) (deleted int64, err error) {
 	const batchSize = 1000
-	limits, queue, err := c.cleanLimits(ctx)
+	// 按读取低水位线之前的时刻判断过期，不能用当前时间：其后上线的消费组不在低水位线中，它尚未消费而刚到期的消息会被清理
 	loaded := time.Now()
+	limits, queue, err := c.cleanLimits(ctx)
 	checked := make(map[types.PartitionInfo]time.Time) // 各分区上次检查的时间
 	var failed error
 	for err == nil && len(queue) > 0 {
 		if time.Since(loaded) > c.reloadInterval {
 			_ = c.cleanHeartbeats(ctx, log)
 			var all []types.PartitionInfo
+			loaded = time.Now()
 			if limits, all, err = c.cleanLimits(ctx); err != nil {
 				break
 			}
-			loaded = time.Now()
 			// 重新加入新增的分区，以及距上次检查已超过检查间隔的分区
 			queued := lo.Keyify(queue)
 			for _, p := range all {
@@ -88,7 +89,7 @@ func (c *cleanerTask) cleanMessages(ctx context.Context, log *slog.Logger) (dele
 		}
 		start := time.Now()
 		stepCtx, cancel := context.WithTimeout(ctx, cleanStepTimeout)
-		n, stepErr := c.messageRepo.DeleteExpired(stepCtx, p.Topic, p.Partition, limit.maxSeq, time.Now().Add(-limit.retention), batchSize)
+		n, stepErr := c.messageRepo.DeleteExpired(stepCtx, p.Topic, p.Partition, limit.maxSeq, loaded.Add(-limit.retention), batchSize)
 		cancel()
 		if ctx.Err() != nil {
 			return deleted, ctx.Err()

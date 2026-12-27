@@ -285,3 +285,36 @@ func TestFetch_RecoversAfterFailures(t *testing.T) {
 	}
 	assert.Less(t, calls, 50)
 }
+
+// 一轮清理可能持续很久，期间上线的消费组尚未消费的消息，到期后不得被这一轮清理。
+func TestCleanup_GroupJoinsMidway(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "a", 1, &dbmq.TopicConfig{RetentionMs: lo.ToPtr[int64](1000)})
+	createTopic(t, db, "b", 1, &dbmq.TopicConfig{RetentionMs: lo.ToPtr[int64](1000)})
+	p := newProducer(t, db)
+	send(t, p, "a", 1)
+	assignAll(t, db)
+	backdate(t, db, 1)
+
+	tx := db.Begin() // 使清理停在 a
+	defer tx.Rollback()
+	var id int64
+	require.NoError(t, db.Raw("SELECT id FROM mq_messages").Scan(&id).Error)
+	require.NoError(t, tx.Exec("SELECT id FROM mq_messages WHERE id = ? FOR UPDATE", id).Error) // 只锁一行，不影响发送
+	cleaned := make(chan error, 1)
+	go func() { cleaned <- newCoordinator(db).CleanupExpiredMessages(bg) }()
+	time.Sleep(time.Second)
+
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g"}, "b")
+	waitReady(t, c)
+	send(t, p, "b", 1)
+	time.Sleep(1500 * time.Millisecond) // 等它到期
+	require.Empty(t, cleaned)
+	require.NoError(t, tx.Rollback().Error)
+	require.NoError(t, <-cleaned)
+	assert.Zero(t, messagesIn(t, db, "a", 0))
+	assert.EqualValues(t, 1, messagesIn(t, db, "b", 0))
+	assert.Len(t, pollBatch(t, c, 1), 1)
+}

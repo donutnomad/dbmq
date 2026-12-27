@@ -69,9 +69,13 @@ func (s *sequencer) stop() {
 }
 
 func (s *sequencer) run(ctx context.Context) {
+	var last time.Duration // 上一次编号的耗时
 	for ctx.Err() == nil {
 		start := time.Now()
 		n, err := s.assign(ctx)
+		took := time.Since(start)
+		slow := min(took, last, sequenceSlowBackoff)
+		last = took
 		switch {
 		case ctx.Err() != nil:
 			return
@@ -79,8 +83,8 @@ func (s *sequencer) run(ctx context.Context) {
 			s.logger().Error("分配消息序号失败，新消息暂不可消费", "error", err)
 			gt.SleepCtx(ctx, sequenceErrorBackoff)
 		case n < sequenceBatchSize: // 没有积压
-			// 查询变慢时降低频率，避免占满数据库。须设上限：数据库卡顿期间编号被阻塞，恢复后不应再等待同样长的时间
-			gt.SleepCtx(ctx, max(s.idleInterval(), min(time.Since(start), sequenceSlowBackoff)))
+			// 查询持续变慢时降低频率，避免占满数据库。不能只看这一次：数据库偶尔卡顿时编号被阻塞，恢复后不应再等待同样长的时间
+			gt.SleepCtx(ctx, max(s.idleInterval(), slow))
 		}
 	}
 }
