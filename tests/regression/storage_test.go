@@ -72,7 +72,7 @@ func TestTruncate_MessagesOnly(t *testing.T) {
 	for _, m := range got {
 		assert.Equal(t, "b", m.Topic)
 	}
-	n, err := repo.DeleteExpired(bg, "a", 0, math.MaxInt64, time.Now().Add(time.Hour), 1000)
+	n, err := repo.DeleteExpired(bg, "", "a", 0, math.MaxInt64, time.Now().Add(time.Hour), 1000)
 	require.NoError(t, err)
 	assert.EqualValues(t, 30, n)
 	assert.EqualValues(t, 30, messagesIn(t, db, "b", 0)+messagesIn(t, db, "b", 1))

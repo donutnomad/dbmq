@@ -117,7 +117,7 @@ func (m *mockHeartbeatRepo) FindAll(ctx context.Context, groupID string, timeout
 	return nil, nil
 }
 
-func (m *mockHeartbeatRepo) DeleteExpired(ctx context.Context, age time.Duration, limit int) (int64, error) {
+func (m *mockHeartbeatRepo) DeleteExpired(ctx context.Context, _ string, age time.Duration, limit int) (int64, error) {
 	return 0, nil
 }
 
@@ -226,8 +226,8 @@ func (m *mockProgressRepo) CommitWithSubscriptionRegistration(ctx context.Contex
 	return nil
 }
 
-func (m *mockProgressRepo) GetLowWatermarks(ctx context.Context, _ []*topic.Topic) (map[types.PartitionInfo]int64, error) {
-	return nil, nil
+func (m *mockProgressRepo) GetLowWatermarks(ctx context.Context, _ []*topic.Topic) (map[types.PartitionInfo]int64, string, error) {
+	return nil, "", nil
 }
 
 func (m *mockProgressRepo) DeleteByGroup(ctx context.Context, groupID string) error {
@@ -335,7 +335,7 @@ func (m *mockMessageRepo) AssignSeqs(ctx context.Context, limit int) (int, error
 	return 0, nil
 }
 
-func (m *mockMessageRepo) DeleteExpired(ctx context.Context, topic string, partition uint, maxSeq int64, retentionDate time.Time, limit int) (int64, error) {
+func (m *mockMessageRepo) DeleteExpired(ctx context.Context, _, topic string, partition uint, maxSeq int64, retentionDate time.Time, limit int) (int64, error) {
 	return 0, nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,8 +14,11 @@ import (
 
 	"github.com/donutnomad/dbmq"
 	"github.com/donutnomad/dbmq/internal/domain/message"
+	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
+	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/types"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -413,4 +417,72 @@ func TestFetch_ServerChanged(t *testing.T) {
 	ms, _, err = repo.FetchBatch(bg, "server-1", assigned, requests)
 	require.NoError(t, err)
 	assert.Len(t, ms, 5)
+}
+
+// 故障切换丢失了处理结果与进度时，这些消息须重新投递，正在进行的清理不得按旧主库上的低水位线删除它们。
+func TestFailover_CleanupKeepsLostResults(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, &dbmq.TopicConfig{RetentionMs: lo.ToPtr[int64](1)})
+	const total = 40000
+	_, err := newProducer(t, db).SendBatch(bg, lo.Times(total, func(int) dbmq.ProducerMessage {
+		return dbmq.ProducerMessage{Topic: "t", Value: []byte(`{}`)}
+	})...)
+	require.NoError(t, err)
+	assignAll(t, db)
+	time.Sleep(10 * time.Millisecond)
+	server := newPrimary(t, db)
+	require.NoError(t, heartbeatrepo.New(db).Register(bg, "g", "c", []string{"t"}))
+	partition := types.PartitionInfo{Topic: "t"}
+	latest, err := messagerepo.New(db).GetLatestSeq(bg, "t", 0)
+	require.NoError(t, err)
+	require.NoError(t, consumerprogressrepo.New(db).CommitWithSubscriptionRegistration(bg, "g", 1, partition, latest, -1))
+	count := func() (n int64) {
+		require.NoError(t, db.Raw("SELECT COUNT(*) FROM mq_messages").Scan(&n).Error)
+		return n
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- newCoordinatorTimeout(server.db, time.Second).CleanupExpiredMessages(bg) }()
+	require.Eventually(t, func() bool { return count() < total }, 10*time.Second, time.Millisecond)
+	require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress SET last_consumed_seq = -1").Error)
+	server.failover()
+	time.Sleep(200 * time.Millisecond) // 进行中的一批仍可能删除
+	remaining := count()
+	require.NotZero(t, remaining)
+	require.NoError(t, <-done)
+	require.Equal(t, remaining, count())
+
+	// 重新处理之后照常清理
+	require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress SET last_consumed_seq = ?", latest).Error)
+	require.NoError(t, newCoordinatorTimeout(server.db, time.Second).CleanupExpiredMessages(bg))
+	require.Zero(t, count())
+}
+
+// 连接仍连着旧主库时，在其上查到的批次与心跳不能用于清理新主库。
+func TestFailover_CleanupChecksServer(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	send(t, newProducer(t, db), "t", 3)
+	assignAll(t, db)
+	require.NoError(t, heartbeatrepo.New(db).Register(bg, "g", "c", []string{"t"}))
+	time.Sleep(10 * time.Millisecond)
+	server := newPrimary(t, db)
+	messages, heartbeats := messagerepo.New(server.db), heartbeatrepo.New(server.db)
+	expire := func(serverID string) (int64, error) {
+		return messages.DeleteExpired(bg, serverID, "t", 0, math.MaxInt64, time.Now().Add(time.Hour), 1000)
+	}
+	_, err := expire("server-1")
+	require.ErrorIs(t, err, message.ErrServerChanged)
+	n, err := heartbeats.DeleteExpired(bg, "server-1", time.Millisecond, 10)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	server.failover()
+	n, err = expire("server-1")
+	require.NoError(t, err)
+	require.EqualValues(t, 3, n)
+	n, err = heartbeats.DeleteExpired(bg, "server-1", time.Millisecond, 10)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
 }

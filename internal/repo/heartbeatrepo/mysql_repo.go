@@ -113,9 +113,12 @@ func (r *mysqlRepo) DeleteByGroup(ctx context.Context, groupID string) error {
 	return interfaces.DeleteUsing(r.db.WithContext(ctx), HeartbeatPO{}.TableName(), "PRIMARY", "`group_id` = ?", groupID)
 }
 
-func (r *mysqlRepo) DeleteExpired(ctx context.Context, age time.Duration, limit int) (int64, error) {
-	result := r.db.WithContext(ctx).
-		Where("`last_heartbeat` < NOW(3) - INTERVAL ? MICROSECOND", age.Microseconds()).
+func (r *mysqlRepo) DeleteExpired(ctx context.Context, serverID string, age time.Duration, limit int) (int64, error) {
+	query := r.db.WithContext(ctx).Where("`last_heartbeat` < NOW(3) - INTERVAL ? MICROSECOND", age.Microseconds())
+	if serverID != "" {
+		query = query.Where("@@server_uuid = ?", serverID)
+	}
+	result := query.
 		Limit(limit).
 		Delete(&HeartbeatPO{})
 	return result.RowsAffected, result.Error

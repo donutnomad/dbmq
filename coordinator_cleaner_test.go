@@ -35,9 +35,9 @@ type cleanerProgressRepo struct {
 	loads int
 }
 
-func (r *cleanerProgressRepo) GetLowWatermarks(context.Context, []*topic.Topic) (map[types.PartitionInfo]int64, error) {
+func (r *cleanerProgressRepo) GetLowWatermarks(context.Context, []*topic.Topic) (map[types.PartitionInfo]int64, string, error) {
 	r.loads++
-	return map[types.PartitionInfo]int64{{Topic: "hot"}: int64(r.loads)}, nil
+	return map[types.PartitionInfo]int64{{Topic: "hot"}: int64(r.loads)}, "a", nil
 }
 
 type cleanerMessageRepo struct {
@@ -48,7 +48,7 @@ type cleanerMessageRepo struct {
 	onDelete  func()
 }
 
-func (r *cleanerMessageRepo) DeleteExpired(_ context.Context, topic string, partition uint, maxSeq int64, _ time.Time, limit int) (int64, error) {
+func (r *cleanerMessageRepo) DeleteExpired(_ context.Context, _, topic string, partition uint, maxSeq int64, _ time.Time, limit int) (int64, error) {
 	p := types.PartitionInfo{Topic: topic, Partition: partition}
 	r.calls = append(r.calls, p)
 	if topic == "hot" {
@@ -157,7 +157,7 @@ type cleanerHeartbeatRepo struct {
 	onDelete  func()
 }
 
-func (r *cleanerHeartbeatRepo) DeleteExpired(ctx context.Context, _ time.Duration, limit int) (int64, error) {
+func (r *cleanerHeartbeatRepo) DeleteExpired(ctx context.Context, _ string, _ time.Duration, limit int) (int64, error) {
 	if r.onDelete != nil {
 		r.onDelete()
 	}
@@ -185,10 +185,10 @@ type slowProgressRepo struct {
 	read []time.Time // 各次开始读取低水位线的时间
 }
 
-func (r *slowProgressRepo) GetLowWatermarks(context.Context, []*topic.Topic) (map[types.PartitionInfo]int64, error) {
+func (r *slowProgressRepo) GetLowWatermarks(context.Context, []*topic.Topic) (map[types.PartitionInfo]int64, string, error) {
 	r.read = append(r.read, time.Now())
 	time.Sleep(20 * time.Millisecond)
-	return nil, nil
+	return nil, "a", nil
 }
 
 type expiryMessageRepo struct {
@@ -196,7 +196,7 @@ type expiryMessageRepo struct {
 	onDelete func(retentionDate time.Time) (more bool)
 }
 
-func (r *expiryMessageRepo) DeleteExpired(_ context.Context, _ string, _ uint, _ int64, retentionDate time.Time, limit int) (int64, error) {
+func (r *expiryMessageRepo) DeleteExpired(_ context.Context, _, _ string, _ uint, _ int64, retentionDate time.Time, limit int) (int64, error) {
 	time.Sleep(10 * time.Millisecond)
 	return lo.Ternary(r.onDelete(retentionDate), int64(limit), 0), nil
 }
@@ -256,4 +256,67 @@ func TestCleaner_WaitsAgainAfterOutage(t *testing.T) {
 		require.NotEmpty(t, cleaned)
 		assert.InDelta(t, 80, cleaned[0].Seconds(), 2)
 	})
+}
+
+// failoverRepos 主库在 at 时切换，低水位线从 100 退回 10
+type failoverRepos struct {
+	consumerprogress.Repo
+	at      time.Time
+	backlog bool               // 切换之前一直有过期的消息
+	onNew   func(maxSeq int64) // 在新主库上清理
+}
+
+func (r *failoverRepos) serverID() string {
+	return lo.Ternary(time.Now().Before(r.at), "old", "new")
+}
+
+func (r *failoverRepos) GetLowWatermarks(context.Context, []*topic.Topic) (map[types.PartitionInfo]int64, string, error) {
+	return map[types.PartitionInfo]int64{{Topic: "t"}: lo.Ternary[int64](r.serverID() == "old", 100, 10)}, r.serverID(), nil
+}
+
+type failoverMessageRepo struct {
+	message.Repo
+	*failoverRepos
+}
+
+func (r failoverMessageRepo) DeleteExpired(_ context.Context, serverID, _ string, _ uint, maxSeq int64, _ time.Time, limit int) (int64, error) {
+	time.Sleep(10 * time.Millisecond)
+	switch {
+	case serverID != r.serverID():
+		return 0, message.ErrServerChanged
+	case serverID == "old":
+		return lo.Ternary(r.backlog, int64(limit), 0), nil
+	default:
+		r.onNew(maxSeq)
+		return 0, nil
+	}
+}
+
+// 主库故障切换后，不得按旧主库上的低水位线清理，且须先等在线的消费者更新心跳。
+func TestCleaner_Failover(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		at, resumed time.Duration // 第 30、60、120 秒开始清理
+	}{
+		{"清理期间", 40 * time.Second, 70 * time.Second},
+		{"两次清理之间", 80 * time.Second, 150 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				var resumed []time.Duration
+				db := &failoverRepos{at: start.Add(tc.at), backlog: tc.at < time.Minute, onNew: func(maxSeq int64) {
+					assert.EqualValues(t, 10, maxSeq)
+					resumed = append(resumed, time.Since(start))
+				}}
+				task := newCleanerTask(&CoordinatorConfig{HeartbeatTimeout: 30 * time.Second, RetentionCheckInterval: time.Minute, DefaultRetentionAge: time.Hour, HeartbeatRetentionAge: time.Hour},
+					repos{topicRepo: &cleanerTopicRepo{topics: []*topic.Topic{{Name: "t", PartitionCount: 1}}}, progressRepo: db, messageRepo: failoverMessageRepo{failoverRepos: db}, heartbeatRepo: &cleanerHeartbeatRepo{}})
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+				defer cancel()
+				_ = task.Start(ctx)
+				require.NotEmpty(t, resumed)
+				assert.InDelta(t, tc.resumed.Seconds(), resumed[0].Seconds(), 2)
+			})
+		})
+	}
 }

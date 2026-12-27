@@ -191,7 +191,7 @@ func TestCleanup_ManyAheadBatches(t *testing.T) {
 
 	var total int64
 	for range 30 {
-		n, err := repo.DeleteExpired(bg, "t", 0, math.MaxInt64, time.Now().Add(-24*time.Hour), 20)
+		n, err := repo.DeleteExpired(bg, "", "t", 0, math.MaxInt64, time.Now().Add(-24*time.Hour), 20)
 		require.NoError(t, err)
 		total += n
 	}

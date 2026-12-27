@@ -389,11 +389,14 @@ func (r *mysqlRepo) CommitWithSubscriptionRegistration(ctx context.Context, grou
 	})
 }
 
-func (r *mysqlRepo) GetLowWatermarks(ctx context.Context, topics []*topic.Topic) (map[types.PartitionInfo]int64, error) {
+func (r *mysqlRepo) GetLowWatermarks(ctx context.Context, topics []*topic.Topic) (watermarks map[types.PartitionInfo]int64, serverID string, err error) {
 	var members []heartbeatrepo.HeartbeatPO
 	var rows []ProgressPO
 	// 读取有误会使尚未消费的消息被清理，因此不受会话设置影响，见 interfaces.BadSession
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Raw("SELECT @@server_uuid").Scan(&serverID).Error; err != nil {
+			return err
+		}
 		online := tx.Model(&heartbeatrepo.HeartbeatPO{}).Where("`offline` = FALSE")
 		if err := online.Session(&gorm.Session{}).Select("group_id", "subscribed_topics").Limit(math.MaxInt).Find(&members).Error; err != nil {
 			return err
@@ -402,7 +405,7 @@ func (r *mysqlRepo) GetLowWatermarks(ctx context.Context, topics []*topic.Topic)
 			Where("`group_id` IN (?)", online.Session(&gorm.Session{}).Select("group_id")).Limit(math.MaxInt).Find(&rows).Error
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	// 数据库比较消费组与 Topic 时不区分大小写，此处保持一致
@@ -428,7 +431,7 @@ func (r *mysqlRepo) GetLowWatermarks(ctx context.Context, topics []*topic.Topic)
 		}
 	}
 
-	watermarks := make(map[types.PartitionInfo]int64)
+	watermarks = make(map[types.PartitionInfo]int64)
 	for _, t := range topics {
 		name := utils.FoldCase(t.Name)
 		for group := range subscribers[name] {
@@ -444,7 +447,7 @@ func (r *mysqlRepo) GetLowWatermarks(ctx context.Context, topics []*topic.Topic)
 			}
 		}
 	}
-	return watermarks, nil
+	return watermarks, serverID, nil
 }
 
 func (r *mysqlRepo) DeleteByGroup(ctx context.Context, groupID string) error {

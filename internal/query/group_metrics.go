@@ -240,9 +240,9 @@ func withCurrent(tx *gorm.DB, progress []consumerprogressrepo.ProgressPO) ([]con
 	if err := tx.Select("topic_name, partition_count").Find(&topics).Error; err != nil {
 		return nil, err
 	}
-	partitionCounts := make(map[string]uint, len(topics))
+	partitionCounts := newPartitionMap[uint]()
 	for _, t := range topics {
-		partitionCounts[utils.FoldCase(t.TopicName)] = t.PartitionCount
+		partitionCounts.set(t.TopicName, 0, t.PartitionCount)
 	}
 	type subscription struct{ group, topic string }
 	existing := make(map[subscription]map[uint]bool)
@@ -256,7 +256,7 @@ func withCurrent(tx *gorm.DB, progress []consumerprogressrepo.ProgressPO) ([]con
 		existing[key(p)][p.Partition] = true
 	}
 	result := lo.Filter(progress, func(p consumerprogressrepo.ProgressPO, _ int) bool {
-		count, exists := partitionCounts[utils.FoldCase(p.Topic)]
+		count, exists := partitionCounts.lookup(p.Topic, 0)
 		return !exists || p.Partition < count
 	})
 	for _, p := range progress {
@@ -265,7 +265,8 @@ func withCurrent(tx *gorm.DB, progress []consumerprogressrepo.ProgressPO) ([]con
 		if partitions == nil {
 			continue
 		}
-		for i := range partitionCounts[utils.FoldCase(p.Topic)] {
+		count, _ := partitionCounts.lookup(p.Topic, 0)
+		for i := range count {
 			if !partitions[i] {
 				result = append(result, consumerprogressrepo.ProgressPO{GroupID: p.GroupID, Topic: p.Topic, Partition: i, LastConsumedSeq: -1})
 			}

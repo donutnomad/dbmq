@@ -102,10 +102,48 @@ func SQLTx(db *gorm.DB) *sql.Tx {
 	return tx
 }
 
-// TxOpen 事务是否尚未结束，不访问数据库
-func TxOpen(tx *sql.Tx) bool {
-	// database/sql 没有直接的方法：事务已结束时，由它得到的 Stmt 报 ErrTxDone；否则报告语句不属于该连接池
-	return !errors.Is(tx.StmtContext(context.Background(), new(sql.Stmt)).Close(), sql.ErrTxDone)
+// UserTx 使用方开启的事务，用于得知它是否已结束。不可复制
+type UserTx struct {
+	*sql.Tx
+	mu      sync.Mutex
+	probe   chan struct{} // 进行中的检查，完成后关闭
+	started time.Time
+	ended   bool // 检查的结果，probe 关闭之后才能读取
+}
+
+// txProbeWait 检查通常只需数微秒，留出机器繁忙时的余量
+const txProbeWait = 100 * time.Millisecond
+
+// Open 事务是否尚未结束，不访问数据库。
+//
+// database/sql 没有直接的方法：事务已结束时，由它得到的 Stmt 报 ErrTxDone；否则报告语句不属于该连接池。
+// Go 1.26 及更早的版本中，事务的 ctx 已到期而其中有语句仍在执行时，它会阻塞到语句结束。因此在单独的 goroutine 中检查，
+// 没有很快得到结果的就是尚未结束。同时只有一个检查，以免每次 Poll 都留下一个 goroutine
+func (t *UserTx) Open() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.probe == nil {
+		if t.ended {
+			return false
+		}
+		done := make(chan struct{})
+		t.probe, t.started = done, time.Now()
+		go func() {
+			defer close(done)
+			t.ended = errors.Is(t.StmtContext(context.Background(), new(sql.Stmt)).Close(), sql.ErrTxDone)
+		}()
+	}
+	select {
+	case <-t.probe:
+	default:
+		select {
+		case <-t.probe:
+		case <-time.After(time.Until(t.started.Add(txProbeWait))): // 之前的检查仍未完成的，不再等待
+			return true
+		}
+	}
+	t.probe = nil
+	return !t.ended
 }
 
 // OutsideTx 返回事务之外的连接，db 须来自 Plain。使用方直接用 sql.Tx 创建 gorm 实例时没有

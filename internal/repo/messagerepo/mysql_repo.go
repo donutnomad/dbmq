@@ -582,7 +582,7 @@ const maxUnexpiredPages = 10
 //
 // 返回值达到 limit 时调用方会接着删下一批，那时从本批末尾开始扫描：有写入的长事务期间，
 // 已删除的条目无法被 purge 清除，每批都从头扫描会越删越慢。
-func (r *mysqlRepo) DeleteExpired(ctx context.Context, topic string, partition uint, maxSeq int64, retentionDate time.Time, limit int) (int64, error) {
+func (r *mysqlRepo) DeleteExpired(ctx context.Context, serverID, topic string, partition uint, maxSeq int64, retentionDate time.Time, limit int) (int64, error) {
 	p := types.PartitionInfo{Topic: topic, Partition: partition}
 	r.cleanupMu.Lock()
 	head, ok := r.cleanupHead[p]
@@ -593,7 +593,7 @@ func (r *mysqlRepo) DeleteExpired(ctx context.Context, topic string, partition u
 			return 0, err
 		}
 	}
-	expired, next, err := r.findExpired(ctx, p, head, maxSeq, retentionDate, limit)
+	expired, next, err := r.findExpired(ctx, serverID, p, head, maxSeq, retentionDate, limit)
 	if err != nil {
 		return 0, err
 	}
@@ -601,7 +601,7 @@ func (r *mysqlRepo) DeleteExpired(ctx context.Context, topic string, partition u
 		r.cleanupMu.Lock()
 		from := max(*next, r.cleanupResume[p])
 		r.cleanupMu.Unlock()
-		if expired, next, err = r.findExpired(ctx, p, from, maxSeq, retentionDate, limit); err != nil {
+		if expired, next, err = r.findExpired(ctx, serverID, p, from, maxSeq, retentionDate, limit); err != nil {
 			return 0, err
 		}
 		if len(expired) > 0 {
@@ -615,7 +615,7 @@ func (r *mysqlRepo) DeleteExpired(ctx context.Context, topic string, partition u
 		}
 		r.cleanupMu.Unlock()
 	}
-	if err := deleteBatches(ctx, r.db, expired, "`topic` = ? AND `partition` = ?", topic, partition); err != nil {
+	if err := deleteBatches(ctx, r.db, serverID, expired, "`topic` = ? AND `partition` = ?", topic, partition); err != nil {
 		return 0, err
 	}
 	var messages int64
@@ -649,20 +649,25 @@ func (r *mysqlRepo) nothingExpired(ctx context.Context, p types.PartitionInfo, r
 
 // findExpired 从 after 之后查找过期批次，直到凑满 limit 条消息、扫描到末尾或连续多页没有过期批次。
 // 最后一种情况下 next 为停下的位置，否则为 nil。
-func (r *mysqlRepo) findExpired(ctx context.Context, p types.PartitionInfo, after, maxSeq int64, retentionDate time.Time, limit int) (expired []BatchPO, next *int64, err error) {
+func (r *mysqlRepo) findExpired(ctx context.Context, serverID string, p types.PartitionInfo, after, maxSeq int64, retentionDate time.Time, limit int) (expired []BatchPO, next *int64, err error) {
 	var messages int64
 	for unexpiredPages := 0; unexpiredPages < maxUnexpiredPages; {
 		var page []struct {
 			BatchPO
-			Expired bool `gorm:"column:expired"`
+			Expired  bool   `gorm:"column:expired"`
+			ServerID string `gorm:"column:server_id"`
 		}
 		err := r.db.WithContext(ctx).
-			Raw("SELECT `id`, `first_id`, `last_id`, `last_seq`, `created_at` < ? AS expired FROM "+BatchPO{}.TableName()+" FORCE INDEX (`idx_consume`)"+
+			Raw("SELECT `id`, `first_id`, `last_id`, `last_seq`, `created_at` < ? AS expired, @@server_uuid AS server_id FROM "+BatchPO{}.TableName()+" FORCE INDEX (`idx_consume`)"+
 				" WHERE `topic` = ? AND `partition` = ? AND `last_seq` > ? AND `last_seq` <= ? ORDER BY `last_seq` ASC LIMIT ?",
 				retentionDate, p.Topic, p.Partition, after, maxSeq, limit).
 			Scan(&page).Error
 		if err != nil {
 			return nil, nil, err
+		}
+		// 新旧主库的消息 ID 可能重复，在旧主库上查到的不能用于在新主库上删除
+		if serverID != "" && len(page) > 0 && page[0].ServerID != serverID {
+			return nil, nil, message.ErrServerChanged
 		}
 		unexpiredPages++
 		for _, b := range page {
@@ -710,7 +715,7 @@ func DeleteTopicMessages(ctx context.Context, db interfaces.DB, topic string) (d
 				messages += rest[n].LastID - rest[n].FirstID + 1
 				n++
 			}
-			if err := deleteBatches(ctx, db, rest[:n], "`topic` = ?", topic); err != nil {
+			if err := deleteBatches(ctx, db, "", rest[:n], "`topic` = ?", topic); err != nil {
 				return deleted, err
 			}
 			deleted += messages
@@ -750,8 +755,9 @@ func DeleteTopicRemainder(tx *gorm.DB, topic string) error {
 	return nil
 }
 
-// deleteBatches 在同一事务中删除批次及其消息。owner 为它们所属的 Topic 与分区，不符合的不删除，原因见 findMessages
-func deleteBatches(ctx context.Context, db interfaces.DB, batches []BatchPO, owner string, args ...any) error {
+// deleteBatches 在同一事务中删除批次及其消息。owner 为它们所属的 Topic 与分区，不符合的不删除，原因见 findMessages。
+// serverID 不为空时须在该数据库实例上删除，否则返回 ErrServerChanged
+func deleteBatches(ctx context.Context, db interfaces.DB, serverID string, batches []BatchPO, owner string, args ...any) error {
 	if len(batches) == 0 {
 		return nil
 	}
@@ -763,6 +769,15 @@ func deleteBatches(ctx context.Context, db interfaces.DB, batches []BatchPO, own
 		}
 	}
 	deleteAll := func(tx *gorm.DB) error {
+		if serverID != "" {
+			var id string
+			if err := tx.Raw("SELECT @@server_uuid").Scan(&id).Error; err != nil {
+				return err
+			}
+			if id != serverID {
+				return message.ErrServerChanged
+			}
+		}
 		for chunk := range slices.Chunk(messageIDs, idChunkSize) {
 			if err := deleteByIDs(tx, MessagePO{}.TableName(), chunk, owner, args...); err != nil {
 				return err

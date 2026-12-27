@@ -164,7 +164,7 @@ func TestSingleWrite_HostLostLeavesNoLock(t *testing.T) {
 		write   func(ctx context.Context, db interfaces.DB) error
 	}{
 		"清理过期心跳": {"DELETE FROM `mq_consumer_heartbeats`", func(ctx context.Context, db interfaces.DB) error {
-			_, err := heartbeatrepo.New(db).DeleteExpired(ctx, time.Hour, 500)
+			_, err := heartbeatrepo.New(db).DeleteExpired(ctx, "", time.Hour, 500)
 			return err
 		}},
 		"标记下线": {"UPDATE `mq_consumer_heartbeats`", func(ctx context.Context, db interfaces.DB) error {
@@ -328,7 +328,7 @@ func TestTopics_CaseSensitiveDatabase(t *testing.T) {
 	require.NoError(t, heartbeatrepo.New(db).Upsert(bg, "g", "c", []string{"Orders", "orders"}))
 	topics, err := topicrepo.New(db).GetAll(bg)
 	require.NoError(t, err)
-	watermarks, err := progress.GetLowWatermarks(bg, topics)
+	watermarks, _, err := progress.GetLowWatermarks(bg, topics)
 	require.NoError(t, err)
 	assert.LessOrEqual(t, watermarks[upper], int64(10), "未消费的消息不得清理")
 }
@@ -715,7 +715,7 @@ func TestCleanup_NotBlockedByAheadClock(t *testing.T) {
 
 	var total int64
 	for {
-		n, err := repo.DeleteExpired(bg, "t", 0, math.MaxInt64, time.Now().Add(-24*time.Hour), 20)
+		n, err := repo.DeleteExpired(bg, "", "t", 0, math.MaxInt64, time.Now().Add(-24*time.Hour), 20)
 		require.NoError(t, err)
 		total += n
 		if n < 20 { // 与清理任务的结束条件相同

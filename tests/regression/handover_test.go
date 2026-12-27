@@ -16,6 +16,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 )
 
@@ -830,6 +831,54 @@ func TestPoll_NotRedeliveredDuringTransaction(t *testing.T) {
 	require.Empty(t, poll(t, c))
 	require.NoError(t, tx.Rollback().Error)
 	h.finish(int64(total)+5, c)
+}
+
+// 业务事务的 ctx 已到期，而其中不带 ctx 的语句仍在执行时，不得妨碍 Poll 收取其他分区的消息。
+// Go 1.26 及更早的版本中，此时对该事务的任何调用都会阻塞到语句结束
+func TestPoll_NotBlockedByExpiredTransaction(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	const partitions = 60
+	createTopic(t, db, "a", partitions, nil)
+	createTopic(t, db, "b", 1, nil)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}, "a", "b")
+	waitReady(t, c)
+	p := newProducer(t, db)
+	send(t, p, "a", partitions)
+	first := pollBatch(t, c, partitions)
+
+	pool, err := db.DB()
+	require.NoError(t, err)
+	txCtx, cancel := context.WithTimeout(bg, 3*time.Second)
+	defer cancel()
+	tx, err := pool.BeginTx(txCtx, nil)
+	require.NoError(t, err)
+	gormTx, err := gorm.Open(mysql.New(mysql.Config{Conn: tx}), &gorm.Config{})
+	require.NoError(t, err)
+	for _, m := range first {
+		require.NoError(t, c.CommitMessage(context.WithValue(bg, txKey{}, gormTx), m))
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = tx.Exec("DO SLEEP(8)")
+	}()
+	<-txCtx.Done()
+	time.Sleep(200 * time.Millisecond)
+
+	ids := send(t, p, "b", 1)
+	assignAll(t, db)
+	start := time.Now()
+	ms, err := c.Poll(bg, time.Second)
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 4*time.Second)
+	require.Contains(t, lo.Map(ms, func(m dbmq.ConsumerMessage, _ int) int64 { return m.ID }), ids[0])
+	<-done
+	require.Eventually(t, func() bool { // 事务已回滚
+		ms, err := c.Poll(bg, pollWait)
+		return err == nil && slices.ContainsFunc(ms, func(m dbmq.ConsumerMessage) bool { return m.ID == first[0].ID })
+	}, readyTimeout, 10*time.Millisecond)
 }
 
 // 分区移走后又回来，本实例没有察觉，中间的持有者提交过，随后用 SQL 改小进度：改小之前投递的消息不能再提交，否则会越过需要重新处理的

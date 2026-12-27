@@ -111,7 +111,7 @@ func (m *rebalanceHeartbeatRepo) DeleteByGroup(_ context.Context, _ string) erro
 	return nil
 }
 
-func (m *rebalanceHeartbeatRepo) DeleteExpired(_ context.Context, _ time.Duration, _ int) (int64, error) {
+func (m *rebalanceHeartbeatRepo) DeleteExpired(_ context.Context, _ string, _ time.Duration, _ int) (int64, error) {
 	return 0, nil
 }
 
@@ -204,8 +204,8 @@ func (rebalanceProgressRepo) BatchCommitOffsetsWithWatermark(context.Context, st
 func (rebalanceProgressRepo) CommitWithSubscriptionRegistration(context.Context, string, uint, types.PartitionInfo, int64, int64) error {
 	return nil
 }
-func (rebalanceProgressRepo) GetLowWatermarks(context.Context, []*topic.Topic) (map[types.PartitionInfo]int64, error) {
-	return nil, nil
+func (rebalanceProgressRepo) GetLowWatermarks(context.Context, []*topic.Topic) (map[types.PartitionInfo]int64, string, error) {
+	return nil, "", nil
 }
 func (rebalanceProgressRepo) DeleteByGroup(context.Context, string) error {
 	return nil
@@ -231,7 +231,7 @@ func (rebalanceMessageRepo) HasNew(context.Context, []message.FetchRequest) (boo
 	return false, nil
 }
 func (rebalanceMessageRepo) AssignSeqs(context.Context, int) (int, error) { return 0, nil }
-func (rebalanceMessageRepo) DeleteExpired(context.Context, string, uint, int64, time.Time, int) (int64, error) {
+func (rebalanceMessageRepo) DeleteExpired(context.Context, string, string, uint, int64, time.Time, int) (int64, error) {
 	return 0, nil
 }
 

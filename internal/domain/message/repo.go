@@ -31,8 +31,9 @@ type Repo interface {
 	GetLatestSeq(ctx context.Context, topic string, partition uint) (int64, error)
 	// GetLatestSeqs 批量获取多分区最新消费序号
 	GetLatestSeqs(ctx context.Context, partitions []types.PartitionInfo) (map[types.PartitionInfo]int64, error)
-	// DeleteExpired 删除 seq 不大于 maxSeq 且早于 retentionDate 的消息，返回删除数量；小于 limit 表示已无可删
-	DeleteExpired(ctx context.Context, topic string, partition uint, maxSeq int64, retentionDate time.Time, limit int) (int64, error)
+	// DeleteExpired 删除 seq 不大于 maxSeq 且早于 retentionDate 的消息，返回删除数量；小于 limit 表示已无可删。
+	// serverID 为得到 maxSeq 时所在的数据库实例，不符时返回 ErrServerChanged；为空则不核对
+	DeleteExpired(ctx context.Context, serverID, topic string, partition uint, maxSeq int64, retentionDate time.Time, limit int) (int64, error)
 	// AssignSeqs 为已提交但尚未编号的消息批次分配消费序号，返回本次编号的批次数。
 	// 可由多个实例并发调用，由数据库行锁保证序号严格按可见顺序递增。
 	AssignSeqs(ctx context.Context, limit int) (int, error)

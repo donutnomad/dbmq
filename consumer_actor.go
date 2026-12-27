@@ -331,13 +331,21 @@ func offsetsOf(positions map[types.PartitionInfo]position) map[types.PartitionIn
 // unconfirmed 在使用方的事务中提交、尚不知该事务是否回滚的位置，见 commitInTx
 type unconfirmed struct {
 	seq  int64
-	from []*delivery // 提交过的投递，其标识会写入进度。一起提交的只记录最后一个。只保留最近的 maxUnconfirmed 次
-	txs  []*sql.Tx   // 所在的事务，同样只保留最近的
+	from []*delivery          // 提交过的投递，其标识会写入进度。一起提交的只记录最后一个。只保留最近的 maxUnconfirmed 次
+	txs  []*interfaces.UserTx // 所在的事务，同样只保留最近的
 }
 
 // open 其中是否有事务尚未结束。此时进度行被它锁住，其他事务无法提交，因此不必重新投递；
-// 在这个事务中重新投递并提交，则会因消息已处理过而被拒绝，使它总是回滚
-func (u unconfirmed) open() bool { return slices.ContainsFunc(u.txs, interfaces.TxOpen) }
+// 在这个事务中重新投递并提交，则会因消息已处理过而被拒绝，使它总是回滚。
+// known 为本次已查过的事务：在一个事务中逐条提交时，各分区都有它，而检查可能需要等待
+func (u unconfirmed) open(known map[*sql.Tx]bool) bool {
+	return slices.ContainsFunc(u.txs, func(t *interfaces.UserTx) bool {
+		if _, ok := known[t.Tx]; !ok {
+			known[t.Tx] = t.Open()
+		}
+		return known[t.Tx]
+	})
+}
 
 // openTxWarnAfter 业务事务这么久没有结束时记录警告
 const openTxWarnAfter = time.Minute
@@ -1003,10 +1011,11 @@ func (a *ConsumerActor) pollSnapshot(ctx context.Context, redeliverAfter time.Du
 		return snap, err
 	}
 	redeliver, inTx := make(map[types.PartitionInfo]bool), make(map[types.PartitionInfo]bool)
+	openTxs := make(map[*sql.Tx]bool)
 	for _, p := range snap.Assignment {
 		if d, ok := a.uncommitted(snap, p); !ok {
 			continue
-		} else if snap.Unconfirmed[p].open() {
+		} else if snap.Unconfirmed[p].open(openTxs) {
 			inTx[p] = true
 			if now := time.Now(); now.Sub(d.at) > openTxWarnAfter && now.Sub(a.openTxWarnedAt) > openTxWarnAfter {
 				a.openTxWarnedAt = now
@@ -2055,6 +2064,7 @@ func (a *ConsumerActor) handlePrepareCommit(c PrepareCommitCmd) PendingCommit {
 	if !a.config.EnableAutoCommit { // 自动提交模式下，确认后不再投递，进度须最终写入
 		a.dropCommitted(offsets)
 	}
+	tx := &interfaces.UserTx{Tx: c.Tx} // 各分区共用
 	for p, pos := range offsets {
 		if pos.written {
 			continue
@@ -2068,8 +2078,8 @@ func (a *ConsumerActor) handlePrepareCommit(c PrepareCommitCmd) PendingCommit {
 		if pos.from != nil && !slices.Contains(u.from, pos.from) {
 			u.from = appendRecent(u.from, pos.from)
 		}
-		if c.Tx != nil && !slices.Contains(u.txs, c.Tx) {
-			u.txs = appendRecent(u.txs, c.Tx)
+		if c.Tx != nil && !slices.ContainsFunc(u.txs, func(t *interfaces.UserTx) bool { return t.Tx == c.Tx }) {
+			u.txs = appendRecent(u.txs, tx)
 		}
 		a.unconfirmed[p] = u
 	}

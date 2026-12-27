@@ -535,6 +535,30 @@ func TestQuery_RemovedPartitions(t *testing.T) {
 	}
 }
 
+// 数据库区分大小写、且有旧版创建的只差大小写的 Topic 时，各自按自己的分区数显示进度。
+func TestQuery_CaseSensitiveTopics(t *testing.T) {
+	t.Parallel()
+	db := newEmptyDB(t)
+	require.NoError(t, db.Exec("ALTER DATABASE COLLATE utf8mb4_bin").Error)
+	require.NoError(t, dbmq.NewAdminClient(db).InitDB())
+	require.NoError(t, db.Exec("INSERT INTO mq_topics (topic_name, partition_count, configs) VALUES ('Orders', 4, '{}'), ('orders', 1, '{}')").Error)
+	_, err := consumergrouprepo.New(db).IncrementGenerationID(bg, "g")
+	require.NoError(t, err)
+	want := []int64{100, 101, 102, 103}
+	for i, seq := range want {
+		require.NoError(t, consumerprogressrepo.New(db).CommitWithSubscriptionRegistration(bg, "g", 1, types.PartitionInfo{Topic: "Orders", Partition: uint(i)}, seq, 1))
+	}
+	q := query.NewConsumerQuery(db)
+	byTopic, err := q.GetConsumerGroupsByTopic(bg, "Orders")
+	require.NoError(t, err)
+	require.Len(t, byTopic, 1)
+	byGroup, err := q.GetConsumerGroupMetrics(bg, "g")
+	require.NoError(t, err)
+	for _, m := range []query.ConsumerGroupMetrics{byTopic[0], *byGroup} {
+		require.Equal(t, want, lo.Map(m.PartitionLags, func(l query.PartitionLagMetrics, _ int) int64 { return l.CurrentOffset }))
+	}
+}
+
 // 启用 Redis 通知时，消费者每次空闲等待都应能被新消息唤醒，而非仅 TTL(60s) 内的第一条。
 func TestNotification_WakesIdleConsumerEveryTime(t *testing.T) {
 	t.Parallel()
