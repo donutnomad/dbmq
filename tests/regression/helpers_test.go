@@ -144,15 +144,24 @@ func createTopic(t *testing.T, db *gorm.DB, name string, partitions int, cfg *db
 }
 
 func newCoordinator(db *gorm.DB) *dbmq.Coordinator {
+	return newCoordinatorTimeout(db, 5*time.Second)
+}
+
+func newCoordinatorTimeout(db *gorm.DB, heartbeatTimeout time.Duration) *dbmq.Coordinator {
 	return dbmq.NewCoordinator(dbmq.CoordinatorConfig{
 		LockTable: "mq_coordinator_leader_lock", NodeAddr: "regression", DB: db,
-		HeartbeatTimeout: 5 * time.Second, RebalanceInterval: time.Second,
+		HeartbeatTimeout: heartbeatTimeout, RebalanceInterval: time.Second,
 	})
 }
 
 func startCoordinator(t *testing.T, db *gorm.DB) {
 	t.Helper()
-	c := newCoordinator(db)
+	startCoordinatorTimeout(t, db, 5*time.Second)
+}
+
+func startCoordinatorTimeout(t *testing.T, db *gorm.DB, heartbeatTimeout time.Duration) {
+	t.Helper()
+	c := newCoordinatorTimeout(db, heartbeatTimeout)
 	c.Start()
 	t.Cleanup(c.Stop)
 }

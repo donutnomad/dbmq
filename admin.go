@@ -210,7 +210,7 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 			}
 		}
 		var online []heartbeatrepo.HeartbeatPO
-		if err := tx.Where("`offline` = FALSE").Select("group_id", "subscribed_topics").Find(&online).Error; err != nil {
+		if err := tx.Where("`offline` = FALSE").Select("group_id", "subscribed_topics").Limit(math.MaxInt).Find(&online).Error; err != nil {
 			return fmt.Errorf("failed to find subscribers: %w", err)
 		}
 		for _, topicName := range topicNames {

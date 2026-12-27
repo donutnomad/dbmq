@@ -9,6 +9,9 @@ import (
 type Repo interface {
 	// Get 获取单个消费者的心跳记录
 	Get(ctx context.Context, groupID, consumerID string) (*Heartbeat, error)
+	// Register 首次写入心跳。沿用同一 ClientID 此前的分配，已被收回的则重置代际，使协调器重新分配：
+	// 该代际并未分配给本次启动的消费者，沿用它会被当作没有分到分区，积压的消息看似不存在
+	Register(ctx context.Context, groupID, consumerID string, subscribedTopics []string) error
 	// Upsert 创建或更新消费者心跳
 	Upsert(ctx context.Context, groupID, consumerID string, subscribedTopics []string) error
 	// MarkOffline 标记消费者为离线状态

@@ -58,6 +58,7 @@ type ConsumerActor struct {
 	histories       map[types.PartitionInfo]*history  // 见 history
 	startSeqs       map[types.PartitionInfo]int64     // 消费组登记各分区时的位置，登记随故障切换丢失时据此恢复
 	serverID        string                            // 读取进度时所在的数据库实例，见 progressLost
+	registered      bool                              // 是否已写入过心跳
 	unassignedSince time.Time                         // 从何时起协调器一直没有处理本消费者，见 warnUnassigned
 	rebalancedBeats int                               // 连续多少次心跳都发现重新均衡，见 warnUnstable
 	notPolledSince  time.Time                         // 从何时起没有调用 Poll，见 warnNotPolled
@@ -633,9 +634,14 @@ func (a *ConsumerActor) handleHeartbeat(ctx context.Context) error {
 	upsertCtx, cancelUpsert := context.WithTimeout(context.WithoutCancel(ctx), a.config.GetHeartbeatOperationTimeout())
 	defer cancelUpsert()
 	defer context.AfterFunc(ctx, func() { time.AfterFunc(time.Second, cancelUpsert) })()
-	if err := a.heartbeatRepo.Upsert(upsertCtx, a.config.GroupID, a.id, a.topics); err != nil {
+	upsert := a.heartbeatRepo.Upsert
+	if !a.registered {
+		upsert = a.heartbeatRepo.Register
+	}
+	if err := upsert(upsertCtx, a.config.GroupID, a.id, a.topics); err != nil {
 		return fmt.Errorf("upsert heartbeat: %w", err)
 	}
+	a.registered = true // 只能重置一次：成员多于分区时，协调器分配的就是空的
 
 	// 从数据库获取我们自己的状态
 	hb, err := a.heartbeatRepo.Get(heartbeatCtx, a.config.GroupID, a.id)

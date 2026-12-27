@@ -3,6 +3,7 @@ package dbmq
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
@@ -10,6 +11,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/domain/topic"
 	"github.com/donutnomad/dbmq/internal/types"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -145,9 +147,13 @@ func TestCleaner_InvalidRetention(t *testing.T) {
 type cleanerHeartbeatRepo struct {
 	heartbeat.Repo
 	deadlines []time.Duration
+	onDelete  func()
 }
 
 func (r *cleanerHeartbeatRepo) DeleteExpired(ctx context.Context, _ time.Duration, limit int) (int64, error) {
+	if r.onDelete != nil {
+		r.onDelete()
+	}
 	deadline, _ := ctx.Deadline()
 	r.deadlines = append(r.deadlines, time.Until(deadline))
 	if len(r.deadlines) == 1 {
@@ -165,4 +171,65 @@ func TestCleaner_HeartbeatStepTimeout(t *testing.T) {
 	for _, remaining := range heartbeats.deadlines {
 		assert.InDelta(t, cleanStepTimeout, remaining, float64(5*time.Second))
 	}
+}
+
+type slowProgressRepo struct {
+	consumerprogress.Repo
+	read []time.Time // 各次开始读取低水位线的时间
+}
+
+func (r *slowProgressRepo) GetLowWatermarks(context.Context, []*topic.Topic) (map[types.PartitionInfo]int64, error) {
+	r.read = append(r.read, time.Now())
+	time.Sleep(20 * time.Millisecond)
+	return nil, nil
+}
+
+type expiryMessageRepo struct {
+	message.Repo
+	onDelete func(retentionDate time.Time) (more bool)
+}
+
+func (r *expiryMessageRepo) DeleteExpired(_ context.Context, _ string, _ uint, _ int64, retentionDate time.Time, limit int) (int64, error) {
+	time.Sleep(10 * time.Millisecond)
+	return lo.Ternary(r.onDelete(retentionDate), int64(limit), 0), nil
+}
+
+// 过期须按读取低水位线之前的时刻判断，每次重新读取后随之更新：其后上线的消费组不在低水位线中。
+func TestCleaner_ExpiryBeforeWatermark(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		progress, calls := &slowProgressRepo{}, 0
+		messages := &expiryMessageRepo{onDelete: func(retentionDate time.Time) bool {
+			calls++
+			assert.Equal(t, progress.read[len(progress.read)-1], retentionDate.Add(time.Hour))
+			return calls < 20
+		}}
+		task := newCleanerTask(&CoordinatorConfig{DefaultRetentionAge: time.Hour, RetentionCheckInterval: time.Hour, HeartbeatRetentionAge: time.Hour},
+			repos{topicRepo: &cleanerTopicRepo{topics: []*topic.Topic{{Name: "t", PartitionCount: 1}}}, progressRepo: progress, messageRepo: messages, heartbeatRepo: &cleanerHeartbeatRepo{}})
+		task.reloadInterval = 100 * time.Millisecond
+		_, err := task.cleanMessages(context.Background(), task.logger())
+		require.NoError(t, err)
+		assert.Equal(t, 20, calls)
+		assert.InDelta(t, 6, len(progress.read), 2)
+	})
+}
+
+// 成为 Leader 后，须先给在线的消费者更新心跳的时间，再清理心跳与消息。
+func TestCleaner_WaitsForHeartbeats(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start, heartbeats := time.Now(), &cleanerHeartbeatRepo{}
+		var cleaned []time.Duration
+		heartbeats.onDelete = func() { cleaned = append(cleaned, time.Since(start)) }
+		task := newCleanerTask(&CoordinatorConfig{HeartbeatTimeout: 30 * time.Second, RetentionCheckInterval: time.Hour, HeartbeatRetentionAge: time.Hour},
+			repos{topicRepo: &cleanerTopicRepo{}, progressRepo: &cleanerProgressRepo{}, heartbeatRepo: heartbeats})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = task.Start(ctx)
+		assert.Equal(t, 10*time.Second, time.Since(start), "停止时须立即返回")
+		assert.Empty(t, cleaned)
+		ctx, cancel = context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		_ = task.Start(ctx)
+		require.NotEmpty(t, cleaned)
+		assert.Equal(t, 40*time.Second, cleaned[0].Round(time.Second))
+	})
 }

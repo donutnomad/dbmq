@@ -58,7 +58,7 @@ func dropBadConns(db *gorm.DB) bool {
 		}
 	}()
 	ctx, bad := db.Statement.Context, false
-	for range pool.Stats().Idle + 1 { // 最后一条是新建的
+	for range pool.Stats().Idle + 4 { // 最后几条是新建的。只多取一条不够：连接池占满时，取到的是其他 goroutine 刚归还的
 		conn, err := pool.Conn(ctx)
 		if err != nil {
 			return false

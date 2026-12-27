@@ -83,6 +83,10 @@ func (m *rebalanceHeartbeatRepo) Get(_ context.Context, _, _ string) (*heartbeat
 	return nil, nil
 }
 
+func (m *rebalanceHeartbeatRepo) Register(_ context.Context, _, _ string, _ []string) error {
+	return nil
+}
+
 func (m *rebalanceHeartbeatRepo) Upsert(_ context.Context, _, _ string, _ []string) error {
 	return nil
 }

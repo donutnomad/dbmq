@@ -82,6 +82,10 @@ func (m *mockHeartbeatRepo) Get(ctx context.Context, groupID, consumerID string)
 	return hb, err
 }
 
+func (m *mockHeartbeatRepo) Register(ctx context.Context, groupID, consumerID string, subscribedTopics []string) error {
+	return m.Upsert(ctx, groupID, consumerID, subscribedTopics)
+}
+
 func (m *mockHeartbeatRepo) Upsert(ctx context.Context, groupID, consumerID string, subscribedTopics []string) error {
 	m.mu.Lock()
 	m.upsertCalls = append(m.upsertCalls, heartbeatUpsertCall{groupID: groupID, consumerID: consumerID, topics: subscribedTopics})

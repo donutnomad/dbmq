@@ -600,6 +600,7 @@ func TestPoll_SpacingKeepsInFlight(t *testing.T) {
 	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: true, GroupID: "g", MinPollInterval: 2600 * time.Millisecond}, topic)
 	waitReady(t, c)
 	send(t, p, topic, 1)
+	assignAll(t, db)
 	first := poll(t, c)
 	require.Len(t, first, 1)
 	time.Sleep(2500 * time.Millisecond) // 处理

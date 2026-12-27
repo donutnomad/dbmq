@@ -96,6 +96,23 @@ func TestSession_Accepted(t *testing.T) {
 	}
 }
 
+// spoil 使连接池中的 n 条连接带有 setting
+func spoil(t *testing.T, db *gorm.DB, n int, setting []string) {
+	t.Helper()
+	pool, err := db.DB()
+	require.NoError(t, err)
+	conns := make([]*sql.Conn, n)
+	for i := range conns {
+		conns[i], err = pool.Conn(bg)
+		require.NoError(t, err)
+		_, err = conns[i].ExecContext(bg, "SET SESSION "+setting[0]+" = "+setting[1])
+		require.NoError(t, err)
+	}
+	for _, conn := range conns {
+		require.NoError(t, conn.Close())
+	}
+}
+
 // 使用方在共用的连接池中并发执行过 SET SESSION，只影响其中一些连接：database/sql 优先使用最近归还的连接，只报错而不断开它们，
 // 或每次失败只断开一条的话，消费会长时间停住。
 func TestSession_LossyConnectionsDropped(t *testing.T) {
@@ -108,20 +125,7 @@ func TestSession_LossyConnectionsDropped(t *testing.T) {
 			p := newProducer(t, base)
 			db := openDB(t, dbName(t, base)) // 协调器与消费者共用
 			defer closeDB(db)
-			spoil := func(db *gorm.DB, n int) {
-				pool, err := db.DB()
-				require.NoError(t, err)
-				conns := make([]*sql.Conn, n)
-				for i := range conns {
-					conns[i], err = pool.Conn(bg)
-					require.NoError(t, err)
-					_, err = conns[i].ExecContext(bg, "SET SESSION "+setting[0]+" = "+setting[1])
-					require.NoError(t, err)
-				}
-				for _, conn := range conns {
-					require.NoError(t, conn.Close())
-				}
-			}
+			spoil := func(db *gorm.DB, n int) { spoil(t, db, n, setting) }
 
 			// 每种操作都须首次就成功，不能依赖其他操作先丢弃了这些连接
 			alone := openDB(t, dbName(t, base))
@@ -180,6 +184,41 @@ func TestSession_LossyConnectionsDropped(t *testing.T) {
 	}
 }
 
+// 连接池占满时，取到的可能是其他 goroutine 刚归还的连接，不得误认为新建的连接也不对而停止重试。
+func TestSession_LossyConnectionsBusyPool(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	busy := openDB(t, dbName(t, db))
+	defer closeDB(busy)
+	pool, err := busy.DB()
+	require.NoError(t, err)
+	pool.SetMaxOpenConns(4)
+	pool.SetMaxIdleConns(4)
+	progress := consumerprogressrepo.New(interfaces.Plain(busy))
+	for range 5 {
+		var wg sync.WaitGroup
+		ctx, cancel := context.WithTimeout(bg, 1200*time.Millisecond)
+		var lastFailed atomic.Int64
+		start := time.Now()
+		for range 8 {
+			wg.Go(func() {
+				for ctx.Err() == nil {
+					if _, _, err := progress.GetCommittedOffsets(bg, "g", []types.PartitionInfo{{Topic: "t"}}); err != nil {
+						assert.ErrorIs(t, err, interfaces.ErrBadSession)
+						lastFailed.Store(int64(time.Since(start)))
+					}
+					time.Sleep(time.Millisecond)
+				}
+			})
+		}
+		spoil(t, busy, 4, lossySettings[0])
+		wg.Wait()
+		cancel()
+		assert.Less(t, time.Duration(lastFailed.Load()), 500*time.Millisecond)
+	}
+}
+
 // 每条新连接都不对时，不得因不停地重试而不停地新建连接：会耗尽本机端口。
 func TestSession_LossyConnectRate(t *testing.T) {
 	t.Parallel()
@@ -212,7 +251,7 @@ func TestSession_LossyConnectRate(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	assert.Less(t, dials.Load(), int64(120))
+	assert.Less(t, dials.Load(), int64(300)) // 不加限制时有数千条
 	t.Log("新建连接数", dials.Load())
 }
 

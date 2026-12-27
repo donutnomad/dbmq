@@ -33,7 +33,7 @@ func newHandover(t *testing.T, partitions, n int) (*handover, []dbmq.ConsumerMes
 	db := newDB(t)
 	createTopic(t, db, "t", partitions, nil)
 	h := &handover{t: t, db: db, biz: newLedger(t, db)}
-	startCoordinator(t, db)
+	startCoordinatorTimeout(t, db, 20*time.Second) // 须明显长于 slow 的心跳间隔，否则机器繁忙时它会被当作离线，分区反复移动
 	h.slow = h.join("slow", 5*time.Second)
 	waitReady(t, h.slow)
 	send(t, newProducer(t, db), "t", n)

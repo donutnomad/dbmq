@@ -33,6 +33,8 @@ func (c *cleanerTask) logger() *slog.Logger {
 func (c *cleanerTask) Name() string { return "coordinator cleaner" }
 
 func (c *cleanerTask) Start(ctx context.Context) error {
+	// 数据库停机后恢复时，先等在线的消费者更新心跳：停机时间超过 HeartbeatRetentionAge 的，心跳会被当作过期而删除，尚未消费的消息随之被清理
+	gt.SleepCtx(ctx, c.cfg.HeartbeatTimeout)
 	return gt.TickRun(ctx, gt.CRON_NOW, c.cfg.RetentionCheckInterval, 0, 0, func(ctx context.Context) *gt.TickOptions {
 		c.logger().Debug("[LEADER] Starting message cleanup...")
 		_ = c.clean(ctx) // 已记录日志

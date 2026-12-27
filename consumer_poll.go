@@ -175,6 +175,7 @@ func (c *Consumer) PollLoop(ctx context.Context, timeout time.Duration, onMessag
 //     因此不要固定攒 N 次 Poll 再提交：各分区都有消息未提交时，每次都要等满 timeout。需要攒批时，按条数与时间提交，
 //     并使 timeout 明显长于提交的间隔，否则提交之前就会重新投递。条数不要超过 PollFetchLimit 乘以分到的分区数，否则凑不满，
 //     每批都要等到时间；处理前先按 Topic、Partition、Seq 去重：重新投递的与原来的一起提交时，业务会重复执行，而提交不会报错
+//   - 没有消息时返回空，也可能是因为没有分到分区（消费者多于分区，或 Topic 尚未创建）。读到空就退出的程序，应以 IsReady 为 true 时返回的空为准
 //   - 心跳与是否调用 Poll 无关：不再调用 Poll 而没有 Close 时，分区不会移交给其他成员，其中的消息一直积压
 //
 // 会返回的错误:

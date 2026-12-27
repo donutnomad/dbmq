@@ -59,7 +59,15 @@ func (r *mysqlRepo) Get(ctx context.Context, groupID, consumerID string) (*heart
 	return result, nil
 }
 
+func (r *mysqlRepo) Register(ctx context.Context, groupID, consumerID string, subscribedTopics []string) error {
+	return r.upsert(ctx, groupID, consumerID, subscribedTopics, "IF(JSON_LENGTH(assigned_partitions) = 0, 0, generation_id)")
+}
+
 func (r *mysqlRepo) Upsert(ctx context.Context, groupID, consumerID string, subscribedTopics []string) error {
+	return r.upsert(ctx, groupID, consumerID, subscribedTopics, "generation_id")
+}
+
+func (r *mysqlRepo) upsert(ctx context.Context, groupID, consumerID string, subscribedTopics []string, generation string) error {
 	sql := "INSERT INTO " + HeartbeatPO{}.TableName() + ` (group_id, consumer_id, generation_id, subscribed_topics, assigned_partitions, offline, last_heartbeat, offline_at)
 	VALUES (?, ?, 0, ?, ?, FALSE, NOW(3), NULL)
 	ON DUPLICATE KEY UPDATE
@@ -67,8 +75,7 @@ func (r *mysqlRepo) Upsert(ctx context.Context, groupID, consumerID string, subs
 		last_heartbeat = VALUES(last_heartbeat),
 		offline = FALSE,
 		offline_at = NULL,
-		generation_id = generation_id
-`
+		generation_id = ` + generation + "\n"
 	err := r.db.WithContext(ctx).Exec(sql,
 		groupID,
 		consumerID,

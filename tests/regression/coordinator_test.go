@@ -262,3 +262,60 @@ func TestCleanup_ReturnsError(t *testing.T) {
 	require.NoError(t, c.CleanupExpiredMessages(bg))
 	assert.Zero(t, countRows(t, db, "mq_messages"))
 }
+
+// 以相同的 ClientID 再次启动时，分区已被收回的，在重新分配之前 Poll 不得返回空：
+// 定时任务读到空就退出，会一直认为没有消息。
+func TestRebalance_RestartAfterRevoked(t *testing.T) {
+	for _, crashed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("crashed=%v", crashed), func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			createTopic(t, db, "t", 2, nil)
+			startCoordinator(t, db)
+			cfg := dbmq.ConsumerConfig{DB: db, GroupID: "g", ClientID: "job"}
+			if crashed { // 只有还有成员在线，崩溃的才会被收回
+				waitReady(t, startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g"}, "t"))
+			}
+			for range 2 {
+				c := startConsumer(t, cfg, "t")
+				require.Eventually(t, func() bool {
+					ms, err := c.Poll(bg, 100*time.Millisecond)
+					if err != nil {
+						require.ErrorAs(t, err, new(*dbmq.ErrRebalanceInProgress))
+						return false
+					}
+					require.Empty(t, ms)
+					require.True(t, c.IsReady(), "尚未分到分区")
+					return true
+				}, readyTimeout, time.Millisecond)
+				c.Close()
+				if crashed {
+					require.NoError(t, db.Exec("UPDATE mq_consumer_heartbeats SET offline = FALSE, offline_at = NULL, last_heartbeat = NOW(3) - INTERVAL 1 HOUR WHERE consumer_id = 'job'").Error)
+				}
+				require.Eventually(t, func() bool { return len(assignment(t, db, "g", "job")) == 0 }, readyTimeout, 50*time.Millisecond)
+			}
+		})
+	}
+}
+
+// 成员多于分区时，分配的就是空的，再次启动不得一再触发重新均衡。
+func TestRebalance_SpareMemberRestart(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	startCoordinator(t, db)
+	waitReady(t, startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g"}, "t"))
+	generation := func() (g int64) {
+		require.NoError(t, db.Raw("SELECT generation_id FROM mq_consumer_group_generations WHERE group_id = 'g'").Scan(&g).Error)
+		return g
+	}
+	for range 2 {
+		c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g", ClientID: "spare"}, "t")
+		require.Eventually(t, func() bool { return c.State() == dbmq.StateReady }, readyTimeout, 20*time.Millisecond)
+		before := generation()
+		time.Sleep(3 * time.Second)
+		require.Equal(t, before, generation())
+		require.False(t, c.IsReady())
+		c.Close()
+	}
+}

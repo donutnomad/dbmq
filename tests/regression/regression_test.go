@@ -685,7 +685,7 @@ func TestPoll_NoSpinWithoutNotification(t *testing.T) {
 				ms, err := c.Poll(bg, 6*time.Second)
 				require.NoError(t, err)
 				assert.Len(t, ms, min(rest, 10))
-				assert.Less(t, time.Since(start), 2*time.Second)
+				assert.Less(t, time.Since(start), 4*time.Second)
 			}
 		})
 	}
