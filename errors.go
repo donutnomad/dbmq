@@ -36,15 +36,10 @@ func (e *ErrIllegalGeneration) Error() string {
 // 继续调用 Poll 即可，不要关闭后重建消费者：重建后须重新等待分配，反复重建会一直分不到分区
 type ErrRebalanceInProgress struct {
 	GroupID string // 正在进行重新均衡的消费组ID
-
-	unsubscribed bool // 尚未调用 SubscribeTopics
 }
 
 func (e *ErrRebalanceInProgress) Error() string {
-	if e.unsubscribed {
-		return fmt.Sprintf("consumer of group %s has no partitions: SubscribeTopics has not been called", e.GroupID)
-	}
-	return fmt.Sprintf("rebalance in progress for group %s: waiting for partition assignment, keep calling Poll", e.GroupID)
+	return fmt.Sprintf("rebalance in progress for group %s: waiting for partition assignment (SubscribeTopics must be called first), keep calling Poll", e.GroupID)
 }
 
 // ErrUnknownTopicOrPartition 当操作针对不存在的Topic或分区时返回此错误

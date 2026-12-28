@@ -1,16 +1,12 @@
 package dbmq
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
@@ -18,7 +14,6 @@ import (
 	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/domain/topic"
 	"github.com/donutnomad/dbmq/internal/types"
-	"github.com/donutnomad/dbmq/logger"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -3041,22 +3036,6 @@ func TestConsumerActor_InitialPositionRegisteredByOther(t *testing.T) {
 	assert.EqualValues(t, 100, snap.Offsets[partition])
 }
 
-// 回调卡住时，心跳照常进行，不会有任何错误，须有日志可查；很快返回的不提示。
-func TestConsumerActor_SlowCallbackWarned(t *testing.T) {
-	logs := new(syncBuffer)
-	logger.SetLogger(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
-	defer logger.SetLogger(nil)
-	synctest.Test(t, func(t *testing.T) {
-		actor := NewConsumerActor(ConsumerConfig{GroupID: "g"})
-		for _, d := range []time.Duration{time.Minute, slowCallbackAfter + time.Minute} {
-			require.NotContains(t, logs.String(), "onMessage")
-			actor.deliver([]ConsumerMessage{{Topic: "t"}}, func([]ConsumerMessage) { time.Sleep(d) })
-			time.Sleep(time.Hour)
-		}
-		require.Equal(t, 1, strings.Count(logs.String(), "onMessage"))
-	})
-}
-
 // 数据库故障时每次心跳都会记录错误，slog 会把带堆栈的错误展开成数十行。
 func TestConsumerActor_ErrorsWithoutStack(t *testing.T) {
 	db, err := gorm.Open(mysql.New(mysql.Config{DSN: "root@tcp(127.0.0.1:1)/x", SkipInitializeWithVersion: true}), &gorm.Config{DisableAutomaticPing: true})
@@ -3064,68 +3043,6 @@ func TestConsumerActor_ErrorsWithoutStack(t *testing.T) {
 	err = NewConsumerActor(ConsumerConfig{GroupID: "g", DB: db}).handleHeartbeat(t.Context())
 	require.Error(t, err)
 	require.Equal(t, err.Error(), fmt.Sprintf("%+v", err))
-}
-
-// 忘记启动协调器或忘记订阅时，消费者一直收不到消息，须有提示。
-func TestConsumer_WarnWhenIdle(t *testing.T) {
-	logs := new(syncBuffer)
-	logger.SetLogger(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
-	defer logger.SetLogger(nil)
-	mocks := newMockConsumerRepos()
-	clock := NewFakeClock(time.Now())
-	c, err := NewConsumer(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Second},
-		WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), WithConsumerClock(clock))
-	require.NoError(t, err)
-	defer c.Close()
-	go func() {
-		_ = c.PollLoopTimeout(context.Background(), func(*Consumer, int64) time.Duration { return 0 }, func([]ConsumerMessage) {})
-	}()
-	require.Eventually(t, func() bool { return strings.Contains(logs.String(), "SubscribeTopics") }, 5*time.Second, 10*time.Millisecond)
-
-	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{})
-	c.SubscribeTopics("t")
-	beat := func() {
-		cmd := NewHeartbeatCmd(context.Background())
-		result, err := sendCmd(c.actor, cmd, cmd.ResultChan())
-		require.NoError(t, errors.Join(err, result))
-	}
-	beat()
-	clock.Advance(unassignedWarnAfter - time.Second)
-	beat()
-	require.NotContains(t, logs.String(), "Coordinator")
-	clock.Advance(time.Second)
-	beat()
-	beat()
-	require.Equal(t, 1, strings.Count(logs.String(), "Coordinator"))
-}
-
-// Redis 失联时每次发送都会失败，警告须限制频率，为每个业务事务新建 Producer 时也不例外
-func TestProducer_NotifyFailedWarnsOnce(t *testing.T) {
-	logs := new(syncBuffer)
-	logger.SetLogger(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
-	defer logger.SetLogger(nil)
-	notifyFailedAt.Store(0)
-	for range 10 {
-		new(Producer).notifyFailed("c", errors.New("refused"))
-	}
-	require.Equal(t, 1, strings.Count(logs.String(), "refused"))
-}
-
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
 }
 
 // 漏配数据库时须在创建时报错，否则到发送或心跳时才因空指针崩溃；漏配消费组的各个服务会共用一个，各收到一部分消息

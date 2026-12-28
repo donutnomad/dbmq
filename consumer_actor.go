@@ -49,7 +49,6 @@ type ConsumerActor struct {
 	startSeqs       map[types.PartitionInfo]int64 // 消费组登记各分区时的位置，登记随故障切换丢失时据此恢复
 	serverID        string                        // 读取进度时所在的数据库实例，见 progressLost
 	registered      bool                          // 是否已写入过心跳
-	unassignedSince time.Time                     // 从何时起协调器一直没有处理本消费者，见 warnUnassigned
 	epoch           int64                         // 从 1 开始，有投递过的消息作废时递增，见 invalidate
 	validEpoch      map[types.PartitionInfo]int64 // 从哪个 epoch 起投递的消息有效
 	changed         chan struct{}                 // 开始重新均衡或消费位置前进时关闭并重建，见 signalChanged
@@ -380,7 +379,6 @@ func (a *ConsumerActor) handleHeartbeat(ctx context.Context) error {
 	// 检查 generation 变化
 	currentGen := a.generationID
 	dbGen := hb.GenerationID
-	a.warnUnassigned(dbGen)
 
 	if dbGen == currentGen {
 		same := utils.SameElements(hb.AssignedPartitions, a.assignment)
@@ -416,24 +414,6 @@ func (a *ConsumerActor) handleHeartbeat(ctx context.Context) error {
 
 	// 执行重平衡
 	return a.doRebalance(ctx, hb.GenerationID, hb.AssignedPartitions)
-}
-
-// unassignedWarnAfter 协调器这么久没有处理本消费者时记录警告，正常情况下只需几个 RebalanceInterval
-const unassignedWarnAfter = time.Minute
-
-// warnUnassigned 协调器一直没有处理本消费者时提示原因，否则 Poll 只是不断返回 ErrRebalanceInProgress，难以察觉忘了运行 Coordinator
-func (a *ConsumerActor) warnUnassigned(dbGen uint) {
-	now := a.clock.Now()
-	switch {
-	case dbGen != 0:
-		a.unassignedSince = time.Time{}
-	case a.unassignedSince.IsZero():
-		a.unassignedSince = now
-	case now.Sub(a.unassignedSince) >= unassignedWarnAfter:
-		a.logger().Warn("加入消费组后一直没有分配分区，无法消费：请确认有 Coordinator 正在运行，并连接同一个数据库",
-			"consumer-id", a.id, "group-id", a.config.GroupID)
-		a.unassignedSince = now
-	}
 }
 
 // progressLost 数据库是否可能丢失了最近的事务：所在的实例已变化，或进度小于已知写入过的位置。progress 与 serverID 为刚读取的进度。
@@ -510,7 +490,7 @@ func checkPollable(state ConsumerState, groupID string) error {
 	case StateStopping, StateStopped:
 		return context.Canceled
 	default: // Uninitialized/Joining/Rebalancing
-		return &ErrRebalanceInProgress{GroupID: groupID, unsubscribed: state == StateUninitialized}
+		return &ErrRebalanceInProgress{GroupID: groupID}
 	}
 }
 
@@ -557,17 +537,9 @@ func (a *ConsumerActor) deliver(messages []ConsumerMessage, onMessage func([]Con
 		a.deliveryMu.Unlock()
 	}()
 
-	// 期间心跳照常进行，分区不会移交，消费停住却没有任何错误
-	slow := time.AfterFunc(slowCallbackAfter, func() {
-		a.logger().Warn("onMessage 长时间没有返回，在此之前不会收到新消息，分区也不会移交。若在等待数据库，检查 DSN 是否设置了 readTimeout",
-			"group-id", a.config.GroupID, "consumer-id", a.id, "topic", messages[0].Topic, "partition", messages[0].Partition, "count", len(messages), "elapsed", slowCallbackAfter)
-	})
-	defer slow.Stop()
 	onMessage(messages)
 	return true
 }
-
-const slowCallbackAfter = 5 * time.Minute // onMessage 执行多久仍未返回时记录警告
 
 // inDelivery 当前 goroutine 是否正在执行 onMessage
 func (a *ConsumerActor) inDelivery() bool {
@@ -1044,9 +1016,6 @@ func (a *ConsumerActor) handleGetState() GetStateResult {
 
 // handleSubscribe 处理订阅命令
 func (a *ConsumerActor) handleSubscribe(topics []string) SubscribeResult {
-	if removed := lo.Without(a.topics, topics...); len(removed) > 0 {
-		a.logger().Warn("再次订阅替换了之前的列表，这些 Topic 不再消费", "consumer-id", a.id, "removed", removed, "topics", topics)
-	}
 	a.topics = topics
 
 	// 状态转换: Uninitialized -> Joining

@@ -122,9 +122,6 @@ func (t *coordinatorTask) tryRebalance(parentCtx context.Context, groupID string
 	var manualAssignments, newAssignments = map[string][]types.PartitionInfo{}, map[string][]types.PartitionInfo{}
 
 	if len(activeConsumers) > 0 {
-		if missing := missingTopics(activeConsumers, partitionInfos); len(missing) > 0 {
-			log.Warn("[LEADER] 订阅的 Topic 不存在，创建之后才能消费，请确认名称没有写错", "group_id", groupID, "topics", missing)
-		}
 		// 查询手动分配配置
 		manualAssignments, err = t.manualAssignmentRepo.GetMatching(ctx, groupID, getHeartbeatConsumerIDs(activeConsumers))
 		if err != nil {

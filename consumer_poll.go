@@ -63,7 +63,6 @@ func (c *Consumer) PollLoopTimeout(ctx context.Context, fn func(c *Consumer, las
 
 	var lastMessageCount int64 = 0
 	var consecutiveFetchFailures int
-	var unsubscribed int
 	for {
 		select {
 		case <-ctx.Done():
@@ -72,12 +71,7 @@ func (c *Consumer) PollLoopTimeout(ctx context.Context, fn func(c *Consumer, las
 			return context.Canceled
 		case <-timeA.C:
 		}
-		if current := c.actor.getState(ctx); !current.ready() {
-			if current.State == StateUninitialized {
-				if unsubscribed++; unsubscribed == 2 { // 首次检查时可能即将订阅
-					c.logger().Warn("尚未调用 SubscribeTopics，不会收到消息", "group-id", c.config.GroupID, "consumer-id", c.ID())
-				}
-			}
+		if !c.actor.getState(ctx).ready() {
 			c.logger().Debug(fmt.Sprintf("[CONSUMER-%s] PollLoop: not ready", c.config.GroupID))
 			timeA.Reset(1 * time.Second)
 			continue

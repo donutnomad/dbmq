@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"maps"
 	"math/rand/v2"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -274,7 +273,7 @@ func (p *Producer) sendNotifications(partitions []types.PartitionInfo) {
 			for {
 				n := requested.Load()
 				if err := p.redis.Publish(context.Background(), channel, "new_message").Err(); err != nil {
-					p.notifyFailed(channel, err)
+					p.logger().Warn("Redis 通知发送失败，空闲的消费者最多晚 5 秒收到新消息", "channel", channel, "error", err)
 				}
 				time.Sleep(notifyInterval)
 				if requested.CompareAndSwap(n, 0) {
@@ -306,21 +305,6 @@ func (p *Producer) Flush(ctx context.Context) error {
 	}
 }
 
-// notifyFailedLogInterval 通知持续失败时，记录警告的最短间隔
-const notifyFailedLogInterval = 10 * time.Second
-
-// notifyFailedAt 上次记录警告的时间（Unix 纳秒）。各 Producer 共用：使用方可能为每个业务事务新建一个
-var notifyFailedAt atomic.Int64
-
-// notifyFailed 记录通知发送失败。消息已写入，只是送达较晚；Redis 失联期间每次发送都会失败，因此限制频率
-func (p *Producer) notifyFailed(channel string, err error) {
-	now := time.Now().UnixNano()
-	if last := notifyFailedAt.Load(); now-last < int64(notifyFailedLogInterval) || !notifyFailedAt.CompareAndSwap(last, now) {
-		return
-	}
-	p.logger().Warn("Redis 通知发送失败，空闲的消费者最多晚 5 秒收到新消息", "channel", channel, "error", err)
-}
-
 // getTopicMetadata 获取Topic元数据，带内存缓存优化
 // 缓存可以显著减少数据库查询，提高性能
 func (p *Producer) getTopicMetadata(ctx context.Context, topicName string) (*topic.Topic, error) {
@@ -344,10 +328,6 @@ func (p *Producer) getTopicMetadata(ctx context.Context, topicName string) (*top
 	}
 
 	t := topics[0]
-	if !strings.EqualFold(t.Name, topicName) {
-		// 数据库比较名称时还会忽略尾部空格、重音等，而分配分区时只忽略大小写：订阅时也这样写的消费者收不到消息
-		p.logger().Warn("Topic 名称与实际名称不一致，请改正", "topic", topicName, "actual", t.Name)
-	}
 
 	// 缓存查询结果并设置TTL
 	p.topicMetadataCache.Store(topicName, &cachedTopicMetadata{
