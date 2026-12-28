@@ -191,13 +191,6 @@ func migrateToSeq(ctx context.Context, db interfaces.DB, force bool) error {
 	if err != nil {
 		return err
 	}
-	hasDelivery, err := hasColumn(db, legacyProgressTable, "last_delivery") // 由较早版本的迁移工具回滚过的，会留下这一列
-	if err != nil {
-		return err
-	}
-	if !hasDelivery {
-		switchover = append(switchover, "ADD COLUMN `last_delivery` BIGINT NOT NULL DEFAULT 0 COMMENT '进度由哪次投递写入，用于防止同一条消息在业务事务中重复生效；0 表示未知' AFTER `generation_id`")
-	}
 	return alterTable(tx, legacyProgressTable, append(switchover,
 		"CHANGE `last_consumed_message_id` `last_consumed_seq` BIGINT NOT NULL DEFAULT -1 COMMENT '最后成功消费的消息序号(seq)'",
 		"RENAME TO `"+progressTable+"`"))
@@ -279,13 +272,6 @@ func rollbackFromSeq(ctx context.Context, db interfaces.DB, force bool) error {
 			"DROP COLUMN `last_consumed_seq`",
 			"CHANGE `rollback_message_id` `last_consumed_message_id` BIGINT NOT NULL DEFAULT -1",
 			"RENAME TO `" + legacyProgressTable + "`",
-		}
-		hasDelivery, err := hasColumn(db, progressTable, "last_delivery")
-		if err != nil {
-			return err
-		}
-		if hasDelivery {
-			restore = append(restore, "DROP COLUMN `last_delivery`")
 		}
 		if err := alterTable(tx, progressTable, restore); err != nil {
 			return err

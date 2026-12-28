@@ -496,29 +496,18 @@ func (r *mysqlRepo) findMessages(ctx context.Context, serverID string, requests 
 		if count == 0 {
 			return nil
 		}
-		idx, where, checkArgs := connCheck(serverID)
-		stmt := "(SELECT " + idx + " AS idx, m.* FROM (SELECT 1) one LEFT JOIN " + MessagePO{}.TableName() + " m ON FALSE WHERE " + where + ") UNION ALL " +
+		stmt := "(SELECT " + strconv.Itoa(idxServerChanged) + " AS idx, m.* FROM (SELECT 1) one LEFT JOIN " + MessagePO{}.TableName() + " m ON FALSE WHERE " + serverChanged + ") UNION ALL " +
 			strings.Join(selects, " UNION ALL ") + interfaces.NoSelectLimit
-		db := r.db.WithContext(ctx)
-		err := interfaces.RetryBadSession(db, func() error {
-			var rows []row
-			// 必须先检查错误：读取某行时 ctx 到期的话，gorm 会在该行中填入其他查询留下的值，用其中的 idx 取下标会越界
-			if err := db.Raw(stmt, append(checkArgs, args...)...).Scan(&rows).Error; err != nil {
-				return err
-			}
-			for i := range rows {
-				switch rows[i].Idx {
-				case idxServerChanged:
-					return message.ErrServerChanged
-				case idxBadSession:
-					return interfaces.ErrBadSession
-				}
-				found[rows[i].Idx][rows[i].ID] = &rows[i].MessagePO
-			}
-			return nil
-		})
-		if err != nil {
+		var rows []row
+		// 必须先检查错误：读取某行时 ctx 到期的话，gorm 会在该行中填入其他查询留下的值，用其中的 idx 取下标会越界
+		if err := r.db.WithContext(ctx).Raw(stmt, append([]any{serverID}, args...)...).Scan(&rows).Error; err != nil {
 			return err
+		}
+		for i := range rows {
+			if rows[i].Idx == idxServerChanged {
+				return message.ErrServerChanged
+			}
+			found[rows[i].Idx][rows[i].ID] = &rows[i].MessagePO
 		}
 		selects, args, count = nil, nil, 0
 		return nil
@@ -818,15 +807,6 @@ func deleteByIDs(tx *gorm.DB, table string, ids []int64, where string, args ...a
 func (r *mysqlRepo) AssignSeqs(ctx context.Context, limit int) (n int, err error) {
 	r.assignMu.Lock()
 	defer r.assignMu.Unlock()
-	err = interfaces.RetryBadSession(r.db.WithContext(ctx), func() error {
-		assigned, err := r.assignSeqs(ctx, limit)
-		n += assigned
-		return err
-	})
-	return n, err
-}
-
-func (r *mysqlRepo) assignSeqs(ctx context.Context, limit int) (n int, err error) {
 	// 删除 Topic 时可能死锁
 	if !r.purgeLagging {
 		start := time.Now()
@@ -933,16 +913,12 @@ func (r *mysqlRepo) lagCandidates(ctx context.Context, size int) (serverID strin
 		start := time.Now()
 		var counter []struct {
 			ServerID string `gorm:"column:server_id"`
-			Bad      bool   `gorm:"column:bad"`
 		}
-		if err := tx.Raw("SELECT " + interfaces.LockWaitHint(ctx) + "@@server_uuid AS server_id, " + interfaces.BadSession + " AS bad FROM " + SequencePO{}.TableName() + " WHERE `id` = 1 LIMIT 1 FOR UPDATE").Scan(&counter).Error; err != nil {
+		if err := tx.Raw("SELECT " + interfaces.LockWaitHint(ctx) + "@@server_uuid AS server_id FROM " + SequencePO{}.TableName() + " WHERE `id` = 1 LIMIT 1 FOR UPDATE").Scan(&counter).Error; err != nil {
 			return err
 		}
 		if len(counter) == 0 {
 			return errNoSequenceCounter
-		}
-		if counter[0].Bad {
-			return interfaces.ErrBadSession
 		}
 		serverID = counter[0].ServerID
 		roundTrip := time.Since(start)
@@ -982,15 +958,11 @@ func (r *mysqlRepo) assignCommitted(ctx context.Context, serverID string, ids []
 		NextSeq  int64  `gorm:"column:next_seq"`
 		NowUs    int64  `gorm:"column:now_us"`
 		ServerID string `gorm:"column:server_id"`
-		Bad      bool   `gorm:"column:bad"`
 	}
 	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 事务内的查询共用首条查询建立的快照
-		if err := tx.Raw("SELECT `next_seq`, " + nowUs + " AS now_us, @@server_uuid AS server_id, " + interfaces.BadSession + " AS bad FROM " + SequencePO{}.TableName() + " WHERE `id` = 1 LIMIT 1").Scan(&state).Error; err != nil {
+		if err := tx.Raw("SELECT `next_seq`, " + nowUs + " AS now_us, @@server_uuid AS server_id FROM " + SequencePO{}.TableName() + " WHERE `id` = 1 LIMIT 1").Scan(&state).Error; err != nil {
 			return err
-		}
-		if state.Bad {
-			return interfaces.ErrBadSession
 		}
 		if state.ServerID != serverID {
 			return nil // 下次重新查找候选
@@ -1064,16 +1036,12 @@ func pendingBatches(db *gorm.DB, limit int) (batches []BatchPO, counter, now int
 		BatchPO
 		NextSeq *int64 `gorm:"column:next_seq"`
 		NowUs   int64  `gorm:"column:now_us"`
-		Bad     bool   `gorm:"column:bad"`
 	}
 	// 限时 1 秒：长事务期间该查询可能需要数分钟，超时后由 AssignSeqs 换用 assignPurgeLagging
-	err = db.Raw("SELECT /*+ MAX_EXECUTION_TIME(1000) */ `id`, `first_id`, `last_id`, (SELECT `next_seq` FROM "+SequencePO{}.TableName()+" WHERE `id` = 1) AS next_seq, "+nowUs+" AS now_us, "+interfaces.BadSession+" AS bad"+
+	err = db.Raw("SELECT /*+ MAX_EXECUTION_TIME(1000) */ `id`, `first_id`, `last_id`, (SELECT `next_seq` FROM "+SequencePO{}.TableName()+" WHERE `id` = 1) AS next_seq, "+nowUs+" AS now_us"+
 		" FROM "+BatchPO{}.TableName()+" FORCE INDEX (`idx_last_seq`) WHERE `last_seq` IS NULL ORDER BY `id` ASC LIMIT ?", limit).Scan(&rows).Error
 	if err != nil || len(rows) == 0 {
 		return nil, 0, 0, err
-	}
-	if rows[0].Bad { // 会给未提交的批次编号
-		return nil, 0, 0, interfaces.ErrBadSession
 	}
 	if rows[0].NextSeq == nil {
 		return nil, 0, 0, errNoSequenceCounter

@@ -117,14 +117,10 @@ func TestInitDB_NoDDLWhenComplete(t *testing.T) {
 		db := newLegacyDB(t, 10, 5)
 		require.NoError(t, dbmq.NewAdminClient(db).MigrateToSeq(bg, true))
 		assertNoDDL(t, db)
-		require.NoError(t, db.Exec("ALTER TABLE mq_consumer_group_progress DROP COLUMN last_delivery").Error) // 由较早的版本迁移
-		require.NoError(t, dbmq.NewAdminClient(db).MigrateToSeq(bg, true))
-		assertNoDDL(t, db)
 	})
 	t.Run("adds-missing", func(t *testing.T) {
 		db := newDB(t)
 		require.NoError(t, db.Exec("ALTER TABLE mq_consumer_heartbeats DROP COLUMN offline_at, DROP INDEX idx_last_heartbeat").Error)
-		require.NoError(t, db.Exec("ALTER TABLE mq_consumer_group_progress DROP COLUMN last_delivery").Error)
 		require.NoError(t, db.Exec("DROP TABLE mq_manual_partition_assignments").Error)
 		require.NoError(t, dbmq.NewAdminClient(db).InitDB())
 		assert.Equal(t, columns(initialized), columns(db))
@@ -132,7 +128,7 @@ func TestInitDB_NoDDLWhenComplete(t *testing.T) {
 	})
 }
 
-// 服务运行时升级表结构，而有业务事务提交过进度、长时间没有结束：初始化须尽快放弃，否则排在它后面的所有提交都会一直等待
+// 服务运行时升级表结构，而有事务修改过进度、长时间没有结束：初始化须尽快放弃，否则排在它后面的所有提交都会一直等待
 func TestInitDB_BlockedByTransaction(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)

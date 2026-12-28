@@ -10,7 +10,6 @@ import (
 	"github.com/donutnomad/dbmq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // 异步复制下主库故障切换，等价于数据库整体回到稍早的时刻，而消费者进程仍在运行、消费位置停在回退之前。
@@ -75,40 +74,25 @@ func TestFailover_NewMessagesNotSkippedAfterCounterRollback(t *testing.T) {
 // 用直接改小进度来模拟。切换后没有新消息时靠 server_uuid 发现，见 TestConsumerActor_ProgressLost。
 func TestFailover_ProgressLost(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"业务事务", "手动提交", "自动提交"} {
+	for _, mode := range []string{"手动提交", "自动提交"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
 			createTopic(t, db, "t", 1, nil)
 			require.NoError(t, db.Exec("CREATE TABLE biz (id BIGINT PRIMARY KEY)").Error)
 			startCoordinator(t, db)
-			c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g", EnableAutoCommit: mode == "自动提交", AutoCommitInterval: 100 * time.Millisecond}, "t")
+			c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g", EnableAutoCommit: mode == "自动提交", AutoCommitInterval: 100 * time.Millisecond}, "t")
 			waitReady(t, c)
 			p := newProducer(t, db)
-			record := func(db *gorm.DB, ms []dbmq.ConsumerMessage) error {
-				for _, m := range ms {
-					if err := db.Exec("INSERT IGNORE INTO biz VALUES (?)", m.ID).Error; err != nil {
-						return err
-					}
-				}
-				return nil
-			}
 			work := func(want int64) bool {
 				for end := time.Now().Add(10 * time.Second); time.Now().Before(end); {
 					ms, _ := c.Poll(bg, 200*time.Millisecond)
-					switch mode { // 提交失败的稍后会重新投递
-					case "业务事务":
-						_ = db.Transaction(func(tx *gorm.DB) error {
-							if err := record(tx, ms); err != nil {
-								return err
-							}
-							return c.CommitMessages(context.WithValue(bg, txKey{}, tx), ms...)
-						})
-					case "手动提交":
-						require.NoError(t, record(db, ms))
-						_ = c.CommitMessages(bg, ms...)
-					case "自动提交":
-						require.NoError(t, record(db, ms))
+					for _, m := range ms {
+						require.NoError(t, db.Exec("INSERT IGNORE INTO biz VALUES (?)", m.ID).Error)
+					}
+					if mode == "手动提交" {
+						_ = c.CommitMessages(bg, ms...) // 失败的稍后会重新投递
+					} else {
 						c.Acknowledge(ms...)
 						time.Sleep(200 * time.Millisecond)
 					}
@@ -122,11 +106,9 @@ func TestFailover_ProgressLost(t *testing.T) {
 			}
 			send(t, p, "t", 5)
 			require.True(t, work(5))
-			_, _ = c.Poll(bg, 50*time.Millisecond) // 确认在事务中提交的进度
 			replicated := committed(t, db, "g", "t", 0)
 			lost := send(t, p, "t", 5)
 			require.True(t, work(10))
-			_, _ = c.Poll(bg, 50*time.Millisecond)
 			require.Greater(t, committed(t, db, "g", "t", 0), replicated)
 
 			require.NoError(t, db.Exec("DELETE FROM biz WHERE id >= ?", lost[0]).Error)

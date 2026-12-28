@@ -555,7 +555,7 @@ func TestPoll_SpacingBacklogAndSparse(t *testing.T) {
 	}
 }
 
-// 有积压时不得等待间隔：在业务事务中提交而每批处理超过 1 秒时；因单次拉取的总字节数有限，本次没有取到的分区也算。
+// 有积压时不得等待间隔：每批处理超过 1 秒时；因单次拉取的总字节数有限，本次没有取到的分区也算。
 func TestPoll_SpacingReadableBacklog(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct {
@@ -573,7 +573,7 @@ func TestPoll_SpacingReadableBacklog(t *testing.T) {
 				require.NoError(t, err)
 			}
 			waitNumbered(t, db)
-			consumer := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{db}, Redis: rdb, NotificationEnabled: true, GroupID: "g", PollFetchLimit: 1, MinPollInterval: 5 * time.Second}, topic)
+			consumer := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: true, GroupID: "g", PollFetchLimit: 1, MinPollInterval: 5 * time.Second}, topic)
 			waitReady(t, consumer)
 			for received := 0; received < 4; {
 				start := time.Now()
@@ -582,9 +582,7 @@ func TestPoll_SpacingReadableBacklog(t *testing.T) {
 				require.Less(t, time.Since(start), 3*time.Second)
 				received += len(ms)
 				time.Sleep(c.process)
-				require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-					return consumer.CommitMessages(context.WithValue(bg, txKey{}, tx), ms...)
-				}))
+				require.NoError(t, consumer.CommitMessages(bg, ms...))
 			}
 		})
 	}

@@ -378,7 +378,7 @@ func TestSnapshot_HostLostReleased(t *testing.T) {
 		trigger string
 		op      func(ctx context.Context, db *gorm.DB) error
 	}{
-		"编号": {"AS bad FROM mq_message_sequence", func(ctx context.Context, db *gorm.DB) error {
+		"编号": {"FROM mq_message_sequence", func(ctx context.Context, db *gorm.DB) error {
 			_, err := messagerepo.New(interfaces.Plain(db)).AssignSeqs(ctx, 100)
 			return err
 		}},

@@ -3,10 +3,10 @@ package messagerepo
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -117,8 +117,7 @@ type batchRow struct {
 
 // batchRow.Idx 不小于 0 时为 addPartition 的 idx，否则：
 const (
-	idxServerChanged = -1 - iota // 不是指定的实例，见 connCheck
-	idxBadSession                // 见 interfaces.BadSession
+	idxServerChanged = -1 - iota // 见 serverChanged
 	idxCounter                   // last_seq 为已分配的最大序号
 	idxScanned                   // addScan 查到的批次
 	idxPending                   // addPending 查到的批次
@@ -129,22 +128,14 @@ const batchColumns = "`topic`, `partition`, `first_id`, `last_id`, `last_seq`, `
 
 func newBatchQuery(serverID string) *batchQuery {
 	q := &batchQuery{}
-	idx, where, args := connCheck(serverID)
-	q.add("SELECT "+idx+" AS idx, '' AS `topic`, 0 AS `partition`, 0 AS `first_id`, 0 AS `last_id`, 0 AS `last_seq`, 0 AS `size_bytes` FROM DUAL WHERE "+where, args...)
+	q.add("SELECT "+strconv.Itoa(idxServerChanged)+" AS idx, '' AS `topic`, 0 AS `partition`, 0 AS `first_id`, 0 AS `last_id`, 0 AS `last_seq`, 0 AS `size_bytes` FROM DUAL WHERE "+serverChanged, serverID)
 	q.add("SELECT ?, '', 0, 0, 0, `next_seq` - 1, 0 FROM "+SequencePO{}.TableName()+" WHERE `id` = 1", idxCounter)
 	return q
 }
 
-// connCheck 核对语句所在的连接：不能用于拉取时，该分支返回一行，idx 为原因，否则没有结果，因此不增加往返。
-// 每条语句都须核对：连接池中的各条连接可能不同；若读取位置之后才切换，新实例上同一 ID 可能是其他消息。
-// serverID 为空则不核对实例
-func connCheck(serverID string) (idx, where string, args []any) {
-	idx, where = fmt.Sprintf("IF(%s, %d, %d)", interfaces.BadSession, idxBadSession, idxServerChanged), interfaces.BadSession
-	if serverID != "" {
-		where, args = where+" OR @@server_uuid <> ?", []any{serverID}
-	}
-	return idx, where, args
-}
+// serverChanged 语句所在的数据库实例是否不是指定的，参数为空则不核对。该分支平时没有结果，因此不增加往返。
+// 每条语句都须核对：连接池中的各条连接可能不同；若读取位置之后才切换，新实例上同一 ID 可能是其他消息
+const serverChanged = "? NOT IN ('', @@server_uuid)"
 
 func (q *batchQuery) add(query string, args ...any) {
 	q.selects = append(q.selects, "("+query+")")
@@ -178,24 +169,18 @@ func (q *batchQuery) addRecent(s *scanned, idx int, where string, args ...any) {
 
 // run 执行查询，seq 为快照中已分配的最大序号，尚未初始化时为 0
 func (q *batchQuery) run(db *gorm.DB) (rows []batchRow, seq int64, err error) {
-	err = interfaces.RetryBadSession(db, func() error {
-		rows, seq = nil, 0
-		if err := db.Raw(strings.Join(q.selects, " UNION ALL ")+interfaces.NoSelectLimit, q.args...).Scan(&rows).Error; err != nil {
-			return err
+	if err := db.Raw(strings.Join(q.selects, " UNION ALL ")+interfaces.NoSelectLimit, q.args...).Scan(&rows).Error; err != nil {
+		return nil, 0, err
+	}
+	for _, row := range rows {
+		switch row.Idx {
+		case idxServerChanged:
+			return nil, 0, message.ErrServerChanged
+		case idxCounter:
+			seq = *row.LastSeq
 		}
-		for _, row := range rows {
-			switch row.Idx {
-			case idxServerChanged:
-				return message.ErrServerChanged
-			case idxBadSession:
-				return interfaces.ErrBadSession
-			case idxCounter:
-				seq = *row.LastSeq
-			}
-		}
-		return nil
-	})
-	return rows, seq, err
+	}
+	return rows, seq, nil
 }
 
 // group 按分区归类 addScan、addPending 查到的批次。

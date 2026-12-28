@@ -202,8 +202,8 @@ func (rebalanceProgressRepo) CommitOffset(context.Context, string, uint, types.P
 func (rebalanceProgressRepo) BatchCommitOffsets(context.Context, string, uint, map[types.PartitionInfo]int64) error {
 	return nil
 }
-func (rebalanceProgressRepo) Commit(context.Context, string, uint, string, map[types.PartitionInfo]consumerprogress.Offset, bool) (consumerprogress.Skipped, error) {
-	return consumerprogress.Skipped{}, nil
+func (rebalanceProgressRepo) Commit(context.Context, string, uint, string, map[types.PartitionInfo]consumerprogress.Offset) ([]types.PartitionInfo, error) {
+	return nil, nil
 }
 func (rebalanceProgressRepo) BatchCommitOffsetsWithWatermark(context.Context, string, uint, map[types.PartitionInfo]consumerprogress.ProgressWithWatermark) error {
 	return nil

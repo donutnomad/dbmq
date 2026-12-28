@@ -63,7 +63,7 @@ func WithConsumerNotifier(notifier Notifier) ConsumerOption {
 	}
 }
 
-// NewConsumer 创建一个新的消费者实例。连接的是只读实例时返回 ErrReadOnly
+// NewConsumer 创建一个新的消费者实例。连接的是只读实例时返回 ErrReadOnly，会话设置会漏读消息时也返回错误
 // 可选参数 opts 用于自定义配置，如注入自定义的 Repo 实现
 func NewConsumer(config ConsumerConfig, opts ...ConsumerOption) (*Consumer, error) {
 	if config.GroupID == "" { // 漏配的各个服务会共用同一个消费组，各收到一部分消息
@@ -75,6 +75,11 @@ func NewConsumer(config ConsumerConfig, opts ...ConsumerOption) (*Consumer, erro
 	config.DB = interfaces.Plain(config.DB)
 	if err := interfaces.CheckWritable(config.DB); err != nil {
 		return nil, err
+	}
+	if config.DB != nil { // 查询失败时不返回错误：程序可能先于数据库启动
+		if err := interfaces.CheckSession(context.Background(), config.DB); errors.Is(err, interfaces.ErrBadSession) {
+			return nil, err
+		}
 	}
 
 	if lo.IsNil(config.Redis) { // 可能是没有赋值的 *redis.Client 变量
@@ -173,17 +178,12 @@ func (c *Consumer) Acknowledge(messages ...ConsumerMessage) {
 
 // CommitSync 同步提交已由 Acknowledge 确认的消费进度
 // 只拉取而未确认的消息不会提交，会再次投递；没有已确认的消息时直接返回 nil
-// 确认之后，同分区其后的消息又在事务中提交过的，进度随该事务写入：事务回滚后，本方法返回 nil 而没有写入，这些消息会重新投递
-// 有分区的进度被其他事务锁住时，等待最多 5 秒后返回错误，其他分区的进度已写入
-// ctx 用于控制超时，因为提交涉及数据库操作
-//
-// 在事务中应改用 CommitMessages。在事务中调用时，若有确认因分区移走、主库切换等被忽略，返回错误，应回滚该事务
+// ctx 用于控制超时，因为提交涉及数据库操作。须在业务事务提交之后调用，见 CommitMessages
 func (c *Consumer) CommitSync(ctx context.Context) error {
 	return c.actor.CommitSync(ctx)
 }
 
-// CommitMessage 确认并提交单条消息及同分区在它之前的消息，其余同 CommitMessages。
-// 在事务中一起处理多次 Poll 返回的消息时，应改用 CommitMessages 并传入全部消息
+// CommitMessage 确认并提交单条消息及同分区在它之前的消息，其余同 CommitMessages
 func (c *Consumer) CommitMessage(ctx context.Context, msg ConsumerMessage) error {
 	c.logger().Debug(fmt.Sprintf("🔍 [CommitMessage] Topic: %s, Partition: %d, ID: %d, Seq: %d",
 		msg.Topic, msg.Partition, msg.ID, msg.Seq))
@@ -191,33 +191,17 @@ func (c *Consumer) CommitMessage(ctx context.Context, msg ConsumerMessage) error
 }
 
 // CommitMessages 确认并提交一批消息，以及各分区在它们之前的消息，可以包含多次 Poll 返回的。须由收到这些消息的 Consumer 提交。
+//
+// 必须在业务事务提交之后调用。业务可能重复执行，因此须是幂等的，但消息不会丢失。
+// 反过来，在业务事务中调用的话，进度由另一个连接立即提交，此后业务事务若没有提交成功（如进程崩溃、连接断开），消息就永久丢失。
+// ConsumerConfig.DB 按 ctx 返回事务时能够发现，返回错误；普通的 *gorm.DB 无法发现
+//
 // 同一分区的消息应按顺序提交：较晚的提交后，较早的即使处理失败也不会再投递，因此处理失败后不要继续提交同分区其后的消息。
-// 在事务中，较晚的先提交后，较早的若不是同一次 Poll 返回的，或分区在其间移走，提交可能返回错误，而它们不会再投递，即永久丢失。
-// 因此并行处理时应按分区拆分：每个分区的消息只由一个 goroutine 按顺序处理
+// 并行处理时应按分区拆分：每个分区的消息只由一个 goroutine 按顺序处理
 //
 // 分区已在重新均衡中移走时忽略并返回 nil：其消息会由新的持有者再次处理
 // 所在的数据库实例变化（主库切换）或进度回退后的首次提交返回错误：最近的事务可能已丢失，尚未写入进度的消息会重新投递；
 // 在重新投递之前再次提交这些消息，则忽略并返回 nil
-//
-// 其他情况下，返回 nil 表示这批消息的进度已写入。此前由 Acknowledge 确认的通常会一并写入，但不保证，需要时调用 CommitSync
-//
-// ctx 用于控制超时。ConsumerConfig.DB 按 ctx 返回事务时，进度随该事务提交；事务回滚后，消息会重新投递。
-// 普通的 *gorm.DB 不会如此：即使在 db.Transaction 的回调中调用，进度也由另一个连接立即提交，此后业务事务若没有提交成功
-// （如进程崩溃、连接断开），这些消息不会再投递，即永久丢失。写法见示例；否则应在业务事务提交之后再调用，此时业务可能重复执行，但不会丢失
-//
-// 事务结束之前，这些分区不再投递任何消息，因此不要在事务中等待 Poll 凑满一定数量的消息。
-// 在事务中，上述忽略的情况，其中有消息已由其他投递处理的（重新均衡，或处理过慢而重新投递），以及同一次 Poll 返回的同分区较早的一批提交后没有生效的（如事务已回滚），
-// 都返回错误，应回滚该事务，否则业务会重复执行或遗漏。数据库只能核对传入的消息，因此应传入该事务处理的全部消息，而不只是最后一条。
-// 要跳过一直处理失败的消息，须单独成功提交它的进度，否则其后的消息不能提交。
-// 事务中的业务语句报错时，也应回滚该事务，不能忽略后继续提交：死锁等错误已使 MySQL 回滚整个事务，其后的语句各自立即生效，
-// 于是业务丢失，进度却已提交
-// 尚未调用本方法、业务语句就报错的（如死锁），回滚后可以重试整个事务；本方法返回错误的，
-// 不要重试同一批，应继续 Poll：同一次 Poll 返回的、这批消息所在分区的消息不能再提交，其中尚未处理的会立即重新投递；
-// 只有其后的消息已提交、因而不会再投递的，仍可以提交
-// 事务的 COMMIT 报错时（如连接断开）同样应继续 Poll：它可能已生效，只是没有收到应答。此时原样重试同一批，本方法会返回错误，
-// 而同一次 Poll 返回的其余消息仍可以提交；但拆成几批、与其他消息合并，或其后的消息已提交时，无法识别，业务会重复执行
-// 在事务中应使用本方法或 CommitMessage，不要用 Acknowledge 加 CommitSync：
-// 自动提交模式下，消息确认后不会再次投递；手动提交模式下，无论调用 CommitSync 之前还是之后回滚，其后的一批仍能提交成功，回滚的消息会被越过
 func (c *Consumer) CommitMessages(ctx context.Context, messages ...ConsumerMessage) error {
 	for _, msg := range messages {
 		if msg.Seq <= 0 {

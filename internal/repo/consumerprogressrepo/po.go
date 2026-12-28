@@ -19,7 +19,6 @@ type ProgressPO struct {
 	SubscriptionRegisteredAt   time.Time `gorm:"type:timestamp(3);column:subscription_registered_at;not null;default:CURRENT_TIMESTAMP(3);"` // 消费组首次订阅此分区的时间
 	SubscriptionStartWatermark int64     `gorm:"column:subscription_start_watermark"`                                                        // 订阅时topic的最新消息序号(seq)，用于区分消费策略(从头开始/从最新开始)
 	GenerationID               uint      `gorm:"type:int unsigned;column:generation_id;not null;"`                                           // 最后更新此记录时的代际ID，用于并发控制
-	LastDelivery               int64     `gorm:"column:last_delivery;not null;default:0"`                                                    // 进度由哪次投递写入，见 consumerprogress.Offset；0 表示未知
 	Metadata                   string    `gorm:"type:varchar(255);column:metadata;default:''"`                                               // 可选的元数据信息
 	UpdatedAt                  time.Time `gorm:"type:timestamp(3);column:updated_at;not null;default:CURRENT_TIMESTAMP(3);onUpdate:CURRENT_TIMESTAMP(3)"`
 }

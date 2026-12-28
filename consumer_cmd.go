@@ -2,8 +2,6 @@ package dbmq
 
 import (
 	"context"
-	"database/sql"
-	"time"
 
 	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
 	"github.com/donutnomad/dbmq/internal/types"
@@ -46,27 +44,14 @@ type PollSnapshotResult struct {
 	Assignment   []types.PartitionInfo
 	Offsets      map[types.PartitionInfo]int64
 
-	// 在使用方的事务中提交、尚不知该事务是否回滚的位置，及最近一次提交的时间
-	Unconfirmed   map[types.PartitionInfo]unconfirmed
-	UnconfirmedAt time.Time
-
-	Written    map[types.PartitionInfo]int64 // 见 ConsumerActor.writtenSeqs
 	Epoch      int64                         // 见 ConsumerActor.epoch
 	ValidEpoch map[types.PartitionInfo]int64 // 见 ConsumerActor.validEpoch
 	ServerID   string                        // 见 ConsumerActor.serverID
-
-	// 由 ConsumerActor.pollSnapshot 填入
-	Redeliver map[types.PartitionInfo]bool // 可以重新投递未提交消息的分区
-	InTx      map[types.PartitionInfo]bool // 有未提交的消息，且其中有的所在的事务尚未结束，见 unconfirmed.open
 }
-type PollSnapshotCmd struct {
-	BaseCmd[PollSnapshotResult]
-	Committed []*consumerprogress.Progress // 从数据库读到的进度，先据此推进消费位置，可为空
-	Epoch     int64                        // 读取时的 ConsumerActor.epoch，之后已作废的分区不能再推进
-}
+type PollSnapshotCmd struct{ BaseCmd[PollSnapshotResult] }
 
-func NewPollSnapshotCmd(ctx context.Context, committed []*consumerprogress.Progress, epoch int64) PollSnapshotCmd {
-	return PollSnapshotCmd{BaseCmd: NewBaseCmd[PollSnapshotResult](ctx), Committed: committed, Epoch: epoch}
+func NewPollSnapshotCmd(ctx context.Context) PollSnapshotCmd {
+	return PollSnapshotCmd{BaseCmd: NewBaseCmd[PollSnapshotResult](ctx)}
 }
 
 type RebalanceCmd struct {
@@ -121,7 +106,7 @@ type acked map[ackedKey]int64
 
 type ackedKey struct {
 	types.PartitionInfo
-	*delivery // 手工构造的消息为 nil
+	epoch int64 // 见 ConsumerMessage.epoch
 }
 
 // ackedOf 忽略没有 Seq 的消息
@@ -129,54 +114,25 @@ func ackedOf(messages []ConsumerMessage) acked {
 	a := make(acked)
 	for _, m := range messages {
 		if m.Seq > 0 {
-			k := ackedKey{m.PartitionInfo(), m.delivery}
+			k := ackedKey{m.PartitionInfo(), m.epoch}
 			a[k] = max(m.Seq, a[k])
 		}
 	}
 	return a
 }
 
-// firstsOf 返回其中每次投递最小的 seq
-func firstsOf(messages []ConsumerMessage) acked {
-	a := make(acked)
-	for _, m := range messages {
-		k := ackedKey{m.PartitionInfo(), m.delivery}
-		if first, ok := a[k]; !ok || m.Seq < first {
-			a[k] = m.Seq
-		}
-	}
-	return a
-}
-
-func ackedPositions(positions map[types.PartitionInfo]position) acked {
-	a := make(acked)
-	for p, pos := range positions {
-		for _, d := range pos.deliveries() {
-			a[ackedKey{p, d}] = pos.seq
-		}
-	}
-	return a
-}
-
 // PrepareCommitCmd 取出需要写入数据库的位置。写入在调用者 goroutine 中进行，见 ConsumerActor.commit
-type PrepareCommitCmd struct {
-	BaseCmd[PendingCommit]
-	InTx    bool    // 是否在使用方的事务中提交
-	Tx      *sql.Tx // 使用方的事务，无法得知时为 nil
-	Offsets acked   // 要提交的位置；为 nil 时提交此前确认的全部位置
-}
+type PrepareCommitCmd struct{ BaseCmd[PendingCommit] }
 
 type PendingCommit struct {
-	Rejected     error // 在事务中时，不能提交的原因；不在事务中时忽略，此时其余字段为空
 	GenerationID uint
-	ServerID     string                           // 见 ConsumerActor.serverID
-	Offsets      map[types.PartitionInfo]position // 需要写入的位置；不在事务中时，还包括此前确认而未写入的
-	Wanted       map[types.PartitionInfo]position // 不在事务中时，要提交的位置中尚未写入的
-	Epoch        int64                            // 见 ConsumerActor.epoch
+	ServerID     string // 见 ConsumerActor.serverID
+	Offsets      map[types.PartitionInfo]consumerprogress.Offset
+	Epoch        int64 // 见 ConsumerActor.epoch
 }
 
-func NewPrepareCommitCmd(ctx context.Context, inTx bool, offsets acked) PrepareCommitCmd {
-	return PrepareCommitCmd{BaseCmd: NewBaseCmd[PendingCommit](ctx), InTx: inTx, Offsets: offsets}
+func NewPrepareCommitCmd(ctx context.Context) PrepareCommitCmd {
+	return PrepareCommitCmd{BaseCmd: NewBaseCmd[PendingCommit](ctx)}
 }
 
 // CommittedCmd 登记已写入数据库的位置
@@ -189,29 +145,24 @@ func NewCommittedCmd(ctx context.Context, c PendingCommit) CommittedCmd {
 	return CommittedCmd{BaseCmd: NewBaseCmd[struct{}](ctx), PendingCommit: c}
 }
 
-// CommitFailedCmd 处理没有写入的提交，见 ConsumerActor.handleCommitFailed
-type CommitFailedCmd struct {
+// ReloadCmd 见 ConsumerActor.reload
+type ReloadCmd struct {
 	BaseCmd[error]
-	PendingCommit
-	Rejected acked                         // 在使用方的事务中提交时被拒绝的位置，见 ConsumerActor.reject
-	Repeated map[types.PartitionInfo]int64 // 其中重试已生效的，见 ConsumerActor.exceptRepeated
-	Undone   bool                          // 此前的提交已随事务回滚，见 consumerprogress.Offset.Floor
-	Lost     bool                          // 进度可能已丢失，见 consumerprogress.ErrLost
-	Stale    bool                          // 有分区已有新代际的进度，即已移走而本实例尚未得知
+	GenerationID uint
+	Epoch        int64
 }
 
-func NewCommitFailedCmd(ctx context.Context, c PendingCommit, rejected acked) CommitFailedCmd {
-	return CommitFailedCmd{BaseCmd: NewBaseCmd[error](ctx), PendingCommit: c, Rejected: rejected}
+func NewReloadCmd(ctx context.Context, generationID uint, epoch int64) ReloadCmd {
+	return ReloadCmd{BaseCmd: NewBaseCmd[error](ctx), GenerationID: generationID, Epoch: epoch}
 }
 
 type UpdateOffsetsCmd struct {
 	BaseCmd[struct{}]
-	Offsets      acked
-	Acknowledged bool // 由 Acknowledge 确认，而不是 CommitMessages
+	Offsets acked
 }
 
-func NewUpdateOffsetsCmd(ctx context.Context, offsets acked, acknowledged bool) UpdateOffsetsCmd {
-	return UpdateOffsetsCmd{BaseCmd: NewBaseCmd[struct{}](ctx), Offsets: offsets, Acknowledged: acknowledged}
+func NewUpdateOffsetsCmd(ctx context.Context, offsets acked) UpdateOffsetsCmd {
+	return UpdateOffsetsCmd{BaseCmd: NewBaseCmd[struct{}](ctx), Offsets: offsets}
 }
 
 // ========== 命令发送 ==========

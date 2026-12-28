@@ -123,10 +123,7 @@ func (s ConsumeStrategy) String() string {
 // 包含数据库连接、Redis连接、消费组设置和性能参数
 type ConsumerConfig struct {
 	// DB 数据库连接，用于消息拉取和偏移量提交。DSN 须设置 parseTime=true，否则消费者一直不会就绪。
-	// 要使进度随业务事务一起提交，它的 WithContext 须返回 ctx 中的事务，见 Consumer.CommitMessages 及其示例；普通的 *gorm.DB 不会加入使用方的事务。
-	// 在业务事务中提交进度时，连接池的上限须大于同时进行的业务事务数：全部连接都被事务占用时，
-	// 事务等待消费者处理提交，消费者的心跳又在等待空闲连接，每次最长停顿 HeartbeatOperationTimeout。
-	// 还应在 DSN 中设置 readTimeout（须长于最慢的语句）：事务的 COMMIT 不受 ctx 限制，数据库主机挂起时会一直等待，
+	// 应在 DSN 中设置 readTimeout（须长于最慢的语句）：处理消息的业务事务 COMMIT 不受 ctx 限制，数据库主机挂起时会一直等待，
 	// 而心跳照常进行，分区不会移交，消费随之停住。同样应设置 wait_timeout（如 60，须长于业务事务中两条语句的间隔）：
 	// 连接在事务中途静默断开时，数据库会把该事务及其行锁保留到 wait_timeout（默认 8 小时），重新投递的消息若写入相同的行，就一直等待锁而失败。
 	// 连接池还应设置 SetConnMaxIdleTime（如 30 秒，须短于 wait_timeout）：切换主库或防火墙丢弃会话后，池中的旧连接可能全部没有应答，
@@ -204,15 +201,14 @@ type ConsumerMessage struct {
 	// 因此不要在库外按 ID 去重，否则可能误跳过新消息，应使用业务自己的主键
 	ID int64
 	// Seq 消费序号，决定消费顺序和提交位置；手工构造消息用于确认时必须填写。
-	// 应尽量用 Poll 返回的消息确认：重新构造的（如经 JSON 传给其他进程再传回）无法得知属于哪次投递，
-	// 消息已由其他投递处理过、或故障切换后才迟到的提交不会被识别，可能使业务重复执行，或越过需要重新投递的消息
+	// 应尽量用 Poll 返回的消息确认：重新构造的（如经 JSON 传给其他进程再传回）无法得知是否在主库故障切换之前投递，确认后可能越过需要重新投递的消息
 	Seq       int64
 	Key       string            // 消息Key
 	Value     []byte            // 消息内容
 	Headers   map[string]string // 消息头
 	Timestamp time.Time         // 消息时间戳
 
-	delivery *delivery // 手工构造的消息为 nil
+	epoch int64 // 投递时的 ConsumerActor.epoch，手工构造的消息为 0
 }
 
 func (c ConsumerMessage) PartitionInfo() types.PartitionInfo {

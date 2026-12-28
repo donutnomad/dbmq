@@ -9,6 +9,25 @@ import (
 	"weak"
 )
 
+// ErrBadSession 会话设置会使消费者与编号器漏读消息：READ UNCOMMITTED 下会先读到较大的 seq；sql_select_limit 会截断查询结果而不报错
+var ErrBadSession = errors.New("dbmq: database connections use transaction isolation READ-UNCOMMITTED or sql_select_limit, which would lose messages: " +
+	"use READ-COMMITTED or REPEATABLE-READ, and add sql_select_limit=18446744073709551615 to the DSN if it is set globally")
+
+// CheckSession 在启动时检查一次会话设置，返回 ErrBadSession 或查询的错误。运行中不再检查，不能用 SET SESSION 修改共用连接池的连接
+func CheckSession(ctx context.Context, db DB) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var bad bool
+	err := db.WithContext(ctx).Raw("SELECT @@transaction_isolation = 'READ-UNCOMMITTED' OR @@sql_select_limit < 18446744073709551615" + NoSelectLimit).Scan(&bad).Error
+	if err == nil && bad {
+		err = ErrBadSession
+	}
+	return err
+}
+
+// NoSelectLimit 加在语句末尾，使会话的 sql_select_limit 对它不起作用
+const NoSelectLimit = " LIMIT 18446744073709551615"
+
 // ErrReadOnly 连接的是只读实例
 var ErrReadOnly = errors.New("dbmq: the database is read-only: connect to the primary, not to a replica or a read/write splitting endpoint")
 

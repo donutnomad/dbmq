@@ -83,7 +83,6 @@ CREATE TABLE `mq_consumer_group_progress` (
     `subscription_registered_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '消费组首次订阅此分区的时间',
     `subscription_start_watermark` BIGINT NULL COMMENT '订阅时topic的最新消息seq，用于区分消费策略',
     `generation_id` INT UNSIGNED NOT NULL COMMENT '最后更新此记录时的代际ID，用于并发控制',
-    `last_delivery` BIGINT NOT NULL DEFAULT 0 COMMENT '进度由哪次投递写入，用于防止同一条消息在业务事务中重复生效；0 表示未知',
     `metadata` VARCHAR(255) DEFAULT '' COMMENT '可选的元数据信息',
     `updated_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3) COMMENT '最后更新时间',
     PRIMARY KEY (`group_id`, `topic`, `partition`),

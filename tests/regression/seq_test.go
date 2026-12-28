@@ -1207,7 +1207,7 @@ func TestMigration_Guards(t *testing.T) {
 		admin := dbmq.NewAdminClient(db)
 		// 模拟停在改名之前，期间又写入了消息，残留的批次与计数器已过期
 		require.NoError(t, admin.MigrateToSeq(bg, false))
-		require.NoError(t, db.Exec("ALTER TABLE mq_consumer_group_progress CHANGE last_consumed_seq last_consumed_message_id BIGINT NOT NULL, DROP COLUMN last_delivery, RENAME TO mq_consumer_group_consumption_progress").Error)
+		require.NoError(t, db.Exec("ALTER TABLE mq_consumer_group_progress CHANGE last_consumed_seq last_consumed_message_id BIGINT NOT NULL, RENAME TO mq_consumer_group_consumption_progress").Error)
 		for range 5 {
 			require.NoError(t, db.Exec("INSERT INTO mq_messages (topic, `partition`, message_key, headers, payload) VALUES ('t', 0, '', '{}', '{}')").Error)
 		}
@@ -1215,13 +1215,6 @@ func TestMigration_Guards(t *testing.T) {
 		send(t, newProducer(t, db), "t", 1)
 		assignAll(t, db)
 		assertContinues(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, seqsOf(t, db, "t", 0))
-	})
-
-	t.Run("由较早版本的工具回滚过", func(t *testing.T) {
-		db := newLegacyDB(t, 5, 5)
-		require.NoError(t, db.Exec("ALTER TABLE mq_consumer_group_consumption_progress ADD COLUMN last_delivery BIGINT NOT NULL DEFAULT 0 AFTER generation_id").Error)
-		require.NoError(t, dbmq.NewAdminClient(db).MigrateToSeq(bg, false))
-		assertNoDDL(t, db)
 	})
 
 	t.Run("消息已清理时不回退", func(t *testing.T) {

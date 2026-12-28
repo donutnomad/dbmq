@@ -295,7 +295,7 @@ func TestPoll_CustomWaiterShortContext(t *testing.T) {
 	t.Error("一直收不到消息")
 }
 
-// 把“拉取、处理、提交”整个放在一个事务中，Poll 也收到带事务的 ctx：等待期间到达的消息仍须及时返回。
+// 传给 Poll 的 ctx 中带有事务时，仍须看到之后到达的消息，而不是事务的快照。
 func TestPoll_InUserTransaction(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -307,13 +307,13 @@ func TestPoll_InUserTransaction(t *testing.T) {
 	for range 3 {
 		time.AfterFunc(500*time.Millisecond, func() { send(t, p, "t", 1) })
 		start := time.Now()
-		require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-			ctx := context.WithValue(bg, txKey{}, tx)
-			ms, err := c.Poll(ctx, 12*time.Second)
-			require.NoError(t, err)
-			require.Len(t, ms, 1)
-			return c.CommitMessages(ctx, ms...)
+		var ms []dbmq.ConsumerMessage
+		require.NoError(t, db.Transaction(func(tx *gorm.DB) (err error) {
+			ms, err = c.Poll(context.WithValue(bg, txKey{}, tx), 12*time.Second)
+			return err
 		}))
+		require.Len(t, ms, 1)
+		require.NoError(t, c.CommitMessages(bg, ms...))
 		assert.Less(t, time.Since(start), 8*time.Second)
 	}
 	// 取消仍须生效
@@ -468,58 +468,18 @@ func TestPollLoop_InFlightNotRedelivered(t *testing.T) {
 	assert.Equal(t, 30, times, "重新投递了正在处理的消息")
 }
 
-// 分区已移走而原持有者尚未得知时，在事务之外的提交会被忽略。此后不得一直重新投递同一批，直到下一次心跳。
-func TestCommit_RevokedNotRedelivered(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 2, nil)
-	startCoordinator(t, db)
-	c, err := dbmq.NewConsumer(dbmq.ConsumerConfig{DB: db, GroupID: "g", HeartbeatInterval: 3 * time.Second})
-	require.NoError(t, err)
-	t.Cleanup(c.Close)
-	c.SubscribeTopics("t")
-	waitReady(t, c)
+func lastBeat(t *testing.T, db *gorm.DB, c *dbmq.Consumer) (at time.Time) {
+	t.Helper()
+	require.NoError(t, db.Raw("SELECT last_heartbeat FROM mq_consumer_heartbeats WHERE consumer_id = ?", c.ID()).Scan(&at).Error)
+	return at
+}
 
-	ctx, cancel := context.WithCancel(bg)
-	var wg sync.WaitGroup
-	defer wg.Wait()
-	defer cancel()
-	times := make(map[int64]int)
-	run := func(c *dbmq.Consumer, timeout time.Duration, count bool) {
-		wg.Go(func() {
-			for ctx.Err() == nil {
-				ms, err := c.Poll(ctx, timeout)
-				if err != nil || len(ms) == 0 {
-					time.Sleep(5 * time.Millisecond)
-					continue
-				}
-				for _, m := range ms {
-					if count {
-						times[m.ID]++
-					}
-				}
-				_ = c.CommitMessages(ctx, ms...)
-			}
-		})
+// waitAssigned 等待 c 分到 n 个分区，且 c 已得知。与 waitOwned 不同，不会拉取消息
+func waitAssigned(t *testing.T, db *gorm.DB, c *dbmq.Consumer, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(assignment(t, db, "g", c.ID())) == n }, readyTimeout, 20*time.Millisecond)
+	for range 2 { // 先写入心跳再读取分配，因此等到再下一次心跳
+		first := lastBeat(t, db, c)
+		require.Eventually(t, func() bool { return lastBeat(t, db, c) != first }, 15*time.Second, 10*time.Millisecond)
 	}
-	run(c, 0, true)
-	p := newProducer(t, db)
-	wg.Go(func() {
-		for ctx.Err() == nil {
-			_, _ = p.SendBatch(ctx, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")}, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
-			time.Sleep(20 * time.Millisecond)
-		}
-	})
-	joined := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g"}, "t")
-	run(joined, time.Second, false)
-	waitReady(t, joined)
-	time.Sleep(3500 * time.Millisecond) // 超过原持有者的心跳间隔
-	cancel()
-	wg.Wait()
-	require.NotEmpty(t, times)
-	most := 0
-	for _, n := range times {
-		most = max(most, n)
-	}
-	require.LessOrEqual(t, most, 3, "同一条消息的投递次数")
 }

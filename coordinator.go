@@ -100,7 +100,7 @@ func NewCoordinator(config CoordinatorConfig) *Coordinator {
 	config.validate()
 
 	repos := newRepos(config.DB)
-	manager := leader.NewManager(newLeaderStore(config.DB, config.LockTable), leaderLockName, instanceAddr(config.NodeAddr), []leader.LeaderTask{
+	manager := leader.NewManager(leader.NewMysqlLockStore(config.DB, config.LockTable), leaderLockName, instanceAddr(config.NodeAddr), []leader.LeaderTask{
 		newCoordinatorTask(&config, repos),
 		newCleanerTask(&config, repos),
 	})
@@ -127,7 +127,7 @@ func (c *Coordinator) Start() {
 	if c.waiting != nil || c.running {
 		return
 	}
-	err := interfaces.ConfirmWritable(c.config.DB)
+	err := c.checkDB()
 	if err == nil {
 		c.start()
 		return
@@ -135,9 +135,9 @@ func (c *Coordinator) Start() {
 	stop := make(chan struct{})
 	c.waiting = stop
 	go func() {
-		for logged := error(nil); err != nil; err = interfaces.ConfirmWritable(c.config.DB) {
+		for logged := error(nil); err != nil; err = c.checkDB() {
 			if logged == nil || errors.Is(err, interfaces.ErrReadOnly) != errors.Is(logged, interfaces.ErrReadOnly) {
-				logger.GetLogger().Error("协调器尚未工作：无法确认连接的是可写的主库，将持续重试", "component", "coordinator", "error", err)
+				logger.GetLogger().Error("协调器尚未工作：无法确认数据库是可写的主库且会话设置正确，将持续重试", "component", "coordinator", "error", err)
 				logged = err
 			}
 			select {
@@ -153,6 +153,13 @@ func (c *Coordinator) Start() {
 			c.start()
 		}
 	}()
+}
+
+func (c *Coordinator) checkDB() error {
+	if err := interfaces.ConfirmWritable(c.config.DB); err != nil {
+		return err
+	}
+	return interfaces.CheckSession(context.Background(), c.config.DB)
 }
 
 func (c *Coordinator) start() {

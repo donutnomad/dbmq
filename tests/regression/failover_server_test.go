@@ -105,16 +105,6 @@ func (l ledger) record(db *gorm.DB, ms ...dbmq.ConsumerMessage) error {
 	return nil
 }
 
-// inTx 在同一个事务中处理并提交进度
-func (l ledger) inTx(db *gorm.DB, c *dbmq.Consumer, ms ...dbmq.ConsumerMessage) error {
-	return db.Transaction(func(tx *gorm.DB) error {
-		if err := l.record(tx, ms...); err != nil {
-			return err
-		}
-		return c.CommitMessages(context.WithValue(bg, txKey{}, tx), ms...)
-	})
-}
-
 // waitAll 反复调用 work，直到 want 条消息都有处理结果
 func (l ledger) waitAll(want int64, work func()) {
 	l.t.Helper()
@@ -132,14 +122,14 @@ func (l ledger) waitAll(want int64, work func()) {
 // 异步复制的故障切换丢失了处理结果，而进度本就尚未写入，因此没有回退：同样须重新投递，不能让此前投递或确认的位置越过它们。
 func TestFailover_ResultsLostBeforeCommit(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"自动提交", "手动提交", "确认后提交", "业务事务"} {
+	for _, mode := range []string{"自动提交", "手动提交", "确认后提交"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
 			createTopic(t, db, "t", 1, nil)
 			biz, p := newLedger(t, db), newPrimary(t, db)
 			startCoordinator(t, db)
-			c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{p.db}, GroupID: "g", EnableAutoCommit: mode == "自动提交", AutoCommitInterval: time.Minute}, "t")
+			c := startConsumer(t, dbmq.ConsumerConfig{DB: p.db, GroupID: "g", EnableAutoCommit: mode == "自动提交", AutoCommitInterval: time.Minute}, "t")
 			waitReady(t, c)
 			producer := newProducer(t, db)
 			send(t, producer, "t", 5)
@@ -151,8 +141,6 @@ func TestFailover_ResultsLostBeforeCommit(t *testing.T) {
 				c.Acknowledge(ms...)
 			case "手动提交":
 				require.NoError(t, biz.record(db, ms...))
-			case "业务事务": // 尚未经 Poll 确认该事务是否提交
-				require.NoError(t, biz.inTx(p.db, c, ms[:3]...))
 			}
 
 			require.NoError(t, db.Exec("DELETE FROM biz").Error)
@@ -164,16 +152,12 @@ func TestFailover_ResultsLostBeforeCommit(t *testing.T) {
 				_ = c.CommitMessages(bg, ms...)
 			case "确认后提交":
 				_ = c.CommitSync(bg)
-			case "业务事务":
-				require.Error(t, biz.inTx(p.db, c, ms[3:]...))
 			}
 			require.Equal(t, start, committed(t, db, "g", "t", 0))
 			send(t, producer, "t", 1)
 			biz.waitAll(6, func() {
 				ms, _ := c.Poll(bg, 200*time.Millisecond)
 				switch mode {
-				case "业务事务":
-					_ = biz.inTx(p.db, c, ms...)
 				case "自动提交":
 					require.NoError(t, biz.record(db, ms...))
 					c.Acknowledge(ms...)
@@ -184,44 +168,6 @@ func TestFailover_ResultsLostBeforeCommit(t *testing.T) {
 			})
 		})
 	}
-}
-
-// 在业务事务中提交时，进度没有写入就必须报错，否则业务随事务提交，而消息还会投递，业务重复执行。
-func TestFailover_CommitInTxRejected(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 2, nil)
-	biz, p := newLedger(t, db), newPrimary(t, db)
-	startCoordinator(t, db)
-	c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{p.db}, GroupID: "g"}, "t")
-	waitReady(t, c)
-	send(t, newProducer(t, db), "t", 10)
-	ms := pollBatch(t, c, 10)
-	split := func(ms []dbmq.ConsumerMessage) (parts [2][]dbmq.ConsumerMessage) {
-		for _, m := range ms {
-			parts[m.Partition] = append(parts[m.Partition], m)
-		}
-		require.NotEmpty(t, parts[0])
-		require.NotEmpty(t, parts[1])
-		return parts
-	}
-	before := split(ms)
-	p.failover()
-	// 第一次由提交发现，之后已重新投递，旧的一批不得再提交
-	for range 3 {
-		require.Error(t, biz.inTx(p.db, c, before[0]...))
-		require.Error(t, biz.inTx(p.db, c, before[1]...))
-	}
-	again := split(pollBatch(t, c, 10))
-	require.Error(t, biz.inTx(p.db, c, append(before[0][:1:1], again[1]...)...), "混有旧的消息")
-	require.NoError(t, biz.inTx(p.db, c, again[0]...))
-	require.Error(t, biz.inTx(p.db, c, again[1]...), "已随上一批作废，将重新投递")
-	require.NoError(t, biz.inTx(p.db, c, pollBatch(t, c, len(again[1]))...))
-	biz.waitAll(10, func() {})
-	var times int64
-	require.NoError(t, db.Raw("SELECT SUM(times) FROM biz").Scan(&times).Error)
-	assert.EqualValues(t, 10, times, "业务重复执行")
-	assert.Empty(t, poll(t, c))
 }
 
 // 消费组刚登记进度就发生切换，整行进度丢失：从登记时的位置重新投递。
@@ -267,75 +213,6 @@ func TestFailover_ProgressRowLost(t *testing.T) {
 			})
 		}
 	}
-}
-
-// 分区已在重新均衡中移走时，在业务事务中提交必须报错：消息会由新的持有者处理，业务不得随事务提交。
-func TestCommit_InUserTransactionRevoked(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 2, nil)
-	biz := newLedger(t, db)
-	startCoordinator(t, db)
-	cfg := dbmq.ConsumerConfig{DB: dbOrTx{db}, GroupID: "g"}
-	c1 := startConsumer(t, cfg, "t")
-	waitReady(t, c1)
-	send(t, newProducer(t, db), "t", 10)
-	ms := pollBatch(t, c1, 10)
-
-	// 新的持有者已提交，而本实例尚未得知重新均衡
-	start := committed(t, db, "g", "t", 0)
-	require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress SET generation_id = generation_id + 1, last_consumed_seq = ?, last_delivery = 1", ms[0].Seq).Error)
-	require.Error(t, biz.inTx(db, c1, ms...))
-	require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress SET generation_id = generation_id - 1, last_consumed_seq = ?, last_delivery = 0", start).Error)
-	ms = pollBatch(t, c1, 10)
-
-	c2 := startConsumer(t, cfg, "t")
-	waitReady(t, c2)
-	waitOwned(t, c1, 1)
-	kept := partitionsOf(poll(t, c1))
-	for _, m := range ms {
-		err := biz.inTx(db, c1, m)
-		if !kept[m.Partition] {
-			require.Error(t, err)
-			require.NoError(t, c1.CommitMessage(bg, m), "不在事务中时忽略")
-		} else {
-			require.NoError(t, err)
-		}
-	}
-	biz.waitAll(10, func() {
-		for _, c := range []*dbmq.Consumer{c1, c2} {
-			if ms, _ := c.Poll(bg, pollWait); len(ms) > 0 {
-				require.NoError(t, biz.inTx(db, c, ms...))
-			}
-		}
-	})
-	var times int64
-	require.NoError(t, db.Raw("SELECT SUM(times) FROM biz").Scan(&times).Error)
-	assert.EqualValues(t, 10, times, "业务重复执行")
-}
-
-// 业务事务已提交，随后切换主库，没有丢失事务：Poll 发现后须先重新读取进度，不得按原来的位置再投递一次已处理的消息
-func TestFailover_CommittedNotRedelivered(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 1, nil)
-	biz, p := newLedger(t, db), newPrimary(t, db)
-	startCoordinator(t, db)
-	c := startConsumer(t, dbmq.ConsumerConfig{DB: dbOrTx{p.db}, GroupID: "g"}, "t")
-	waitReady(t, c)
-	producer := newProducer(t, db)
-	for range 5 { // 可能恰由心跳先发现，因此重复几次
-		send(t, producer, "t", 5)
-		ms := pollBatch(t, c, 5)
-		require.NoError(t, biz.inTx(p.db, c, ms...))
-		p.failover()
-		for range 2 {
-			again, err := c.Poll(bg, 0)
-			require.NoError(t, err)
-			require.Empty(t, again)
-		}
-	}
-	(&handover{t: t, db: db, biz: biz}).finish(25, c)
 }
 
 // 已提交的进度与处理结果随故障切换丢失，此时已有新消息：切换后的首次 Poll 就须从数据库中的进度开始投递，
