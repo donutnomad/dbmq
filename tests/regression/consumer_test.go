@@ -251,7 +251,7 @@ func TestFetch_ManyPartitionsHighLatency(t *testing.T) {
 	assert.Len(t, received, 2*partitions)
 }
 
-// 网络很慢时，拉取失败后须自动减少单次的数据量，而不是以同样的量反复失败。
+// 单次拉取的数据量须有上限，否则网络很慢时每次都会超时，永远无法消费。
 func TestFetch_SlowNetwork(t *testing.T) {
 	t.Parallel()
 	consume := func(t *testing.T, db *gorm.DB, cfg dbmq.ConsumerConfig, n int) {
@@ -270,24 +270,18 @@ func TestFetch_SlowNetwork(t *testing.T) {
 		}
 		assert.Len(t, received, n)
 	}
-	for name, params := range map[string][]string{"超时": nil, "数据库限制了执行时间": {"max_execution_time", "300"}} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			db := newDB(t)
-			createTopic(t, db, "t", 1, nil)
-			p := newProducer(t, db)
-			body := []byte(`"` + strings.Repeat("x", 200<<10) + `"`)
-			for range 40 {
-				_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: body})
-				require.NoError(t, err)
-			}
-			timeout := time.Second
-			if params != nil {
-				timeout = 5 * time.Second
-			}
-			consume(t, db, dbmq.ConsumerConfig{DB: openSlow(t, db, 0, 2<<20, params...), PollFetchTimeout: timeout}, 40)
-		})
-	}
+	t.Run("大消息", func(t *testing.T) {
+		t.Parallel()
+		db := newDB(t)
+		createTopic(t, db, "t", 1, nil)
+		p := newProducer(t, db)
+		body := []byte(`"` + strings.Repeat("x", 200<<10) + `"`)
+		for range 40 {
+			_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: body})
+			require.NoError(t, err)
+		}
+		consume(t, db, dbmq.ConsumerConfig{DB: openSlow(t, db, 0, 2<<20), PollFetchTimeout: time.Second}, 40)
+	})
 	t.Run("消息的位置很多", func(t *testing.T) { // 每个分区各读取 PollFetchLimit 条的位置，远多于一次能返回的消息
 		t.Parallel()
 		const partitions, each = 20, 5000

@@ -736,7 +736,7 @@ func TestPoll_NoSpinWithoutNotification(t *testing.T) {
 	}
 }
 
-// 重新投递的一批受单次 8MB 上限所限，比原来的少。Poll 等待期间提交了它们，其余的早已等满 timeout，应立即重新投递
+// 重新投递的一批受单次 1MB 上限所限，比原来的少。Poll 等待期间提交了它们，其余的早已等满 timeout，应立即重新投递
 func TestPoll_OverdueTail(t *testing.T) {
 	t.Parallel()
 	const timeout = 4 * time.Second
@@ -747,7 +747,7 @@ func TestPoll_OverdueTail(t *testing.T) {
 	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g"}, "t0", "t1")
 	waitReady(t, c)
 	p := newProducer(t, db)
-	body := []byte(`"` + strings.Repeat("x", 1<<20) + `"`)
+	body := []byte(`"` + strings.Repeat("x", 1<<17) + `"`)
 	for _, topic := range []string{"t0", "t1"} { // 先后各投递一次，都没有提交
 		for range 7 {
 			_, err := p.Send(bg, dbmq.ProducerMessage{Topic: topic, Value: body})

@@ -5,7 +5,6 @@ package regression
 import (
 	"context"
 	"math"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -235,54 +234,6 @@ func TestFetch_Unread(t *testing.T) {
 	n, got = unread(1, 2, 3)
 	assert.Zero(t, n)
 	assert.Equal(t, []bool{false, false, false}, got)
-}
-
-// 拉取失败后会减少单次的数据量。数据库恢复后须很快回到原来的数据量，只有少数分区有积压时也不例外
-func TestFetch_RecoversAfterFailures(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	repo := messagerepo.New(db)
-	createTopic(t, db, "t", 50, nil)
-	_, err := newProducer(t, db).SendBatch(bg, lo.Times(500, func(int) dbmq.ProducerMessage { return dbmq.ProducerMessage{Topic: "t", Key: "k", Value: []byte("1")} })...)
-	require.NoError(t, err)
-	assignAll(t, db)
-	requests := lo.Times(50, func(i int) message.FetchRequest {
-		return message.FetchRequest{Topic: "t", Partition: uint(i), Limit: 500}
-	})
-	fetch := func(ctx context.Context) int {
-		got, _, err := repo.FetchBatch(ctx, "", requests)
-		require.Equal(t, ctx.Err() != nil, err != nil, err)
-		return len(got)
-	}
-	require.Equal(t, 500, fetch(bg))
-	for range 30 {
-		ctx, cancel := context.WithTimeout(bg, time.Nanosecond)
-		fetch(ctx)
-		cancel()
-	}
-	require.Positive(t, fetch(bg), "至少拉取一条")
-	calls := 1
-	for ; calls < 40 && fetch(bg) < 500; calls++ {
-	}
-	assert.Less(t, calls, 25)
-
-	// 网络延迟高时，耗时取决于往返次数，减少条数并不会更快，也须恢复
-	const limit, timeout = 5, 1200 * time.Millisecond // 一次拉取约 400 毫秒
-	repo = messagerepo.New(openSlow(t, db, 50*time.Millisecond, 100<<20))
-	partition := uint(slices.IndexFunc(requests, func(r message.FetchRequest) bool { return len(seqsOf(t, db, "t", r.Partition)) > 0 }))
-	fetchOne := func(timeout time.Duration) int {
-		ctx, cancel := context.WithTimeout(bg, timeout)
-		defer cancel()
-		got, _ := fetchFrom(ctx, repo, "t", partition, 0, limit)
-		return len(got)
-	}
-	require.Equal(t, limit, fetchOne(time.Minute))
-	for range 30 {
-		require.Zero(t, fetchOne(time.Nanosecond))
-	}
-	for calls = 1; calls < 50 && fetchOne(timeout) < limit; calls++ {
-	}
-	assert.Less(t, calls, 50)
 }
 
 // 一轮清理可能持续很久，期间上线的消费组尚未消费的消息，到期后不得被这一轮清理。

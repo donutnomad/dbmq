@@ -49,10 +49,6 @@ type mysqlRepo struct {
 	nextPurgeLook time.Time
 	lagPage       int
 
-	fetchBytes    atomic.Int64 // 当前一次拉取的消息体总字节数上限，见 maxFetchBytes
-	fetchShare    atomic.Int64 // 当前每个分区只读取 Limit 的 shareUnit/fetchShare，见 maxFetchBytes
-	fetchFailures atomic.Int64 // 连续失败的次数
-
 	cleanupMu     sync.Mutex
 	cleanupHead   map[types.PartitionInfo]int64 // 连续删除时上一批的末尾，见 DeleteExpired
 	cleanupResume map[types.PartitionInfo]int64 // 清理扫描的续扫位置，见 DeleteExpired
@@ -66,8 +62,6 @@ func New(db interfaces.DB) message.Repo {
 		lagPage:      lagPageSize,
 	}
 	r.idIncrement.Store(1)
-	r.fetchBytes.Store(maxFetchBytes)
-	r.fetchShare.Store(shareUnit)
 	return r
 }
 
@@ -262,51 +256,18 @@ func topicsUnchanged(messages []*message.Message) string {
 
 type messageRef struct{ id, seq, size int64 }
 
-// 一次拉取的消息体总字节数上限。没有上限的话，积压大消息时每次都在 PollFetchTimeout 内传输不完，会永远无法消费。
-// 网络或磁盘更慢时，连续失败后减半，成功后逐步恢复（见 nextFetchBytes）；至少拉取一条，因此总能前进。
-// 只失败一次的不减：多为网络抖动，或消息到达时调用者的 ctx 即将到期，与数据量无关。期限不比往返时间长很多时，这样的失败较多，
-// 每次都减半的话来不及恢复，会一直只拉取几条。
-//
-// 分区多而 Limit 大时，仅读取消息的位置就可能传输不完，因此每个分区读取的条数同样如此（减半即 fetchShare 加倍）。
-// 不能只在耗时远小于期限时恢复：网络延迟高时，耗时取决于往返次数，与条数无关。
-// 平时不能按字节数上限把条数平分给各分区：只有少数分区有积压时，每次拉取的会很少
+// 一次拉取的数据量上限。没有上限的话，积压大消息，或者分区多而 Limit 大时，每次都在 PollFetchTimeout 内传输不完，会永远无法消费
 const (
-	maxFetchBytes = 8 << 20
-	minFetchBytes = 1 << 10
-	maxFetchShare = 1 << 20
-	shareUnit     = 16  // fetchShare 的单位，等于它时不减少条数
-	rowOverhead   = 256 // 每条消息除消息体外的估计字节数。不计入的话，空消息体不受上限约束
+	maxFetchBytes = 1 << 20 // 消息的总字节数，超出时至少拉取一条
+	maxFetchRefs  = 20_000  // 读取多少条消息的位置，平分给各分区
+	rowOverhead   = 256     // 每条消息除消息体外的估计字节数。不计入的话，空消息体不受上限约束
 )
 
 func (r *mysqlRepo) FetchBatch(ctx context.Context, serverID string, requests []message.FetchRequest) (ret []*message.Message, unread map[types.PartitionInfo]bool, err error) {
-	limit, share, start := r.fetchBytes.Load(), r.fetchShare.Load(), time.Now()
-	budget, capped := limit, false
-	// 每个分区已减到一条就不再减，否则数据库停机较久后，要成功很多次才开始恢复
-	maxShare := int64(shareUnit)
-	for _, req := range requests {
-		maxShare = max(maxShare, int64(min(req.Limit, maxFetchShare))*shareUnit)
-	}
-	defer func() {
-		switch {
-		case err == nil:
-			r.fetchFailures.Store(0)
-			if budget <= limit/2 { // 实际拉取的数据量远小于上限时，不能说明上限可以提高
-				r.fetchBytes.Store(nextFetchBytes(ctx, limit, start))
-			}
-			if capped {
-				r.fetchShare.Store(max(nextFetchShare(ctx, share, start), shareUnit))
-			}
-		case !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, message.ErrServerChanged) && r.fetchFailures.Add(1) > 1:
-			// 不只是 ctx 到期：max_execution_time、代理等也可能中断传输较慢的查询。因其他原因失败时减半也无妨，很快就会恢复
-			r.fetchBytes.Store(max(limit/2, minFetchBytes))
-			r.fetchShare.Store(min(share*2, maxShare))
-		}
-	}()
-	if share > shareUnit {
-		requests = slices.Clone(requests)
-		for i := range requests {
-			requests[i].Limit = max(int(float64(requests[i].Limit)*shareUnit/float64(share)), 1)
-		}
+	budget := int64(maxFetchBytes)
+	requests = slices.Clone(requests)
+	for i := range requests {
+		requests[i].Limit = min(requests[i].Limit, max(maxFetchRefs/len(requests), 1))
 	}
 	unread = make(map[types.PartitionInfo]bool)
 	for len(requests) > 0 {
@@ -319,7 +280,6 @@ func (r *mysqlRepo) FetchBatch(ctx context.Context, serverID string, requests []
 			if more[i] = len(refs) > requests[i].Limit; more[i] {
 				pages[i] = refs[:requests[i].Limit]
 			}
-			capped = capped || share > shareUnit && more[i]
 		}
 		taken := takeWithin(pages, budget)
 		for i, req := range requests {
@@ -420,29 +380,6 @@ func refsAfter(batches []BatchPO, req message.FetchRequest) []messageRef {
 		}
 	}
 	return refs
-}
-
-// nextFetchBytes 返回以 limit 为上限拉取成功后的新上限。
-// 耗时远小于期限时加倍，否则缓慢提高：慢速网络下提高过快会频繁超时，白白重传
-func nextFetchBytes(ctx context.Context, limit int64, start time.Time) int64 {
-	if fast(ctx, start) {
-		return min(limit*2, maxFetchBytes)
-	}
-	return min(limit+limit/16, maxFetchBytes)
-}
-
-// nextFetchShare 与 nextFetchBytes 相同，只是 fetchShare 越小，拉取的越多
-func nextFetchShare(ctx context.Context, share int64, start time.Time) int64 {
-	if fast(ctx, start) {
-		return share / 2
-	}
-	return share - share/shareUnit
-}
-
-// fast 从 start 至今的耗时是否远小于 ctx 的期限
-func fast(ctx context.Context, start time.Time) bool {
-	deadline, ok := ctx.Deadline()
-	return !ok || time.Since(start) < deadline.Sub(start)/4
 }
 
 // takeWithin 返回各分区本次拉取的消息数，使总字节数大致不超过 budget；budget 大于 0 时至少拉取一条。
