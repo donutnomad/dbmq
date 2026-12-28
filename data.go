@@ -134,8 +134,9 @@ type ConsumerConfig struct {
 	PollFetchLimit            int             // 每次Poll操作从单个分区最多拉取的消息数，一次拉取的总字节数另有上限（见 message.Repo.FetchBatch）
 	PollFetchTimeout          time.Duration   // Poll操作中数据库查询的超时时间，默认5秒；须足以传输最大的单条消息
 	ConsumeStrategy           ConsumeStrategy // 消费策略，决定消费者首次注册时从哪里开始消费
-	// 没有积压时，两次投递的最小间隔，默认 50ms，负数表示不限制。每次投递都需要数条查询，消费组较多而每秒只有几十条消息时，
-	// 它决定了数据库的负载。消息持续到达时，延迟最多增加这么多；两条消息的间隔比它长时没有影响。
+	// 没有积压时，两次投递的最小间隔，默认 200ms，负数表示不限制。每次投递都需要数条查询，消费组较多而每秒只有几十条消息时，
+	// 它决定了数据库的负载：30 个消费组、每秒 50 条消息时，50ms、200ms、500ms 分别占用约 97%、47%、32% 的单个 CPU 核。
+	// 消息持续到达时，延迟最多增加这么多；两条消息的间隔比它长时没有影响。
 	// 不超过 Poll 的 timeout：需要更长的间隔时，timeout 也须相应加长
 	MinPollInterval time.Duration
 
@@ -146,7 +147,7 @@ type ConsumerConfig struct {
 
 func (c ConsumerConfig) GetMinPollInterval() time.Duration {
 	if c.MinPollInterval == 0 {
-		return 50 * time.Millisecond
+		return 200 * time.Millisecond
 	}
 	return c.MinPollInterval
 }
