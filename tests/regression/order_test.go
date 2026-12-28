@@ -102,7 +102,7 @@ func TestSequencer_PurgeLagKeepsOrder(t *testing.T) {
 
 			next, received, disorder := map[string]int{}, 0, 0
 			for after := int64(0); ; {
-				ms, err := messagerepo.New(db).Fetch(bg, "t", 0, after, 1000)
+				ms, err := fetchFrom(bg, messagerepo.New(db), "t", 0, after, 1000)
 				require.NoError(t, err)
 				if len(ms) == 0 {
 					break
@@ -152,7 +152,7 @@ func TestProducer_ContextExpiredInUserTransaction(t *testing.T) {
 	}))
 	assert.EqualValues(t, 2, messagesIn(t, db, "t", 0))
 	assignAll(t, db)
-	ms, err := messagerepo.New(db).Fetch(bg, "t", 0, 0, 10)
+	ms, err := fetchFrom(bg, messagerepo.New(db), "t", 0, 0, 10)
 	require.NoError(t, err)
 	require.Len(t, ms, 2)
 	assert.Equal(t, []string{"1", "3"}, []string{string(ms[0].Body), string(ms[1].Body)})
@@ -411,7 +411,7 @@ func TestAdmin_FillPartitionsDeletedGroup(t *testing.T) {
 			defer closeDB(db)
 			progress := consumerprogressrepo.New(db)
 			for _, g := range []string{"a", "b", "c"} {
-				require.NoError(t, progress.CommitOffset(bg, g, 1, types.PartitionInfo{Topic: "t"}, 5))
+				require.NoError(t, commitAt(bg, progress, g, 1, types.PartitionInfo{Topic: "t"}, 5))
 			}
 			// 查询消费组列表之后、写入 b、c 之前，b 已被删除，c 正在删除
 			deleting := db.Begin()
@@ -442,7 +442,7 @@ func TestAdmin_DeleteTopicsKeepsCommitsUnblocked(t *testing.T) {
 	progress := consumerprogressrepo.New(db)
 	for _, topic := range []string{"other", "deleted"} {
 		createTopic(t, db, topic, 1, nil)
-		require.NoError(t, progress.CommitOffset(bg, "g", 1, types.PartitionInfo{Topic: topic}, 5))
+		require.NoError(t, commitAt(bg, progress, "g", 1, types.PartitionInfo{Topic: topic}, 5))
 	}
 	commits := 0
 	log := &sqlHook{Interface: logger.Default.LogMode(logger.Silent), fn: func(sql string, _ time.Duration) {
@@ -450,7 +450,7 @@ func TestAdmin_DeleteTopicsKeepsCommitsUnblocked(t *testing.T) {
 			commits++
 			ctx, cancel := context.WithTimeout(bg, 2*time.Second)
 			defer cancel()
-			assert.NoError(t, progress.CommitOffset(ctx, "g", 1, types.PartitionInfo{Topic: "other"}, 6))
+			assert.NoError(t, commitAt(ctx, progress, "g", 1, types.PartitionInfo{Topic: "other"}, 6))
 		}
 	}}
 	require.NoError(t, dbmq.NewAdminClient(db.Session(&gorm.Session{Logger: log})).DeleteTopics(bg, []string{"deleted"}))
@@ -464,15 +464,15 @@ func TestAdmin_CreateTopicInUserTransaction(t *testing.T) {
 	db := newDB(t)
 	progress := consumerprogressrepo.New(db)
 	for _, topic := range []string{"other", "recreated"} {
-		require.NoError(t, progress.CommitOffset(bg, "g", 1, types.PartitionInfo{Topic: topic}, 5))
+		require.NoError(t, commitAt(bg, progress, "g", 1, types.PartitionInfo{Topic: topic}, 5))
 	}
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
 		for _, topic := range []string{"new", "Recreated"} {
 			createTopic(t, tx, topic, 2, nil)
 			ctx, cancel := context.WithTimeout(bg, 2*time.Second)
 			defer cancel()
-			assert.NoError(t, progress.CommitOffset(ctx, "g", 1, types.PartitionInfo{Topic: "other"}, 6), "创建 "+topic)
-			assert.NoError(t, progress.CommitOffset(ctx, "g2", 1, types.PartitionInfo{Topic: "other"}, 6), "创建 "+topic)
+			assert.NoError(t, commitAt(ctx, progress, "g", 1, types.PartitionInfo{Topic: "other"}, 6), "创建 "+topic)
+			assert.NoError(t, commitAt(ctx, progress, "g2", 1, types.PartitionInfo{Topic: "other"}, 6), "创建 "+topic)
 		}
 		return nil
 	}))

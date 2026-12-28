@@ -188,7 +188,7 @@ func TestConsumerActor_Poll_RedisHungShortCtx(t *testing.T) {
 			defer actor.Stop()
 			partitions := []types.PartitionInfo{{Topic: "test-topic", Partition: 0}, {Topic: "test-topic", Partition: 1}}
 			mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 2, AssignedPartitions: partitions})
-			cmd := NewRebalanceCmd(context.Background(), 2, partitions)
+			cmd := NewHeartbeatCmd(context.Background())
 			result, err := sendCmd(actor, cmd, cmd.ResultChan())
 			require.NoError(t, errors.Join(err, result))
 			n := &hungNotifier{FakeNotifier: NewFakeNotifier(), hang: make(chan struct{})}

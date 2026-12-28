@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -113,10 +112,6 @@ func (m *mockHeartbeatRepo) FindActive(ctx context.Context, groupID string, time
 	return nil, nil
 }
 
-func (m *mockHeartbeatRepo) FindAll(ctx context.Context, groupID string, timeout time.Duration) ([]*heartbeat.Heartbeat, error) {
-	return nil, nil
-}
-
 func (m *mockHeartbeatRepo) DeleteExpired(ctx context.Context, _ string, age time.Duration, limit int) (int64, error) {
 	return 0, nil
 }
@@ -190,17 +185,6 @@ func (m *mockProgressRepo) GetCommittedOffsets(ctx context.Context, groupID stri
 	return m.committedOffsets, m.serverID, m.getCommittedErr
 }
 
-func (m *mockProgressRepo) CommitOffset(ctx context.Context, groupID string, generationID uint, partition types.PartitionInfo, lastConsumedSeq int64) error {
-	return nil
-}
-
-func (m *mockProgressRepo) BatchCommitOffsets(ctx context.Context, groupID string, generationID uint, consumedIDs map[types.PartitionInfo]int64) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.batchCommitCalls = append(m.batchCommitCalls, batchCommitCall{groupID: groupID, generationID: generationID, consumedIds: maps.Clone(consumedIDs)})
-	return m.batchCommitErr
-}
-
 func (m *mockProgressRepo) Commit(ctx context.Context, groupID string, generationID uint, serverID string, offsets map[types.PartitionInfo]consumerprogress.Offset) ([]types.PartitionInfo, error) {
 	m.mu.Lock()
 	lost := serverID != m.serverID
@@ -213,17 +197,17 @@ func (m *mockProgressRepo) Commit(ctx context.Context, groupID string, generatio
 			return nil, err
 		}
 	}
-	return nil, m.BatchCommitOffsets(ctx, groupID, generationID, lo.MapValues(offsets, func(o consumerprogress.Offset, _ types.PartitionInfo) int64 { return o.Seq }))
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	seqs := lo.MapValues(offsets, func(o consumerprogress.Offset, _ types.PartitionInfo) int64 { return o.Seq })
+	m.batchCommitCalls = append(m.batchCommitCalls, batchCommitCall{groupID: groupID, generationID: generationID, consumedIds: seqs})
+	return nil, m.batchCommitErr
 }
 
 func (m *mockProgressRepo) BatchCommitOffsetsWithWatermark(ctx context.Context, groupID string, generationID uint, progressWithWatermarks map[types.PartitionInfo]consumerprogress.ProgressWithWatermark) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.batchCommitWaterErr
-}
-
-func (m *mockProgressRepo) CommitWithSubscriptionRegistration(ctx context.Context, groupID string, generationID uint, partition types.PartitionInfo, lastConsumedSeq, subscriptionStartWatermark int64) error {
-	return nil
 }
 
 func (m *mockProgressRepo) GetLowWatermarks(ctx context.Context, _ []*topic.Topic) (map[types.PartitionInfo]int64, string, error) {
@@ -278,10 +262,6 @@ func (m *mockMessageRepo) CreateBatch(ctx context.Context, messages []*message.M
 	return nil
 }
 
-func (m *mockMessageRepo) Fetch(ctx context.Context, topic string, partition uint, afterSeq int64, limit int) ([]*message.Message, error) {
-	return nil, nil
-}
-
 func (m *mockMessageRepo) FetchBatch(ctx context.Context, _ string, _ []types.PartitionInfo, requests []message.FetchRequest) ([]*message.Message, map[types.PartitionInfo]bool, error) {
 	m.mu.Lock()
 	m.fetchBatchCalls = append(m.fetchBatchCalls, fetchBatchCall{requests: requests})
@@ -299,10 +279,6 @@ func (m *mockMessageRepo) FetchBatch(ctx context.Context, _ string, _ []types.Pa
 		return messages, unread, err
 	}
 	return fetchedMessages, nil, fetchMessagesErr
-}
-
-func (m *mockMessageRepo) GetLatestSeq(ctx context.Context, topic string, partition uint) (int64, error) {
-	return 0, nil
 }
 
 func (m *mockMessageRepo) getFetchBatchCalls() []fetchBatchCall {
@@ -781,7 +757,7 @@ func TestConsumerActor_Poll_NotReady(t *testing.T) {
 		defer actor.Stop()
 
 		// Manually set state to Rebalancing for testing
-		actor.stateMachine.forceSetState(StateRebalancing)
+		actor.stateMachine.state = StateRebalancing
 
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		defer cancel()
@@ -831,7 +807,7 @@ func TestConsumerActor_Poll_Ready(t *testing.T) {
 		defer actor.Stop()
 
 		// Manually set up Ready state with assignment
-		actor.stateMachine.forceSetState(StateReady)
+		actor.stateMachine.state = StateReady
 
 		actor.assignment = []types.PartitionInfo{
 			{Topic: "test-topic", Partition: 0},
@@ -888,7 +864,7 @@ func TestConsumerActor_Close(t *testing.T) {
 		actor.Start()
 
 		// Manually set up Ready state with some offsets to commit
-		actor.stateMachine.forceSetState(StateReady)
+		actor.stateMachine.state = StateReady
 
 		actor.offsetsToCommit = map[types.PartitionInfo]int64{
 			{Topic: "test-topic", Partition: 0}: 100,
@@ -1150,11 +1126,6 @@ func TestConsumerActor_ProgressLost(t *testing.T) {
 		result, err := sendCmd(actor, cmd, cmd.ResultChan())
 		require.NoError(t, errors.Join(result, err))
 	}
-	rebalance := func(partitions ...types.PartitionInfo) {
-		cmd := NewRebalanceCmd(context.Background(), 5, partitions)
-		result, err := sendCmd(actor, cmd, cmd.ResultChan())
-		require.NoError(t, errors.Join(result, err))
-	}
 	snapshot := func() PollSnapshotResult {
 		cmd := NewPollSnapshotCmd(context.Background())
 		snap, err := sendCmd(actor, cmd, cmd.ResultChan())
@@ -1196,11 +1167,13 @@ func TestConsumerActor_ProgressLost(t *testing.T) {
 	// 同一实例上进度变小，如崩溃后丢失了最近的事务
 	epoch := snapshot().Epoch
 	server("c", 5, 50)
-	rebalance(p)
+	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 6, AssignedPartitions: []types.PartitionInfo{p}, ServerID: "c"})
+	beat()
 	require.Equal(t, epoch+1, snapshot().Epoch)
 
 	// 没有分区时不核对，但之后分到分区时须能发现
-	rebalance()
+	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 5, ServerID: "c"})
+	beat()
 	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 5, ServerID: "d"})
 	before = reads()
 	beat()
@@ -1221,7 +1194,8 @@ func TestConsumerActor_Poll_CustomWaiterNoSpin(t *testing.T) {
 	defer actor.Stop()
 	actor.SubscribeTopics("t")
 	rebalance := func(generation uint) {
-		cmd := NewRebalanceCmd(context.Background(), generation, []types.PartitionInfo{{Topic: "t"}})
+		mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: generation, AssignedPartitions: []types.PartitionInfo{{Topic: "t"}}})
+		cmd := NewHeartbeatCmd(context.Background())
 		_, _ = sendCmd(actor, cmd, cmd.ResultChan())
 	}
 	poll := func(timeout time.Duration) error {
@@ -1370,7 +1344,7 @@ func TestConsumerActor_IsReady(t *testing.T) {
 		defer actor.Stop()
 
 		// Manually set state to Ready without assignments
-		actor.stateMachine.forceSetState(StateReady)
+		actor.stateMachine.state = StateReady
 
 		assert.False(t, actor.IsReady())
 	})
@@ -1387,7 +1361,7 @@ func TestConsumerActor_IsReady(t *testing.T) {
 		defer actor.Stop()
 
 		// Manually set state to Ready with assignments
-		actor.stateMachine.forceSetState(StateReady)
+		actor.stateMachine.state = StateReady
 
 		actor.assignment = []types.PartitionInfo{
 			{Topic: "test-topic", Partition: 0},
@@ -1864,7 +1838,7 @@ func TestConsumerActor_Poll_RebalanceDuringWait(t *testing.T) {
 		GenerationID:       2,
 		AssignedPartitions: []types.PartitionInfo{{Topic: "test-topic", Partition: 0}},
 	})
-	cmd := NewRebalanceCmd(context.Background(), 2, []types.PartitionInfo{{Topic: "test-topic", Partition: 0}})
+	cmd := NewHeartbeatCmd(context.Background())
 	_, err := sendCmd(actor, cmd, cmd.ResultChan())
 	require.NoError(t, err)
 
@@ -1908,7 +1882,7 @@ func TestConsumerActor_WaitForNotification_AllWaitersWakeOnRebalance(t *testing.
 		GenerationID:       2,
 		AssignedPartitions: []types.PartitionInfo{{Topic: "test-topic", Partition: 0}},
 	})
-	cmd := NewRebalanceCmd(context.Background(), 2, []types.PartitionInfo{{Topic: "test-topic", Partition: 0}})
+	cmd := NewHeartbeatCmd(context.Background())
 	_, err := sendCmd(actor, cmd, cmd.ResultChan())
 	require.NoError(t, err)
 
@@ -1958,7 +1932,7 @@ func TestConsumerActor_Poll_SerializesConcurrentCalls(t *testing.T) {
 		GenerationID:       2,
 		AssignedPartitions: []types.PartitionInfo{{Topic: "test-topic", Partition: 0}},
 	})
-	cmd := NewRebalanceCmd(context.Background(), 2, []types.PartitionInfo{{Topic: "test-topic", Partition: 0}})
+	cmd := NewHeartbeatCmd(context.Background())
 	_, err = sendCmd(actor, cmd, cmd.ResultChan())
 	require.NoError(t, err)
 
@@ -2266,7 +2240,7 @@ func TestConsumer_PollLoop_RebalanceFetchesWithoutLongWait(t *testing.T) {
 		GenerationID:       2,
 		AssignedPartitions: []types.PartitionInfo{{Topic: "test-topic", Partition: 0}},
 	})
-	cmd := NewRebalanceCmd(context.Background(), 2, []types.PartitionInfo{{Topic: "test-topic", Partition: 0}})
+	cmd := NewHeartbeatCmd(context.Background())
 	_, err := sendCmd(actor, cmd, cmd.ResultChan())
 	require.NoError(t, err)
 
@@ -2729,7 +2703,7 @@ func TestConsumerActor_Poll_SameGenAssignmentChange_UsesNewAssignment(t *testing
 		GenerationID:       1,
 		AssignedPartitions: []types.PartitionInfo{p1},
 	})
-	cmd := NewRebalanceCmd(context.Background(), 1, []types.PartitionInfo{p1})
+	cmd := NewHeartbeatCmd(context.Background())
 	_, err := sendCmd(actor, cmd, cmd.ResultChan())
 	require.NoError(t, err)
 
@@ -3065,7 +3039,7 @@ func TestConsumerActor_AutoCommit_AcknowledgeAndRebalance(t *testing.T) {
 	require.Equal(t, int64(42), snap.Offsets[p0], "已确认的消息不应再次投递")
 
 	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 2, AssignedPartitions: []types.PartitionInfo{p1}})
-	cmd := NewRebalanceCmd(context.Background(), 2, []types.PartitionInfo{p1})
+	cmd := NewHeartbeatCmd(context.Background())
 	result, err := sendCmd(actor, cmd, cmd.ResultChan())
 	require.NoError(t, err)
 	require.NoError(t, result)

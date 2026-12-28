@@ -78,7 +78,7 @@ func TestConsumerStateMachine_ValidTransitions(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			sm := newConsumerStateMachine()
 			// Set initial state by forcing it (for testing purposes)
-			sm.forceSetState(tt.from)
+			sm.state = tt.from
 
 			err := sm.Transition(tt.to)
 			if tt.ok {
@@ -149,43 +149,6 @@ func TestConsumerStateMachine_IsAny(t *testing.T) {
 	require.NoError(t, sm.Transition(StateJoining))
 	assert.True(t, sm.IsAny(StateJoining, StateReady))
 	assert.False(t, sm.IsAny(StateUninitialized, StateReady))
-}
-
-func TestConsumerStateMachine_HelperMethods(t *testing.T) {
-	sm := newConsumerStateMachine()
-
-	// Initial state
-	assert.False(t, sm.IsReady())
-	assert.False(t, sm.IsRebalancing())
-	assert.False(t, sm.IsStopped())
-	assert.False(t, sm.CanPoll())
-
-	// After joining
-	require.NoError(t, sm.Transition(StateJoining))
-	assert.False(t, sm.IsReady())
-	assert.False(t, sm.CanPoll())
-
-	// After ready
-	require.NoError(t, sm.Transition(StateReady))
-	assert.True(t, sm.IsReady())
-	assert.True(t, sm.CanPoll())
-	assert.True(t, sm.CanConsume())
-
-	// During rebalancing
-	require.NoError(t, sm.Transition(StateRebalancing))
-	assert.False(t, sm.IsReady())
-	assert.True(t, sm.IsRebalancing())
-	assert.False(t, sm.CanPoll())
-	assert.True(t, sm.CanConsume()) // Can still consume during rebalancing
-
-	// After stopping
-	require.NoError(t, sm.Transition(StateStopping))
-	assert.False(t, sm.CanPoll())
-	assert.False(t, sm.CanConsume())
-
-	// After stopped
-	require.NoError(t, sm.Transition(StateStopped))
-	assert.True(t, sm.IsStopped())
 }
 
 func TestConsumerStateMachine_MustTransition(t *testing.T) {

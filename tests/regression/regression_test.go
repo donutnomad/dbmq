@@ -481,7 +481,7 @@ func TestQuery_LagIsPerGroup(t *testing.T) {
 	for group, offset := range map[string]int64{"caught-up": seqs[9], "lagging": seqs[1]} {
 		_, err := groups.IncrementGenerationID(bg, group)
 		require.NoError(t, err)
-		require.NoError(t, progress.CommitWithSubscriptionRegistration(bg, group, 1, types.PartitionInfo{Topic: "t"}, offset, 1))
+		require.NoError(t, registerAt(bg, progress, group, 1, types.PartitionInfo{Topic: "t"}, offset, 1))
 	}
 	q := query.NewConsumerQuery(db)
 	metrics, err := q.GetConsumerGroupsByTopic(bg, "t")
@@ -494,13 +494,10 @@ func TestQuery_LagIsPerGroup(t *testing.T) {
 	assert.Equal(t, want, got)
 
 	// 其他返回 lag 的查询应一致
-	all, err := q.GetAllConsumerGroupsMetrics(bg)
-	require.NoError(t, err)
 	summary, err := q.GetAllConsumerGroupsSummary(bg)
 	require.NoError(t, err)
-	require.Len(t, all, 2)
 	require.Len(t, summary, 2)
-	for _, m := range append(all, summary...) {
+	for _, m := range summary {
 		assert.Equal(t, want[m.GroupID], m.Lag, m.GroupID)
 	}
 	for group, lag := range want {
@@ -522,7 +519,7 @@ func TestQuery_RemovedPartitions(t *testing.T) {
 	_, err := groups.IncrementGenerationID(bg, "g")
 	require.NoError(t, err)
 	for i := range uint(4) {
-		require.NoError(t, progress.CommitWithSubscriptionRegistration(bg, "g", 1, types.PartitionInfo{Topic: "t", Partition: i}, 1, 1))
+		require.NoError(t, registerAt(bg, progress, "g", 1, types.PartitionInfo{Topic: "t", Partition: i}, 1, 1))
 	}
 	q := query.NewConsumerQuery(db)
 	byTopic, err := q.GetConsumerGroupsByTopic(bg, "t")
@@ -546,7 +543,7 @@ func TestQuery_CaseSensitiveTopics(t *testing.T) {
 	require.NoError(t, err)
 	want := []int64{100, 101, 102, 103}
 	for i, seq := range want {
-		require.NoError(t, consumerprogressrepo.New(db).CommitWithSubscriptionRegistration(bg, "g", 1, types.PartitionInfo{Topic: "Orders", Partition: uint(i)}, seq, 1))
+		require.NoError(t, registerAt(bg, consumerprogressrepo.New(db), "g", 1, types.PartitionInfo{Topic: "Orders", Partition: uint(i)}, seq, 1))
 	}
 	q := query.NewConsumerQuery(db)
 	byTopic, err := q.GetConsumerGroupsByTopic(bg, "Orders")
@@ -712,12 +709,13 @@ func TestPoll_NoSpinWithoutNotification(t *testing.T) {
 			ms, err := c.Poll(bg, 0)
 			require.NoError(t, err)
 			require.Len(t, ms, tc.want)
+			delivered := time.Now() // 从上次投递算起，其间的发送也计入
 			send(t, p, "t", tc.unsequenced)
 
 			for i := range 3 {
-				start := time.Now()
 				ms, err := c.Poll(bg, timeout)
-				elapsed := time.Since(start)
+				elapsed := time.Since(delivered)
+				delivered = time.Now()
 				require.NoError(t, err)
 				assert.Len(t, ms, tc.want, "未提交的消息应再次投递")
 				assert.GreaterOrEqual(t, elapsed, minWait, "第 %d 次 Poll 空转", i+1)

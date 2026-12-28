@@ -21,10 +21,14 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq"
+	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
+	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
+	"github.com/donutnomad/dbmq/internal/types"
 	mysqldriver "github.com/go-sql-driver/mysql"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
@@ -107,7 +111,7 @@ func newDB(t *testing.T) *gorm.DB {
 // seqsOf 返回分区中已编号消息的 seq，升序
 func seqsOf(t *testing.T, db *gorm.DB, topic string, partition uint) []int64 {
 	t.Helper()
-	ms, err := messagerepo.New(db).Fetch(context.Background(), topic, partition, 0, 10000)
+	ms, err := fetchFrom(context.Background(), messagerepo.New(db), topic, partition, 0, 10000)
 	require.NoError(t, err)
 	seqs := make([]int64, len(ms))
 	for i, m := range ms {
@@ -290,3 +294,28 @@ func (h *sqlHook) Trace(_ context.Context, begin time.Time, fc func() (string, i
 }
 
 func (h *sqlHook) LogMode(logger.LogLevel) logger.Interface { return h }
+
+// commitAll 写入消费进度，不核对数据库实例
+func commitAll(ctx context.Context, repo consumerprogress.Repo, group string, generation uint, seqs map[types.PartitionInfo]int64) error {
+	_, err := repo.Commit(ctx, group, generation, "", lo.MapValues(seqs, func(seq int64, _ types.PartitionInfo) consumerprogress.Offset {
+		return consumerprogress.Offset{Seq: seq, Known: -1}
+	}))
+	return err
+}
+
+func commitAt(ctx context.Context, repo consumerprogress.Repo, group string, generation uint, p types.PartitionInfo, seq int64) error {
+	return commitAll(ctx, repo, group, generation, map[types.PartitionInfo]int64{p: seq})
+}
+
+// registerAt 登记起始位置
+func registerAt(ctx context.Context, repo consumerprogress.Repo, group string, generation uint, p types.PartitionInfo, seq, start int64) error {
+	return repo.BatchCommitOffsetsWithWatermark(ctx, group, generation, map[types.PartitionInfo]consumerprogress.ProgressWithWatermark{
+		p: {LastConsumedSeq: seq, SubscriptionStartWatermark: start},
+	})
+}
+
+// fetchFrom 拉取一个分区的消息
+func fetchFrom(ctx context.Context, repo message.Repo, topic string, partition uint, afterSeq int64, limit int) ([]*message.Message, error) {
+	ms, _, err := repo.FetchBatch(ctx, "", nil, []message.FetchRequest{{Topic: topic, Partition: partition, AfterSeq: afterSeq, Limit: limit}})
+	return ms, err
+}

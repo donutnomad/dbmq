@@ -380,9 +380,10 @@ func TestFailover_CleanupKeepsLostResults(t *testing.T) {
 	server := newPrimary(t, db)
 	require.NoError(t, heartbeatrepo.New(db).Register(bg, "g", "c", []string{"t"}))
 	partition := types.PartitionInfo{Topic: "t"}
-	latest, err := messagerepo.New(db).GetLatestSeq(bg, "t", 0)
+	seqs, err := messagerepo.New(db).GetLatestSeqs(bg, []types.PartitionInfo{partition})
 	require.NoError(t, err)
-	require.NoError(t, consumerprogressrepo.New(db).CommitWithSubscriptionRegistration(bg, "g", 1, partition, latest, -1))
+	latest := seqs[partition]
+	require.NoError(t, registerAt(bg, consumerprogressrepo.New(db), "g", 1, partition, latest, -1))
 	count := func() (n int64) {
 		require.NoError(t, db.Raw("SELECT COUNT(*) FROM mq_messages").Scan(&n).Error)
 		return n

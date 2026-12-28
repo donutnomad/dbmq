@@ -299,8 +299,6 @@ func (a *ConsumerActor) handleCommand(cmd Command) {
 		sendResult(c.Result(), a.handleHeartbeat(c.context()))
 	case PollSnapshotCmd:
 		sendResult(c.Result(), a.handlePollSnapshot())
-	case RebalanceCmd:
-		sendResult(c.Result(), a.handleRebalance(c.context(), c.NewGeneration, c.NewPartitions))
 	case CloseCmd:
 		sendResult(c.Result(), a.handleClose())
 	case GetStateCmd:
@@ -1063,11 +1061,6 @@ func (a *ConsumerActor) waitForNotification(ctx context.Context, timeout time.Du
 			return context.Canceled
 		}
 	}
-}
-
-// handleRebalance 处理重平衡命令
-func (a *ConsumerActor) handleRebalance(ctx context.Context, newGeneration uint, newPartitions []types.PartitionInfo) error {
-	return a.doRebalance(ctx, newGeneration, newPartitions)
 }
 
 // rebalanceTimeout 重平衡的 DB 操作超时上限。

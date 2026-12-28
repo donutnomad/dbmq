@@ -97,7 +97,7 @@ func TestSession_CleanupKeepsUnconsumed(t *testing.T) {
 				WITH RECURSIVE n AS (SELECT 1 i UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
 				SELECT 'a', i, 1, '["other"]', '[]', FALSE, NOW(3) FROM n UNION ALL SELECT 'g', '1', 1, '["t"]', '[]', FALSE, NOW(3)`).Error)
 			progress := consumerprogressrepo.New(base)
-			require.NoError(t, progress.CommitOffset(bg, "g", 1, types.PartitionInfo{Topic: "t"}, 0))
+			require.NoError(t, commitAt(bg, progress, "g", 1, types.PartitionInfo{Topic: "t"}, 0))
 			tx := base.Begin()
 			defer tx.Rollback()
 			require.NoError(t, tx.Exec("UPDATE mq_consumer_group_progress SET last_consumed_seq = 1 << 62").Error)

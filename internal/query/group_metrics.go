@@ -41,20 +41,6 @@ func (q *consumerQueryMySQL) GetConsumerGroupMetrics(ctx context.Context, groupI
 	return &metrics[0], nil
 }
 
-// GetAllConsumerGroupsMetrics 获取所有消费组监控指标
-func (q *consumerQueryMySQL) GetAllConsumerGroupsMetrics(ctx context.Context) ([]ConsumerGroupMetrics, error) {
-	var metrics []ConsumerGroupMetrics
-	err := readSnapshot(ctx, q.db, func(tx *gorm.DB) error {
-		groups, err := loadGenerations(tx)
-		if err != nil || len(groups) == 0 {
-			return err
-		}
-		metrics, err = loadGroupMetrics(tx, groups)
-		return err
-	})
-	return metrics, err
-}
-
 // GetAllConsumerGroupsSummary 获取所有消费组摘要信息，不含分区明细
 func (q *consumerQueryMySQL) GetAllConsumerGroupsSummary(ctx context.Context) ([]ConsumerGroupMetrics, error) {
 	lags, err := q.groupLags(ctx) // 可能需要等待其他请求的统计结果，因此不能在下面的事务中执行

@@ -19,8 +19,6 @@ type ClusterQuery interface {
 	GetBrokerStats(ctx context.Context) (*BrokerStats, error)
 	// GetActiveConsumerCount 获取活跃消费者数量
 	GetActiveConsumerCount(ctx context.Context, heartbeatTimeout time.Duration) (int, error)
-	// GetActiveGroupCount 获取活跃消费组数量
-	GetActiveGroupCount(ctx context.Context, heartbeatTimeout time.Duration) (int, error)
 	// GetClusterMetrics 获取集群完整监控指标
 	GetClusterMetrics(ctx context.Context) (*ClusterMetrics, error)
 	// GetBrokerMetrics 获取 Broker 完整监控指标
@@ -148,19 +146,6 @@ func (q *clusterQueryMySQL) GetActiveConsumerCount(ctx context.Context, heartbea
 	var count int64
 	err := q.db.WithContext(ctx).Model(&heartbeatrepo.HeartbeatPO{}).
 		Where("offline = FALSE AND last_heartbeat > NOW(3) - INTERVAL ? MICROSECOND", heartbeatTimeout.Microseconds()).
-		Count(&count).Error
-	if err != nil {
-		return 0, err
-	}
-	return int(count), nil
-}
-
-// GetActiveGroupCount 获取活跃消费组数量
-func (q *clusterQueryMySQL) GetActiveGroupCount(ctx context.Context, heartbeatTimeout time.Duration) (int, error) {
-	var count int64
-	err := q.db.WithContext(ctx).Model(&heartbeatrepo.HeartbeatPO{}).
-		Where("offline = FALSE AND last_heartbeat > NOW(3) - INTERVAL ? MICROSECOND", heartbeatTimeout.Microseconds()).
-		Distinct("group_id").
 		Count(&count).Error
 	if err != nil {
 		return 0, err

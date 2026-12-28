@@ -78,13 +78,12 @@ func TestTruncate_MessagesOnly(t *testing.T) {
 	assert.EqualValues(t, 30, messagesIn(t, db, "b", 0)+messagesIn(t, db, "b", 1))
 
 	// 两张表一起清空后，已有的消费位置仍然有效
-	latest, err := repo.GetLatestSeq(bg, "b", 0)
-	require.NoError(t, err)
+	latest := lo.LastOrEmpty(seqsOf(t, db, "b", 0))
 	require.NoError(t, db.Exec("TRUNCATE TABLE mq_messages").Error)
 	require.NoError(t, db.Exec("TRUNCATE TABLE mq_message_batches").Error)
 	send(t, p, "b", 30)
 	assignAll(t, db)
-	got, err = repo.Fetch(bg, "b", 0, latest, 100)
+	got, err = fetchFrom(bg, repo, "b", 0, latest, 100)
 	require.NoError(t, err)
 	assert.EqualValues(t, messagesIn(t, db, "b", 0), len(got))
 	assert.NotEmpty(t, got)
@@ -107,8 +106,8 @@ func TestCleanup_WatermarkBySubscription(t *testing.T) {
 	// g 订阅 Never（大小写不同），仅分区 0 有进度；曾消费 left，现已不再订阅
 	require.NoError(t, db.Exec("INSERT INTO mq_consumer_heartbeats (group_id, consumer_id, generation_id, subscribed_topics, assigned_partitions, offline, last_heartbeat) VALUES ('g', 'c', 1, '[\"never\"]', '[]', FALSE, NOW(3))").Error)
 	progress := consumerprogressrepo.New(db)
-	require.NoError(t, progress.CommitOffset(bg, "g", 1, types.PartitionInfo{Topic: "Never"}, lo.LastOrEmpty(seqsOf(t, db, "Never", 0))))
-	require.NoError(t, progress.CommitOffset(bg, "g", 1, types.PartitionInfo{Topic: "left"}, -1))
+	require.NoError(t, commitAt(bg, progress, "g", 1, types.PartitionInfo{Topic: "Never"}, lo.LastOrEmpty(seqsOf(t, db, "Never", 0))))
+	require.NoError(t, commitAt(bg, progress, "g", 1, types.PartitionInfo{Topic: "left"}, -1))
 
 	require.NoError(t, newCoordinator(db).CleanupExpiredMessages(bg))
 	assert.Zero(t, messagesIn(t, db, "Never", 0), "已消费的须清理，包括最后一批")
@@ -172,7 +171,7 @@ func TestSequencer_RolledBackAssignKeepsOrder(t *testing.T) {
 	require.NoError(t, other.Rollback().Error)
 	require.NoError(t, <-done)
 	assignAll(t, db)
-	ms, err := repo.Fetch(bg, "t", 0, 0, 10)
+	ms, err := fetchFrom(bg, repo, "t", 0, 0, 10)
 	require.NoError(t, err)
 	require.Len(t, ms, 2)
 	assert.Equal(t, first.Offset, ms[0].ID)
@@ -274,7 +273,7 @@ func TestFetch_RecoversAfterFailures(t *testing.T) {
 	fetchOne := func(timeout time.Duration) int {
 		ctx, cancel := context.WithTimeout(bg, timeout)
 		defer cancel()
-		got, _ := repo.Fetch(ctx, "t", partition, 0, limit)
+		got, _ := fetchFrom(ctx, repo, "t", partition, 0, limit)
 		return len(got)
 	}
 	require.Equal(t, limit, fetchOne(time.Minute))

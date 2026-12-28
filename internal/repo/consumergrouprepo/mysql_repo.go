@@ -162,13 +162,6 @@ func (r *mysqlRepo) FindAllActiveGroups(ctx context.Context, timeout time.Durati
 	return groupIDs, err
 }
 
-func (r *mysqlRepo) FindAllGroups(ctx context.Context) ([]string, error) {
-	var groupIDs []string
-	sql := `SELECT DISTINCT group_id FROM (SELECT group_id FROM mq_consumer_heartbeats UNION SELECT group_id FROM mq_consumer_group_generations) AS all_groups`
-	err := r.db.WithContext(ctx).Raw(sql).Pluck("group_id", &groupIDs).Error
-	return groupIDs, err
-}
-
 func (r *mysqlRepo) Delete(ctx context.Context, groupID string) error {
 	deleteAll := func(tx *gorm.DB) error {
 		// 与重新均衡一样，先锁代际再锁心跳，否则容易死锁

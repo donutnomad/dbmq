@@ -130,7 +130,7 @@ func TestSequencer_LongTransaction(t *testing.T) {
 	after, got := last[len(last)-1], 0
 	var pending []*message.Message
 	for deadline := time.Now().Add(60 * time.Second); got < producers*each && time.Now().Before(deadline); {
-		ms, err := repo.Fetch(bg, "t", 0, after, 100)
+		ms, err := fetchFrom(bg, repo, "t", 0, after, 100)
 		require.NoError(t, err)
 		for _, m := range ms {
 			after = m.Seq
@@ -163,10 +163,10 @@ func TestGroup_DeletedThenStaleCommit(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.NoError(t, groups.Delete(bg, "g"))
-	require.NoError(t, progress.CommitOffset(bg, "g", 7, p, 10)) // 升级前的代际从 1 开始计数
+	require.NoError(t, commitAt(bg, progress, "g", 7, p, 10)) // 升级前的代际从 1 开始计数
 	fresh, err := groups.IncrementGenerationID(bg, "g")
 	require.NoError(t, err)
-	require.NoError(t, progress.CommitOffset(bg, "g", fresh, p, 20))
+	require.NoError(t, commitAt(bg, progress, "g", fresh, p, 20))
 	var seq int64
 	require.NoError(t, db.Raw("SELECT last_consumed_seq FROM mq_consumer_group_progress WHERE group_id = 'g'").Scan(&seq).Error)
 	assert.EqualValues(t, 20, seq)

@@ -136,7 +136,7 @@ func TestInitDB_BlockedByTransaction(t *testing.T) {
 	commit := func(group string) error {
 		ctx, cancel := context.WithTimeout(bg, 10*time.Second)
 		defer cancel()
-		return repo.BatchCommitOffsets(ctx, group, 1, map[types.PartitionInfo]int64{{Topic: "t"}: 1})
+		return commitAll(ctx, repo, group, 1, map[types.PartitionInfo]int64{{Topic: "t"}: 1})
 	}
 	require.NoError(t, commit("g"))
 	require.NoError(t, commit("other"))
@@ -206,8 +206,9 @@ func TestCoordinator_AssignManyMembers(t *testing.T) {
 	require.NoError(t, err)
 	assert.Less(t, statements()-before, int64(40))
 	check := func() {
-		all, err := heartbeats.FindAll(bg, "g", time.Hour)
-		require.NoError(t, err)
+		var rows []heartbeatrepo.HeartbeatPO
+		require.NoError(t, db.Where("group_id = 'g'").Find(&rows).Error)
+		all := heartbeatrepo.ToDomainSlice(rows)
 		require.Len(t, all, members+1)
 		for _, hb := range all {
 			assert.Equal(t, generation, hb.GenerationID, hb.ConsumerID)

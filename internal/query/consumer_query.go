@@ -18,24 +18,12 @@ import (
 
 // ConsumerQuery 消费组查询接口
 type ConsumerQuery interface {
-	// GetSubscribedTopics 获取消费组订阅的 Topic 列表
-	GetSubscribedTopics(ctx context.Context, groupID string) ([]string, error)
-	// GetProgressRecords 获取消费组的消费进度记录 (返回 PO - 保留向后兼容)
-	GetProgressRecords(ctx context.Context, groupID string) ([]consumerprogressrepo.ProgressPO, error)
-	// GetProgressRecordsDTO 获取消费进度记录 (返回 DTO)
-	GetProgressRecordsDTO(ctx context.Context, groupID string) ([]ProgressRecord, error)
-	// GetProgressRecord 获取消费组指定分区的消费进度
-	GetProgressRecord(ctx context.Context, groupID string, topic string, partition uint) (*consumerprogressrepo.ProgressPO, error)
-	// GetPartitionLagStats 获取分区延迟统计
-	GetPartitionLagStats(ctx context.Context, topic string, partition uint, currentOffset int64, watermark int64) (*PartitionLag, error)
 	// GetConsumerGroupExtended 获取消费组扩展信息
 	GetConsumerGroupExtended(ctx context.Context, groupID string) (*ConsumerGroupExtended, error)
 	// GroupExists 消费组是否存在：有代际、成员、消费进度或手动分配规则
 	GroupExists(ctx context.Context, groupID string) (exists bool, err error)
 	// GetConsumerGroupMetrics 获取消费组完整监控指标
 	GetConsumerGroupMetrics(ctx context.Context, groupID string) (*ConsumerGroupMetrics, error)
-	// GetAllConsumerGroupsMetrics 获取所有消费组监控指标
-	GetAllConsumerGroupsMetrics(ctx context.Context) ([]ConsumerGroupMetrics, error)
 	// GetAllConsumerGroupsSummary 获取所有消费组摘要信息
 	GetAllConsumerGroupsSummary(ctx context.Context) ([]ConsumerGroupMetrics, error)
 	// GetConsumerGroupsByTopic 获取消费指定 Topic 的消费组信息
@@ -94,27 +82,6 @@ func (q *consumerQueryMySQL) GroupExists(ctx context.Context, groupID string) (e
 	return exists, err
 }
 
-// GetSubscribedTopics 获取消费组订阅的 Topic 列表
-func (q *consumerQueryMySQL) GetSubscribedTopics(ctx context.Context, groupID string) ([]string, error) {
-	var records []consumerprogressrepo.ProgressPO
-	if err := q.db.WithContext(ctx).Model(&consumerprogressrepo.ProgressPO{}).
-		Where("group_id = ?", groupID).
-		Find(&records).Error; err != nil {
-		return nil, err
-	}
-
-	// 去重获取 Topic 列表
-	topicMap := make(map[string]struct{})
-	for _, r := range records {
-		topicMap[r.Topic] = struct{}{}
-	}
-	topics := make([]string, 0, len(topicMap))
-	for t := range topicMap {
-		topics = append(topics, t)
-	}
-	return topics, nil
-}
-
 func (q *consumerQueryMySQL) GetTopicSubscribers(ctx context.Context, topic string) ([]string, error) {
 	var members []heartbeatrepo.HeartbeatPO
 	if err := heartbeatsWithin(q.db.WithContext(ctx), PossiblyOnlineTimeout).Select("group_id", "subscribed_topics").Find(&members).Error; err != nil {
@@ -141,60 +108,6 @@ func (q *consumerQueryMySQL) GetTopicSubscribers(ctx context.Context, topic stri
 		}
 	}
 	return lo.Uniq(groups), nil
-}
-
-// GetProgressRecords 获取消费组的消费进度记录
-func (q *consumerQueryMySQL) GetProgressRecords(ctx context.Context, groupID string) ([]consumerprogressrepo.ProgressPO, error) {
-	var records []consumerprogressrepo.ProgressPO
-	err := q.db.WithContext(ctx).Model(&consumerprogressrepo.ProgressPO{}).
-		Where("group_id = ?", groupID).
-		Find(&records).Error
-	return records, err
-}
-
-// GetProgressRecord 获取消费组指定分区的消费进度
-func (q *consumerQueryMySQL) GetProgressRecord(ctx context.Context, groupID string, topic string, partition uint) (*consumerprogressrepo.ProgressPO, error) {
-	var record consumerprogressrepo.ProgressPO
-	err := q.db.WithContext(ctx).
-		Where("group_id = ? AND topic = ? AND `partition` = ?", groupID, topic, partition).
-		First(&record).Error
-	if err != nil {
-		return nil, err
-	}
-	return &record, nil
-}
-
-// GetPartitionLagStats 获取分区延迟统计
-func (q *consumerQueryMySQL) GetPartitionLagStats(ctx context.Context, topic string, partition uint, currentOffset int64, watermark int64) (*PartitionLag, error) {
-	progress := []consumerprogressrepo.ProgressPO{{
-		Topic: topic, Partition: partition, LastConsumedSeq: currentOffset, SubscriptionStartWatermark: watermark,
-	}}
-	var metrics PartitionLagMetrics
-	err := readSnapshot(ctx, q.db, func(tx *gorm.DB) error {
-		stats, err := loadBatchStats(tx, "topic = ? AND `partition` = ?", topic, partition)
-		if err != nil {
-			return err
-		}
-		counts, err := loadLagCounts(tx, progress, stats)
-		if err != nil {
-			return err
-		}
-		metrics = buildPartitionLagMetrics(topic, int(partition), &progress[0], stats.get(topic, partition), counts[0])
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &PartitionLag{
-		Topic:              topic,
-		Partition:          partition,
-		CurrentOffset:      currentOffset,
-		TotalMessageCount:  metrics.TotalMessageCount,
-		ConsumedMessages:   metrics.ConsumedMessages,
-		Lag:                metrics.Lag,
-		RemainingMessages:  metrics.RemainingMessages,
-		ConsumedPercentage: metrics.ConsumedPercentage,
-	}, nil
 }
 
 // GetConsumerGroupExtended 获取消费组扩展信息
@@ -275,28 +188,6 @@ func (q *consumerQueryMySQL) GetConsumerGroupExtended(ctx context.Context, group
 		result.SubscribedProgress[i] = sp
 	}
 
-	return result, nil
-}
-
-// GetProgressRecordsDTO 获取消费进度记录 (返回 DTO)
-func (q *consumerQueryMySQL) GetProgressRecordsDTO(ctx context.Context, groupID string) ([]ProgressRecord, error) {
-	records, err := q.GetProgressRecords(ctx, groupID)
-	if err != nil {
-		return nil, err
-	}
-
-	result := make([]ProgressRecord, len(records))
-	for i, r := range records {
-		result[i] = ProgressRecord{
-			Topic:                      r.Topic,
-			Partition:                  r.Partition,
-			CommittedOffset:            r.LastConsumedSeq,
-			GenerationID:               int(r.GenerationID),
-			Metadata:                   r.Metadata,
-			SubscriptionStartWatermark: r.SubscriptionStartWatermark,
-			UpdatedAt:                  r.UpdatedAt,
-		}
-	}
 	return result, nil
 }
 

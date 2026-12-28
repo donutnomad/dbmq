@@ -18,11 +18,3 @@ type Heartbeat struct {
 	OfflineAt          *time.Time            // 下线时间
 	ServerID           string                // 读取时所在的数据库实例，仅由 Repo.Get 填写
 }
-
-// IsActive 判断消费者是否活跃
-func (h *Heartbeat) IsActive(timeout time.Duration) bool {
-	if h.Offline {
-		return false
-	}
-	return time.Since(h.LastHeartbeat) <= timeout
-}

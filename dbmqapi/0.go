@@ -131,8 +131,3 @@ func onGinResponse[T any](c *gin.Context, data T, err error) {
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": data})
 }
-
-// onGinBindErr 绑定错误处理
-func onGinBindErr(c *gin.Context, err error) {
-	c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-}

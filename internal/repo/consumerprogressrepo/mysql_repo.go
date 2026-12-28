@@ -89,17 +89,6 @@ func (r *mysqlRepo) read(ctx context.Context, groupID string, partitions []types
 	return progress, serverID, nil
 }
 
-func (r *mysqlRepo) CommitOffset(ctx context.Context, groupID string, generationID uint, p types.PartitionInfo, lastConsumedSeq int64) error {
-	return r.BatchCommitOffsets(ctx, groupID, generationID, map[types.PartitionInfo]int64{p: lastConsumedSeq})
-}
-
-func (r *mysqlRepo) BatchCommitOffsets(ctx context.Context, groupID string, generationID uint, consumedIDs map[types.PartitionInfo]int64) error {
-	_, err := r.Commit(ctx, groupID, generationID, "", lo.MapValues(consumedIDs, func(seq int64, _ types.PartitionInfo) consumerprogress.Offset {
-		return consumerprogress.Offset{Seq: seq, Known: -1}
-	}))
-	return err
-}
-
 func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uint, serverID string, offsets map[types.PartitionInfo]consumerprogress.Offset) (stale []types.PartitionInfo, err error) {
 	// 进度只进不退；旧代际的写入与已知进度已回退的不生效。赋值按顺序生效，generation_id 参与其他列的判断，须最后更新
 	const accepted = "`generation_id` <= `new_generation` AND `last_consumed_seq` >= `known`"
@@ -231,12 +220,6 @@ func (r *mysqlRepo) BatchCommitOffsetsWithWatermark(ctx context.Context, groupID
 		}
 	}
 	return nil
-}
-
-func (r *mysqlRepo) CommitWithSubscriptionRegistration(ctx context.Context, groupID string, generationID uint, p types.PartitionInfo, lastConsumedSeq, subscriptionStartWatermark int64) error {
-	return r.BatchCommitOffsetsWithWatermark(ctx, groupID, generationID, map[types.PartitionInfo]consumerprogress.ProgressWithWatermark{
-		p: {LastConsumedSeq: lastConsumedSeq, SubscriptionStartWatermark: subscriptionStartWatermark},
-	})
 }
 
 func (r *mysqlRepo) GetLowWatermarks(ctx context.Context, topics []*topic.Topic) (watermarks map[types.PartitionInfo]int64, serverID string, err error) {

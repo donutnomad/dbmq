@@ -16,7 +16,6 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/logger"
-	"github.com/redis/go-redis/v9"
 	"github.com/samber/lo"
 )
 
@@ -26,8 +25,7 @@ import (
 //
 // 内部实现基于 Actor 模型，所有状态修改都在单一 goroutine 中执行
 type Consumer struct {
-	config          ConsumerConfig        // 消费者配置
-	redis           redis.UniversalClient // Redis连接（可选）
+	config          ConsumerConfig // 消费者配置
 	fetchRetryDelay func(attempt int) time.Duration
 
 	// Actor 实现
@@ -115,7 +113,6 @@ func NewConsumer(config ConsumerConfig, opts ...ConsumerOption) (*Consumer, erro
 
 	consumer := &Consumer{
 		config: config,
-		redis:  config.Redis,
 		actor:  actor,
 	}
 

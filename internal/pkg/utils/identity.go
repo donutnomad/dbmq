@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"strings"
 
 	"github.com/google/uuid"
 )
@@ -42,27 +41,4 @@ func GenerateConsumerID(clientID string) string {
 		return clientID
 	}
 	return fmt.Sprintf("%s:%s", GetMachineID(), uuid.NewString())
-}
-
-// GetConsumerIDPrefix 从 ConsumerID 中提取机器标识前缀
-// 返回 {hostname}:{mac地址} 部分，用于手动分配时的前缀匹配
-func GetConsumerIDPrefix(consumerID string) string {
-	// ConsumerID 格式: {hostname}:{mac地址}:{uuid}
-	// MAC 地址格式: aa:bb:cc:dd:ee:ff (包含5个冒号)
-	// 所以需要找到第7个冒号之前的部分
-	colonCount := 0
-	for i, c := range consumerID {
-		if c == ':' {
-			colonCount++
-			if colonCount == 7 {
-				return consumerID[:i]
-			}
-		}
-	}
-	return consumerID
-}
-
-// MatchConsumerIDPrefix 检查 consumerID 是否匹配给定的前缀
-func MatchConsumerIDPrefix(consumerID, prefix string) bool {
-	return strings.HasPrefix(consumerID, prefix)
 }

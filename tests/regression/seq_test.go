@@ -76,7 +76,7 @@ func TestSequencer_ConcurrentInstancesNeverSkip(t *testing.T) {
 	seen := map[int64]bool{}
 	var last int64
 	read := func() int {
-		ms, err := messagerepo.New(db).Fetch(bg, "t", 0, last, 200)
+		ms, err := fetchFrom(bg, messagerepo.New(db), "t", 0, last, 200)
 		require.NoError(t, err)
 		for _, m := range ms {
 			require.Greater(t, m.Seq, last, "seq 必须严格递增")
@@ -122,7 +122,7 @@ func TestSequencer_NotBlockedByOpenTransaction(t *testing.T) {
 	n, err := messagerepo.New(db).AssignSeqs(ctx, 100)
 	require.NoError(t, err)
 	assert.Equal(t, 3, n)
-	ms, err := messagerepo.New(db).Fetch(bg, "t", 0, 0, 10)
+	ms, err := fetchFrom(bg, messagerepo.New(db), "t", 0, 0, 10)
 	require.NoError(t, err)
 	require.Len(t, ms, 3)
 	assert.Equal(t, ids[0], ms[0].ID)
@@ -158,7 +158,7 @@ func TestBatch_AutoIncrementStep(t *testing.T) {
 
 	got := map[int64]string{}
 	for partition := range uint(2) {
-		ms, err := messagerepo.New(db).Fetch(bg, "t", partition, 0, 10000)
+		ms, err := fetchFrom(bg, messagerepo.New(db), "t", partition, 0, 10000)
 		require.NoError(t, err)
 		for _, m := range ms {
 			got[m.ID] = string(m.Body)
@@ -207,14 +207,14 @@ func TestBatch_FetchWithinAndAcrossMissing(t *testing.T) {
 
 	all := seqsOf(t, db, "t", 0)
 	require.Len(t, all, 30)
-	page, err := repo.Fetch(bg, "t", 0, all[4], 10)
+	page, err := fetchFrom(bg, repo, "t", 0, all[4], 10)
 	require.NoError(t, err)
 	require.Len(t, page, 10)
 	assert.Equal(t, rs[5].Offset, page[0].ID)
 	assert.Equal(t, rs[14].Offset, page[9].ID)
 
 	require.NoError(t, db.Exec("DELETE FROM mq_messages WHERE id BETWEEN ? AND ?", rs[0].Offset, rs[24].Offset).Error)
-	page, err = repo.Fetch(bg, "t", 0, 0, 10)
+	page, err = fetchFrom(bg, repo, "t", 0, 0, 10)
 	require.NoError(t, err)
 	require.Len(t, page, 5)
 	assert.Equal(t, rs[25].Offset, page[0].ID)
@@ -286,7 +286,7 @@ func TestCleanup_HugeSend(t *testing.T) {
 	require.NoError(t, err)
 	assignAll(t, db)
 	repo := messagerepo.New(db)
-	got, err := repo.Fetch(bg, "t", 0, 0, total)
+	got, err := fetchFrom(bg, repo, "t", 0, 0, total)
 	require.NoError(t, err)
 	require.Equal(t, lo.Map(rs, func(r dbmq.SendResult, _ int) int64 { return r.Offset }), lo.Map(got, func(m *message.Message, _ int) int64 { return m.ID }), "投递的顺序应与发送的相同")
 
@@ -346,7 +346,7 @@ func TestStats_MatchPerMessageCount(t *testing.T) {
 		group, watermark := fmt.Sprintf("g%d", i), seqs[3]
 		_, err := groups.IncrementGenerationID(bg, group)
 		require.NoError(t, err)
-		require.NoError(t, progress.CommitWithSubscriptionRegistration(bg, group, 1, tp, consumed, watermark))
+		require.NoError(t, registerAt(bg, progress, group, 1, tp, consumed, watermark))
 		wantLag, wantConsumed := int64(4), int64(0)
 		for _, seq := range seqs {
 			if seq > consumed {
@@ -364,10 +364,6 @@ func TestStats_MatchPerMessageCount(t *testing.T) {
 		assert.Equal(t, wantConsumed, lag.ConsumedMessages, "进度 %d 的已消费数", consumed)
 		assert.Equal(t, seqs[35], lag.LatestOffset)
 		assert.EqualValues(t, 40, lag.TotalMessageCount)
-		single, err := q.GetPartitionLagStats(bg, "t", 0, consumed, watermark)
-		require.NoError(t, err)
-		assert.Equal(t, wantLag, single.Lag)
-		assert.Equal(t, wantConsumed, single.ConsumedMessages)
 	}
 
 	summaries, err := q.GetAllConsumerGroupsSummary(bg)
@@ -387,19 +383,15 @@ func TestStats_MatchPerMessageCount(t *testing.T) {
 
 	// 批量接口、扩展信息接口与单组接口结果一致
 	api := dbmqapi.NewDBMQAPI(&dbmqapi.Deps{ConsumerQuery: q})
-	all, err := q.GetAllConsumerGroupsMetrics(bg)
-	require.NoError(t, err)
 	byTopic, err := q.GetConsumerGroupsByTopic(bg, "t")
 	require.NoError(t, err)
-	require.Len(t, all, 5)
 	require.Len(t, byTopic, 5)
-	for i := range all {
-		single, err := q.GetConsumerGroupMetrics(bg, all[i].GroupID)
+	for i := range byTopic {
+		single, err := q.GetConsumerGroupMetrics(bg, byTopic[i].GroupID)
 		require.NoError(t, err)
-		assert.Equal(t, *single, all[i])
 		assert.Equal(t, single.PartitionLags, byTopic[i].PartitionLags)
 		assert.Equal(t, single.Lag, byTopic[i].Lag)
-		ext, err := api.GetConsumerGroupExtended(bg, all[i].GroupID)
+		ext, err := api.GetConsumerGroupExtended(bg, byTopic[i].GroupID)
 		require.NoError(t, err)
 		require.Len(t, ext.PartitionLags, 1)
 		assert.Equal(t, single.PartitionLags[0].ConsumedMessages, ext.PartitionLags[0].ConsumedMessages)
@@ -451,11 +443,10 @@ func TestStats_ManyPartitionsAndGroups(t *testing.T) {
 		require.Len(t, seqs[i], 12)
 	}
 	q := query.NewConsumerQuery(db)
-	all, err := q.GetAllConsumerGroupsMetrics(bg)
-	require.NoError(t, err)
-	require.Len(t, all, groups)
 	want := map[string]int64{}
-	for _, m := range all {
+	for g := range groups {
+		m, err := q.GetConsumerGroupMetrics(bg, fmt.Sprintf("g%d", g))
+		require.NoError(t, err)
 		require.Len(t, m.PartitionLags, partitions)
 		for _, lag := range m.PartitionLags {
 			if lag.UpdatedAt == 0 {
@@ -816,7 +807,7 @@ func TestInitDB_Charset(t *testing.T) {
 			_, err := newProducer(t, db).Send(bg, dbmq.ProducerMessage{Topic: topic, Key: key, Value: []byte("1")})
 			require.NoError(t, err)
 			assignAll(t, db)
-			ms, err := messagerepo.New(db).Fetch(bg, topic, 0, 0, 1)
+			ms, err := fetchFrom(bg, messagerepo.New(db), topic, 0, 0, 1)
 			require.NoError(t, err)
 			require.Len(t, ms, 1)
 			assert.Equal(t, key, ms[0].MessageKey)

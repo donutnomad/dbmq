@@ -54,20 +54,6 @@ func NewPollSnapshotCmd(ctx context.Context) PollSnapshotCmd {
 	return PollSnapshotCmd{BaseCmd: NewBaseCmd[PollSnapshotResult](ctx)}
 }
 
-type RebalanceCmd struct {
-	BaseCmd[error]
-	NewGeneration uint
-	NewPartitions []types.PartitionInfo
-}
-
-func NewRebalanceCmd(ctx context.Context, newGeneration uint, newPartitions []types.PartitionInfo) RebalanceCmd {
-	return RebalanceCmd{
-		BaseCmd:       NewBaseCmd[error](ctx),
-		NewGeneration: newGeneration,
-		NewPartitions: newPartitions,
-	}
-}
-
 type CloseCmd struct{ BaseCmd[error] }
 
 func NewCloseCmd() CloseCmd {

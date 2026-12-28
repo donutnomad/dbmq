@@ -8,7 +8,6 @@ import (
 	"testing"
 	"unicode"
 
-	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/types"
 	"gorm.io/datatypes"
 )
@@ -42,26 +41,6 @@ func Test000(t *testing.T) {
 		panic(err)
 	}
 	fmt.Println(string(marshal))
-}
-
-func TestSortConsumersByID(t *testing.T) {
-	consumers := []heartbeatrepo.HeartbeatPO{
-		{ConsumerID: "consumer-c"},
-		{ConsumerID: "consumer-a"},
-		{ConsumerID: "consumer-b"},
-	}
-
-	SortConsumersByID(consumers)
-
-	expected := []heartbeatrepo.HeartbeatPO{
-		{ConsumerID: "consumer-a"},
-		{ConsumerID: "consumer-b"},
-		{ConsumerID: "consumer-c"},
-	}
-
-	if !reflect.DeepEqual(consumers, expected) {
-		t.Errorf("SortConsumersByID failed. Got: %v, Want: %v", consumers, expected)
-	}
 }
 
 func TestSortPartitionsByTopicAndPartition(t *testing.T) {

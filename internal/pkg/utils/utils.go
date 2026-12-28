@@ -6,7 +6,6 @@ import (
 	"unicode"
 
 	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
-	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/types"
 )
 
@@ -26,21 +25,6 @@ func FoldCase(s string) string {
 		}
 		return folded
 	}, s)
-}
-
-type Ordered interface {
-	~int | ~int8 | ~int16 | ~int32 | ~int64 |
-		~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr |
-		~float32 | ~float64 |
-		~string
-}
-
-// SortConsumersByID 按消费者ID升序排序消费者列表
-// 确保分配的确定性和一致性
-func SortConsumersByID(consumers []heartbeatrepo.HeartbeatPO) {
-	sort.Slice(consumers, func(i, j int) bool {
-		return consumers[i].ConsumerID < consumers[j].ConsumerID
-	})
 }
 
 // SortHeartbeatsByID 按消费者ID升序排序心跳列表（domain 实体版本）

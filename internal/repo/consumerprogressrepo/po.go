@@ -33,13 +33,3 @@ func (p ProgressPO) PartitionInfo() types.PartitionInfo {
 func (ProgressPO) TableName() string {
 	return "mq_consumer_group_progress"
 }
-
-type ProgressPOSlice []ProgressPO
-
-func (s ProgressPOSlice) ToMap() map[types.PartitionInfo]int64 {
-	results := make(map[types.PartitionInfo]int64)
-	for _, progress := range s {
-		results[types.PartitionInfo{Topic: progress.Topic, Partition: progress.Partition}] = progress.LastConsumedSeq
-	}
-	return results
-}

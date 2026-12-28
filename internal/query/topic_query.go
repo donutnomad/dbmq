@@ -20,10 +20,6 @@ type TopicQuery interface {
 	GetPartitionStats(ctx context.Context, topicName string, partition uint) (*PartitionStats, error)
 	// GetTopicStats 获取 Topic 的统计信息 (包含所有分区)
 	GetTopicStats(ctx context.Context, topicName string, partitionCount uint) (*TopicStats, error)
-	// GetPartitionMessageCount 获取分区消息数量
-	GetPartitionMessageCount(ctx context.Context, topicName string, partition uint) (int64, error)
-	// GetPartitionSizeBytes 获取分区存储大小
-	GetPartitionSizeBytes(ctx context.Context, topicName string, partition uint) (int64, error)
 	// GetTopicMetrics 获取 Topic 完整监控指标
 	GetTopicMetrics(ctx context.Context, topicName string) (*TopicMetrics, error)
 	// GetAllTopicsMetrics 获取所有 Topic 监控指标
@@ -84,24 +80,6 @@ func (q *topicQueryMySQL) GetTopicStats(ctx context.Context, topicName string, p
 		stats.LatestOffset = max(stats.LatestOffset, partition.LastMessageID)
 	}
 	return stats, nil
-}
-
-// GetPartitionMessageCount 获取分区消息数量
-func (q *topicQueryMySQL) GetPartitionMessageCount(ctx context.Context, topicName string, partition uint) (int64, error) {
-	stats, err := q.GetPartitionStats(ctx, topicName, partition)
-	if err != nil {
-		return 0, err
-	}
-	return stats.MessageCount, nil
-}
-
-// GetPartitionSizeBytes 获取分区存储大小
-func (q *topicQueryMySQL) GetPartitionSizeBytes(ctx context.Context, topicName string, partition uint) (int64, error) {
-	stats, err := q.GetPartitionStats(ctx, topicName, partition)
-	if err != nil {
-		return 0, err
-	}
-	return stats.SizeBytes, nil
 }
 
 // GetTopicMetrics 获取 Topic 完整监控指标

@@ -23,17 +23,6 @@ type MessagePO struct {
 	Body       []byte                                `gorm:"type:longblob;column:payload;not null"` // 旧版列名为 body，现为只用于拒绝旧版写入的生成列，见 migration.addRejectColumn。不使用 JSON 列：它会把大整数和高精度小数转为 double，并重排键、丢弃重复键
 }
 
-func NewMessagePO(topic string, partition uint, messageKey string, headers map[string]string, body []byte, createdAt time.Time) MessagePO {
-	return MessagePO{
-		CreatedAt:  createdAt,
-		Topic:      topic,
-		Partition:  partition,
-		MessageKey: messageKey,
-		Headers:    datatypes.NewJSONType(headers),
-		Body:       body,
-	}
-}
-
 func (m *MessagePO) Fix() {
 	if m.Body == nil {
 		m.Body = []byte{} // nil 会写成 NULL，空消息体应存为空串

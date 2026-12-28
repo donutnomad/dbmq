@@ -8,7 +8,6 @@ import (
 
 	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
 	"github.com/donutnomad/dbmq/internal/interfaces"
-	"github.com/samber/lo"
 
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
@@ -140,34 +139,6 @@ func (r *mysqlRepo) FindActive(ctx context.Context, groupID string, timeout time
 		return nil, err
 	}
 	return ToDomainSlice(activeConsumers), nil
-}
-
-func (r *mysqlRepo) FindAll(ctx context.Context, groupID string, timeout time.Duration) ([]*heartbeat.Heartbeat, error) {
-	var allConsumers []HeartbeatPO
-	err := r.db.WithContext(ctx).
-		Model(&HeartbeatPO{}).
-		Where("`group_id` = ?", groupID).
-		Order("`last_heartbeat` DESC").
-		Find(&allConsumers).Error
-	if err != nil {
-		return nil, err
-	}
-
-	offset, err := ClockOffset(ctx, r.db)
-	if err != nil {
-		return nil, err
-	}
-	cutoffTime := time.Now().Add(-timeout)
-	for i := range allConsumers {
-		consumer := &allConsumers[i]
-		consumer.LastHeartbeat = consumer.LastHeartbeat.Add(offset)
-		if !consumer.Offline && consumer.LastHeartbeat.Before(cutoffTime) {
-			consumer.Offline = true
-			consumer.OfflineAt = lo.ToPtr(time.Now())
-		}
-	}
-
-	return ToDomainSlice(allConsumers), nil
 }
 
 // 编译时接口实现检查

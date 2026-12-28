@@ -60,21 +60,6 @@ type PartitionStats struct {
 // Consumer Group DTOs
 // =============================================================================
 
-// PartitionLag 分区延迟信息
-type PartitionLag struct {
-	Topic                      string  // Topic 名称
-	Partition                  uint    // 分区号
-	CurrentOffset              int64   // 当前已提交偏移量
-	LatestOffset               int64   // 最新消息偏移量
-	Lag                        int64   // 延迟数量
-	SubscriptionStartWatermark int64   // 订阅时的水位线
-	TotalMessageCount          int64   // 分区总消息数
-	ConsumedMessages           int64   // 已消费消息数
-	RemainingMessages          int64   // 剩余消息数
-	ConsumedPercentage         float64 // 消费进度百分比
-	UpdatedAt                  int64   // 更新时间戳 (毫秒)
-}
-
 // ConsumerGroupExtended 消费组扩展信息
 type ConsumerGroupExtended struct {
 	GenerationID       int                      // 代际 ID
@@ -253,17 +238,6 @@ type PartitionLagMetrics struct {
 	RemainingMessages          int64   `json:"remainingMessages"`
 	ConsumedPercentage         float64 `json:"consumedPercentage"`
 	UpdatedAt                  int64   `json:"updatedAt"`
-}
-
-// ProgressRecord 消费进度记录 DTO (替代返回 PO)
-type ProgressRecord struct {
-	Topic                      string
-	Partition                  uint
-	CommittedOffset            int64
-	GenerationID               int
-	Metadata                   string
-	SubscriptionStartWatermark int64
-	UpdatedAt                  time.Time
 }
 
 // ClusterMetrics 集群级别监控指标 DTO

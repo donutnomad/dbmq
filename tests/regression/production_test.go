@@ -186,7 +186,7 @@ func TestSingleWrite_HostLostLeavesNoLock(t *testing.T) {
 			createTopic(t, db, "t", 1, nil)
 			heartbeats := heartbeatrepo.New(db)
 			require.NoError(t, heartbeats.Upsert(bg, "g", "c", []string{"t"}))
-			require.NoError(t, consumerprogressrepo.New(db).CommitOffset(bg, "g", 1, partition, 1))
+			require.NoError(t, commitAt(bg, consumerprogressrepo.New(db), "g", 1, partition, 1))
 			lost, frozen := openFaulty(t, db, c.trigger, true)
 
 			ctx, cancel := context.WithCancel(bg)
@@ -320,7 +320,7 @@ func TestTopics_CaseSensitiveDatabase(t *testing.T) {
 	require.NoError(t, db.Exec("INSERT INTO mq_topics (topic_name, partition_count, configs, created_at) VALUES ('orders', 1, '{}', NOW())").Error)
 	upper, lower := types.PartitionInfo{Topic: "Orders"}, types.PartitionInfo{Topic: "orders"}
 	progress := consumerprogressrepo.New(db)
-	require.NoError(t, progress.BatchCommitOffsets(bg, "g", 1, map[types.PartitionInfo]int64{upper: 10, lower: 20}))
+	require.NoError(t, commitAll(bg, progress, "g", 1, map[types.PartitionInfo]int64{upper: 10, lower: 20}))
 	got, _, err := progress.GetCommittedOffsets(bg, "g", []types.PartitionInfo{upper, lower})
 	require.NoError(t, err)
 	assert.Equal(t, map[string]int64{"Orders": 10, "orders": 20}, lo.SliceToMap(got, func(p *consumerprogress.Progress) (string, int64) { return p.Topic, p.LastConsumedSeq }))
@@ -342,7 +342,7 @@ func TestAPI_SummaryWaitsForSlowLag(t *testing.T) {
 	assignAll(t, db)
 	generation, err := consumergrouprepo.New(db).IncrementGenerationID(bg, "g")
 	require.NoError(t, err)
-	require.NoError(t, consumerprogressrepo.New(db).CommitOffset(bg, "g", generation, types.PartitionInfo{Topic: "t"}, 0))
+	require.NoError(t, commitAt(bg, consumerprogressrepo.New(db), "g", generation, types.PartitionInfo{Topic: "t"}, 0))
 
 	require.NoError(t, db.Connection(func(conn *gorm.DB) error { // 使统计等待 17 秒
 		require.NoError(t, conn.Exec("LOCK TABLES mq_message_batches WRITE").Error)
@@ -564,7 +564,7 @@ func TestProducer_UserGormConfig(t *testing.T) {
 
 	got, total := map[int64]string{}, 0
 	for partition := range uint(2) {
-		ms, err := messagerepo.New(db).Fetch(bg, "t", partition, 0, 10000)
+		ms, err := fetchFrom(bg, messagerepo.New(db), "t", partition, 0, 10000)
 		require.NoError(t, err)
 		for _, m := range ms {
 			got[m.ID] = string(m.Body)
@@ -830,7 +830,7 @@ func TestStaleProgress_ReadsOnlyIndexEnds(t *testing.T) {
 	require.NoError(t, db.Exec("UPDATE mq_message_batches SET created_at = DATE_SUB(NOW(), INTERVAL 10 DAY) ORDER BY id LIMIT 200").Error)
 	seqs := seqsOf(t, db, "t", 0)
 	for g := range 40 {
-		require.NoError(t, consumerprogressrepo.New(db).CommitOffset(bg, fmt.Sprint(g), 1, types.PartitionInfo{Topic: "t"}, seqs[100+g*5]))
+		require.NoError(t, commitAt(bg, consumerprogressrepo.New(db), fmt.Sprint(g), 1, types.PartitionInfo{Topic: "t"}, seqs[100+g*5]))
 	}
 	require.NoError(t, db.Exec("ANALYZE TABLE mq_message_batches, mq_messages, mq_consumer_group_progress").Error)
 

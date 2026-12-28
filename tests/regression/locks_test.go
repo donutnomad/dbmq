@@ -286,7 +286,7 @@ func TestBlockedWrites_EndWithContext(t *testing.T) {
 	send(t, newProducer(t, db), "t", 1)
 	p := types.PartitionInfo{Topic: "t"}
 	progress := consumerprogressrepo.New(db)
-	require.NoError(t, progress.CommitOffset(bg, "g", 1, p, 1))
+	require.NoError(t, commitAt(bg, progress, "g", 1, p, 1))
 	_, server, err := progress.GetCommittedOffsets(bg, "g", []types.PartitionInfo{p})
 	require.NoError(t, err)
 	lagging, normal := messagerepo.New(db), messagerepo.New(db) // 首次按 purge 滞后处理

@@ -27,6 +27,4 @@ type Repo interface {
 	ServerID(ctx context.Context) (string, error)
 	// FindActive 查找活跃消费者
 	FindActive(ctx context.Context, groupID string, timeout time.Duration) ([]*Heartbeat, error)
-	// FindAll 查找所有消费者（包括离线）
-	FindAll(ctx context.Context, groupID string, timeout time.Duration) ([]*Heartbeat, error)
 }

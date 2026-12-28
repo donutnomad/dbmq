@@ -92,12 +92,7 @@ func (sm *consumerStateMachine) IsAny(states ...ConsumerState) bool {
 	return slices.Contains(states, current)
 }
 
-// CanTransitionTo 检查是否可以转换到目标状态
-func (sm *consumerStateMachine) CanTransitionTo(to ConsumerState) bool {
-	return sm.canTransitionToLocked(to)
-}
-
-func (sm *consumerStateMachine) canTransitionToLocked(to ConsumerState) bool {
+func (sm *consumerStateMachine) canTransitionTo(to ConsumerState) bool {
 	allowed, ok := validTransitions[sm.state]
 	if !ok {
 		return false
@@ -118,7 +113,7 @@ func (e *ErrInvalidStateTransition) Error() string {
 // Transition 尝试转换到目标状态
 // 如果转换不合法，返回 ErrInvalidStateTransition
 func (sm *consumerStateMachine) Transition(to ConsumerState) error {
-	if !sm.canTransitionToLocked(to) {
+	if !sm.canTransitionTo(to) {
 		return &ErrInvalidStateTransition{From: sm.state, To: to}
 	}
 
@@ -139,7 +134,7 @@ func (sm *consumerStateMachine) TransitionIf(expectedFrom, to ConsumerState) boo
 		return false
 	}
 
-	if !sm.canTransitionToLocked(to) {
+	if !sm.canTransitionTo(to) {
 		return false
 	}
 
@@ -164,37 +159,4 @@ func (sm *consumerStateMachine) MustTransition(to ConsumerState) {
 // SetOnTransition 设置状态转换时的回调函数
 func (sm *consumerStateMachine) SetOnTransition(fn func(from, to ConsumerState)) {
 	sm.onTransition = fn
-}
-
-// IsReady 检查消费者是否处于就绪状态
-func (sm *consumerStateMachine) IsReady() bool {
-	return sm.Is(StateReady)
-}
-
-// IsRebalancing 检查消费者是否正在重平衡
-func (sm *consumerStateMachine) IsRebalancing() bool {
-	return sm.Is(StateRebalancing)
-}
-
-// IsStopped 检查消费者是否已停止
-func (sm *consumerStateMachine) IsStopped() bool {
-	return sm.Is(StateStopped)
-}
-
-// CanPoll 检查消费者是否可以进行 Poll 操作
-// 只有在 Ready 状态才能 Poll
-func (sm *consumerStateMachine) CanPoll() bool {
-	return sm.Is(StateReady)
-}
-
-// CanConsume 检查消费者是否可以消费消息
-// Ready 和 Rebalancing 状态都可能需要处理未完成的消息
-func (sm *consumerStateMachine) CanConsume() bool {
-	return sm.IsAny(StateReady, StateRebalancing)
-}
-
-// forceSetState 强制设置状态（仅用于测试）
-// 警告：此方法绕过状态转换验证，仅应在测试中使用
-func (sm *consumerStateMachine) forceSetState(s ConsumerState) {
-	sm.state = s
 }

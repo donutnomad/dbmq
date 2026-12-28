@@ -106,10 +106,6 @@ func (m *rebalanceHeartbeatRepo) FindActive(_ context.Context, _ string, _ time.
 	return m.active, nil
 }
 
-func (m *rebalanceHeartbeatRepo) FindAll(_ context.Context, _ string, _ time.Duration) ([]*heartbeat.Heartbeat, error) {
-	return m.active, nil
-}
-
 func (m *rebalanceHeartbeatRepo) DeleteByGroup(_ context.Context, _ string) error {
 	return nil
 }
@@ -183,10 +179,6 @@ func (m *rebalanceGroupRepo) FindAllActiveGroups(_ context.Context, _ time.Durat
 	return []string{"test-group"}, nil
 }
 
-func (m *rebalanceGroupRepo) FindAllGroups(_ context.Context) ([]string, error) {
-	return []string{"test-group"}, nil
-}
-
 func (m *rebalanceGroupRepo) Delete(_ context.Context, _ string) error {
 	return nil
 }
@@ -196,19 +188,10 @@ type rebalanceProgressRepo struct{}
 func (rebalanceProgressRepo) GetCommittedOffsets(context.Context, string, []types.PartitionInfo) ([]*consumerprogress.Progress, string, error) {
 	return nil, "", nil
 }
-func (rebalanceProgressRepo) CommitOffset(context.Context, string, uint, types.PartitionInfo, int64) error {
-	return nil
-}
-func (rebalanceProgressRepo) BatchCommitOffsets(context.Context, string, uint, map[types.PartitionInfo]int64) error {
-	return nil
-}
 func (rebalanceProgressRepo) Commit(context.Context, string, uint, string, map[types.PartitionInfo]consumerprogress.Offset) ([]types.PartitionInfo, error) {
 	return nil, nil
 }
 func (rebalanceProgressRepo) BatchCommitOffsetsWithWatermark(context.Context, string, uint, map[types.PartitionInfo]consumerprogress.ProgressWithWatermark) error {
-	return nil
-}
-func (rebalanceProgressRepo) CommitWithSubscriptionRegistration(context.Context, string, uint, types.PartitionInfo, int64, int64) error {
 	return nil
 }
 func (rebalanceProgressRepo) GetLowWatermarks(context.Context, []*topic.Topic) (map[types.PartitionInfo]int64, string, error) {
@@ -224,15 +207,11 @@ func (rebalanceProgressRepo) DeleteByGroupTopicPartition(context.Context, string
 type rebalanceMessageRepo struct{}
 
 func (rebalanceMessageRepo) CreateBatch(context.Context, []*message.Message) error { return nil }
-func (rebalanceMessageRepo) Fetch(context.Context, string, uint, int64, int) ([]*message.Message, error) {
+func (rebalanceMessageRepo) GetLatestSeqs(context.Context, []types.PartitionInfo) (map[types.PartitionInfo]int64, error) {
 	return nil, nil
 }
 func (rebalanceMessageRepo) FetchBatch(context.Context, string, []types.PartitionInfo, []message.FetchRequest) ([]*message.Message, map[types.PartitionInfo]bool, error) {
 	return nil, nil, nil
-}
-func (rebalanceMessageRepo) GetLatestSeq(context.Context, string, uint) (int64, error) { return 0, nil }
-func (rebalanceMessageRepo) GetLatestSeqs(context.Context, []types.PartitionInfo) (map[types.PartitionInfo]int64, error) {
-	return nil, nil
 }
 func (rebalanceMessageRepo) HasNew(context.Context, []message.FetchRequest) (bool, error) {
 	return false, nil

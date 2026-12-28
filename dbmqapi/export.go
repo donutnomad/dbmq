@@ -21,10 +21,6 @@ func RegisterAPIs(routes gin.IRouter, dashboardPath, apiPath, accessToken string
 	registerAPIs(routes, dashboardPath, []string{apiPath}, accessToken, newDeps(db), preHandlers...)
 }
 
-type name interface {
-	BasePath() string
-}
-
 type wrapperBasePath struct {
 	basePath string
 	gin.IRouter

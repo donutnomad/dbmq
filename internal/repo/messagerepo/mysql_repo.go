@@ -261,11 +261,6 @@ func topicsUnchanged(messages []*message.Message) string {
 	return condition.String()
 }
 
-func (r *mysqlRepo) Fetch(ctx context.Context, topic string, partition uint, afterSeq int64, limit int) ([]*message.Message, error) {
-	messages, _, err := r.FetchBatch(ctx, "", nil, []message.FetchRequest{{Topic: topic, Partition: partition, AfterSeq: afterSeq, Limit: limit}})
-	return messages, err
-}
-
 type messageRef struct{ id, seq, size int64 }
 
 // 一次拉取的消息体总字节数上限。没有上限的话，积压大消息时每次都在 PollFetchTimeout 内传输不完，会永远无法消费。
@@ -526,12 +521,6 @@ func (r *mysqlRepo) findMessages(ctx context.Context, serverID string, requests 
 		}
 	}
 	return found, query()
-}
-
-func (r *mysqlRepo) GetLatestSeq(ctx context.Context, topic string, partition uint) (int64, error) {
-	p := types.PartitionInfo{Topic: topic, Partition: partition}
-	seqs, err := r.GetLatestSeqs(ctx, []types.PartitionInfo{p})
-	return seqs[p], err
 }
 
 func (r *mysqlRepo) GetLatestSeqs(ctx context.Context, partitions []types.PartitionInfo) (map[types.PartitionInfo]int64, error) {

@@ -362,10 +362,10 @@ func TestProgress_RegisterKeepsExisting(t *testing.T) {
 	db := newDB(t)
 	progress := consumerprogressrepo.New(db)
 	p := types.PartitionInfo{Topic: "t"}
-	require.NoError(t, progress.CommitWithSubscriptionRegistration(bg, "g", 1, p, 100, 101))
-	require.NoError(t, progress.CommitWithSubscriptionRegistration(bg, "g", 2, p, 200, 201))
+	require.NoError(t, registerAt(bg, progress, "g", 1, p, 100, 101))
+	require.NoError(t, registerAt(bg, progress, "g", 2, p, 200, 201))
 	assert.EqualValues(t, 100, committed(t, db, "g", "t", 0))
-	require.NoError(t, progress.CommitOffset(bg, "g", 1, p, 150))
+	require.NoError(t, commitAt(bg, progress, "g", 1, p, 150))
 	assert.EqualValues(t, 150, committed(t, db, "g", "t", 0))
 }
 
@@ -444,8 +444,8 @@ func TestProgress_Commit(t *testing.T) {
 				}))
 			}
 
-			require.NoError(t, repo.BatchCommitOffsets(bg, "g", 5, map[types.PartitionInfo]int64{at(0): 1, at(3): 1, at(4): 9}))
-			require.NoError(t, repo.BatchCommitOffsets(bg, "g", 9, map[types.PartitionInfo]int64{at(1): 2}))
+			require.NoError(t, commitAll(bg, repo, "g", 5, map[types.PartitionInfo]int64{at(0): 1, at(3): 1, at(4): 9}))
+			require.NoError(t, commitAll(bg, repo, "g", 9, map[types.PartitionInfo]int64{at(1): 2}))
 			for range 2 { // 重复提交没有变化，不得误判
 				stale, err := commit(6, map[types.PartitionInfo]int64{at(0): 7, at(1): 7, at(2): 7, at(3): 7, at(4): 7}, nil)
 				require.NoError(t, err)
@@ -471,7 +471,7 @@ func TestProgress_Commit(t *testing.T) {
 			assert.Empty(t, progress)
 			assert.Equal(t, server, id)
 
-			require.NoError(t, repo.BatchCommitOffsets(bg, "", 5, map[types.PartitionInfo]int64{at(0): 1}))
+			require.NoError(t, commitAll(bg, repo, "", 5, map[types.PartitionInfo]int64{at(0): 1}))
 			progress, _, err = repo.GetCommittedOffsets(bg, "", []types.PartitionInfo{at(0)})
 			require.NoError(t, err)
 			assert.Len(t, progress, 1, "消费组名可以为空")
@@ -522,15 +522,4 @@ func TestCommit_ConcurrentMerged(t *testing.T) {
 	for p, list := range ms {
 		assert.Equal(t, list[rounds-1].Seq, committed(t, db, "g", "t", p))
 	}
-}
-
-// pollFor 在 d 内反复拉取，返回收到的全部消息
-func pollFor(t *testing.T, c *dbmq.Consumer, d time.Duration) (all []dbmq.ConsumerMessage) {
-	t.Helper()
-	for end := time.Now().Add(d); time.Now().Before(end); {
-		ms, err := c.Poll(bg, 200*time.Millisecond)
-		require.NoError(t, err)
-		all = append(all, ms...)
-	}
-	return all
 }
