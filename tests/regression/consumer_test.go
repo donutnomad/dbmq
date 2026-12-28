@@ -270,6 +270,17 @@ func TestFetch_SlowNetwork(t *testing.T) {
 		}
 		assert.Len(t, received, n)
 	}
+	t.Run("一次发送的消息大小悬殊", func(t *testing.T) {
+		t.Parallel()
+		db := newDB(t)
+		createTopic(t, db, "t", 1, nil)
+		ms := lo.Times(1000, func(i int) dbmq.ProducerMessage {
+			return dbmq.ProducerMessage{Topic: "t", Value: []byte(`"` + strings.Repeat("x", lo.Ternary(i < 31, 1<<20, 0)) + `"`)}
+		})
+		_, err := newProducer(t, db).SendBatch(bg, ms...)
+		require.NoError(t, err)
+		consume(t, db, dbmq.ConsumerConfig{DB: openSlow(t, db, 0, 5<<20)}, len(ms))
+	})
 	t.Run("大消息", func(t *testing.T) {
 		t.Parallel()
 		db := newDB(t)

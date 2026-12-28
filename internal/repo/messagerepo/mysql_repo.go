@@ -175,7 +175,9 @@ func insertChunks(pos []*MessagePO) iter.Seq[[]*MessagePO] {
 	}
 }
 
-// insertBatches 按自增步长推算已写入消息的 ID 并写入批次。步长不符或不满足 condition 时返回 false，此时没有写入任何批次
+// insertBatches 按自增步长推算已写入消息的 ID 并写入批次。步长不符或不满足 condition 时返回 false，此时没有写入任何批次。
+//
+// 批次的总大小超过 maxFetchBytes 后另起一个：拉取时按批次的平均大小估计，大小悬殊的消息在同一批次中时会严重低估，网络慢时一直超时
 func insertBatches(tx *gorm.DB, pos []*MessagePO, condition string, increment int64) (bool, error) {
 	var batches []BatchPO
 	for chunk := range insertChunks(pos) {
@@ -184,7 +186,7 @@ func insertBatches(tx *gorm.DB, pos []*MessagePO, condition string, increment in
 			po.ID = firstID + int64(i)*increment
 			if n := len(batches); n > 0 {
 				last := &batches[n-1]
-				if last.LastID+1 == po.ID && last.Topic == po.Topic && last.Partition == po.Partition && po.ID-last.FirstID < maxBatchSize {
+				if last.LastID+1 == po.ID && last.Topic == po.Topic && last.Partition == po.Partition && po.ID-last.FirstID < maxBatchSize && last.SizeBytes < maxFetchBytes {
 					last.LastID = po.ID
 					last.SizeBytes += int64(len(po.Body))
 					continue
