@@ -243,35 +243,6 @@ func TestPoll_RedeliveryTimeAccumulates(t *testing.T) {
 	})
 }
 
-// 处理一批的时间超过 timeout，处理完在另一个 goroutine 中提交：下一次 Poll 不得赶在提交之前重投整批。
-func TestPoll_SlowProcessingNotRedelivered(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 1, nil)
-	startCoordinator(t, db)
-	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g"}, "t")
-	waitReady(t, c)
-	p := newProducer(t, db)
-	const timeout = time.Second
-	for range 3 {
-		send(t, p, "t", 1)
-		ms := pollBatch(t, c, 1)
-		time.Sleep(timeout + 500*time.Millisecond)
-		done := make(chan error, 1)
-		go func() {
-			time.Sleep(300 * time.Millisecond)
-			done <- c.CommitMessages(bg, ms...)
-		}()
-		start := time.Now()
-		again, err := c.Poll(bg, timeout)
-		require.NoError(t, err)
-		if len(again) > 0 { // 数据库偶尔停顿，等满后仍未提交时可以重投
-			assert.GreaterOrEqual(t, time.Since(start), timeout, "提交之前重复投递")
-		}
-		require.NoError(t, <-done)
-	}
-}
-
 // 使用自定义 Waiter 且每次 Poll 的 ctx 期限不长于 timeout 时，消息仍须能收到。
 func TestPoll_CustomWaiterShortContext(t *testing.T) {
 	t.Parallel()
@@ -413,73 +384,5 @@ func TestPoll_LateNumbering(t *testing.T) {
 			require.Len(t, ms, 1)
 			assert.Less(t, time.Since(start), delay+5*time.Second)
 		})
-	}
-}
-
-// PollLoop 把消息交给另一个 goroutine 处理时，重新均衡后不得立即重新投递仍属于自己的分区中正在处理的消息；
-// 接管的分区中的消息则须立即投递
-func TestPollLoop_InFlightNotRedelivered(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 4, nil)
-	startCoordinator(t, db)
-	var mu sync.Mutex
-	received := map[string]map[int64]int{"a": {}, "b": {}}
-	count := func(id string) (messages, times int) {
-		mu.Lock()
-		defer mu.Unlock()
-		for _, n := range received[id] {
-			messages, times = messages+1, times+n
-		}
-		return
-	}
-	start := func(id string) *dbmq.Consumer {
-		c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g", ClientID: id}, "t")
-		waitReady(t, c)
-		go func() {
-			_ = c.PollLoop(bg, time.Minute, func(ms []dbmq.ConsumerMessage) { // 一直没有处理完
-				mu.Lock()
-				defer mu.Unlock()
-				for _, m := range ms {
-					received[id][m.ID]++
-				}
-			})
-		}()
-		return c
-	}
-	send(t, newProducer(t, db), "t", 20)
-	require.Eventually(t, func() bool { // 分几次编号时，同一分区后编号的要等先投递的提交后才投递
-		var n int64
-		require.NoError(t, db.Raw("SELECT COUNT(*) FROM mq_message_batches WHERE last_seq IS NULL").Scan(&n).Error)
-		return n == 0
-	}, readyTimeout, 10*time.Millisecond)
-	a := start("a")
-	require.Eventually(t, func() bool { n, _ := count("a"); return n == 20 }, readyTimeout, 10*time.Millisecond)
-	b := start("b")
-	waitAssigned(t, db, a, 2)
-	require.Eventually(t, func() bool { n, _ := count("b"); return n == 10 }, readyTimeout, 10*time.Millisecond, "移交的分区")
-	time.Sleep(3 * time.Second)
-	_, times := count("a")
-	assert.Equal(t, 20, times, "重新投递了正在处理的消息")
-	b.Close()
-	require.Eventually(t, func() bool { _, times := count("a"); return times == 30 }, readyTimeout, 10*time.Millisecond, "接管的分区")
-	time.Sleep(2 * time.Second)
-	_, times = count("a")
-	assert.Equal(t, 30, times, "重新投递了正在处理的消息")
-}
-
-func lastBeat(t *testing.T, db *gorm.DB, c *dbmq.Consumer) (at time.Time) {
-	t.Helper()
-	require.NoError(t, db.Raw("SELECT last_heartbeat FROM mq_consumer_heartbeats WHERE consumer_id = ?", c.ID()).Scan(&at).Error)
-	return at
-}
-
-// waitAssigned 等待 c 分到 n 个分区，且 c 已得知。与 waitOwned 不同，不会拉取消息
-func waitAssigned(t *testing.T, db *gorm.DB, c *dbmq.Consumer, n int) {
-	t.Helper()
-	require.Eventually(t, func() bool { return len(assignment(t, db, "g", c.ID())) == n }, readyTimeout, 20*time.Millisecond)
-	for range 2 { // 先写入心跳再读取分配，因此等到再下一次心跳
-		first := lastBeat(t, db, c)
-		require.Eventually(t, func() bool { return lastBeat(t, db, c) != first }, 15*time.Second, 10*time.Millisecond)
 	}
 }

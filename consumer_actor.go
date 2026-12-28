@@ -70,9 +70,6 @@ type ConsumerActor struct {
 	// 上次拉取到新消息以来，等待前用于重试的累计时间，访问约束同上。
 	// 没有 Coordinator 在编号时重试总是扑空，累计达到 maxNotifiedFetchRetry 后改为每 unnumberedRecheck 检查一次
 	retried time.Duration
-	// 本次 Poll 的开始时间，以及此前所有 Poll 的总时长，见 pollClock，访问约束同上
-	pollStart time.Time
-	polled    time.Duration
 	// 上次投递的时间，以及各分区上次拉取时是否还有没读完的消息，见 spaceOut，访问约束同上
 	deliveredAt time.Time
 	unread      map[types.PartitionInfo]bool
@@ -94,14 +91,11 @@ type ConsumerActor struct {
 	started         bool
 	lifecycleCtx    context.Context
 	lifecycleCancel context.CancelFunc
-	loopCtx         context.Context // 心跳与自动提交循环的生命周期：关闭时先等进行中的回调结束，期间仍须保持心跳
-	loopCancel      context.CancelFunc
 	pollPermit      chan struct{}
 	commitPermit    chan struct{} // 见 commit
 	commitCount     atomic.Int64  // 已开始的写入次数，在读取待提交的位置之前递增
-	commitDone      int64         // 最近成功的是第几次写入，仅由持有 commitPermit 的 goroutine 访问
-	commitFailing   time.Duration // 上次写入成功以来，失败的写入累计耗时，访问约束同上
-	commitTimedOut  int64         // 数据库无响应时，最近失败的是第几次写入，访问约束同上
+	commitLast      int64         // 最近完成的是第几次写入，仅由持有 commitPermit 的 goroutine 访问
+	commitErr       error         // 它的结果，访问约束同上
 	rebalanceMu     sync.Mutex
 	rebalanceCh     chan struct{}
 	progressCh      chan struct{} // 消费位置前进时关闭并重建，由 rebalanceMu 保护
@@ -119,8 +113,7 @@ type deliveredState struct {
 	maxSeq int64 // 其中最大的 seq
 	epoch  int64 // 投递时的 ConsumerActor.epoch
 	at     time.Time
-	clock  time.Duration // 投递时的 pollClock，见 redeliverIn
-	again  bool          // 是重新投递，见 spaceOut
+	again  bool // 是重新投递，见 spaceOut
 }
 
 // ConsumerActorOption 定义 ConsumerActor 的可选配置函数
@@ -175,7 +168,6 @@ func WithWaiter(waiter Waiter) ConsumerActorOption {
 // 可选参数 opts 用于自定义配置，如注入自定义的 Repo、Clock、Notifier 实现
 func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *ConsumerActor {
 	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
-	loopCtx, loopCancel := context.WithCancel(context.Background())
 	pollPermit := make(chan struct{}, 1)
 	pollPermit <- struct{}{}
 	commitPermit := make(chan struct{}, 1)
@@ -204,8 +196,6 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 		closed:          make(chan struct{}),
 		lifecycleCtx:    lifecycleCtx,
 		lifecycleCancel: lifecycleCancel,
-		loopCtx:         loopCtx,
-		loopCancel:      loopCancel,
 		pollPermit:      pollPermit,
 		commitPermit:    commitPermit,
 		rebalanceCh:     make(chan struct{}),
@@ -339,10 +329,10 @@ func (a *ConsumerActor) heartbeatLoop() {
 
 	for {
 		// 发送心跳命令
-		cmd := NewHeartbeatCmd(a.loopCtx)
+		cmd := NewHeartbeatCmd(a.lifecycleCtx)
 		result, err := sendCmd(a, cmd, cmd.ResultChan())
 		if err != nil {
-			if a.loopCtx.Err() != nil {
+			if a.lifecycleCtx.Err() != nil {
 				return
 			}
 			a.logger().Warn("心跳命令失败", "error", err, "consumer-id", a.id)
@@ -351,7 +341,7 @@ func (a *ConsumerActor) heartbeatLoop() {
 		}
 
 		select {
-		case <-a.loopCtx.Done():
+		case <-a.lifecycleCtx.Done():
 			return
 		default:
 		}
@@ -359,7 +349,7 @@ func (a *ConsumerActor) heartbeatLoop() {
 		// 等待下一次心跳
 		select {
 		case <-ticker.C():
-		case <-a.loopCtx.Done():
+		case <-a.lifecycleCtx.Done():
 			return
 		}
 	}
@@ -375,10 +365,10 @@ func (a *ConsumerActor) autoCommitLoop() {
 	for {
 		select {
 		case <-ticker.C():
-			if err := a.commit(a.loopCtx); err != nil && a.loopCtx.Err() == nil {
+			if err := a.commit(a.lifecycleCtx); err != nil && a.lifecycleCtx.Err() == nil {
 				a.logger().Error("自动提交失败", "error", err, "consumer-id", a.id)
 			}
-		case <-a.loopCtx.Done():
+		case <-a.lifecycleCtx.Done():
 			// 停止时不需要在这里提交，handleClose 已经负责最终提交
 			a.logger().Debug("自动提交循环收到停止信号", "consumer-id", a.id)
 			return
@@ -504,7 +494,7 @@ func (a *ConsumerActor) progressLost(progress []*consumerprogress.Progress, serv
 // 不等待处理：之后的命令都排在它后面
 func (a *ConsumerActor) reload(generationID uint, epoch int64) {
 	select {
-	case a.cmdCh <- NewReloadCmd(a.loopCtx, generationID, epoch):
+	case a.cmdCh <- NewReloadCmd(a.lifecycleCtx, generationID, epoch):
 	case <-a.stopCh:
 	}
 }
@@ -659,16 +649,12 @@ func (a *ConsumerActor) shutdown() {
 	// lifecycleCancel 必须早于取 startMu：Start 在 startMu 内检查 lifecycleCtx，
 	// 二者共同保证下方 started==false 分支不会与 run goroutine 并发写状态机。
 	a.lifecycleCancel()
-	// 期间心跳与自动提交照常进行，否则回调超过协调器的 HeartbeatTimeout 时，分区会被移交，剩余的消息由两个消费者同时处理
 	a.waitDeliveriesIdle()
-	a.loopCancel()
 
 	a.startMu.Lock()
 	started := a.started
 	a.startMu.Unlock()
 	if started {
-		// 等待进行中的提交，不再归还：下线后分区随即移交，新的持有者须能读到已提交的进度
-		<-a.commitPermit
 		cmd := NewCloseCmd()
 		_, _ = sendCmd(a, cmd, cmd.ResultChan())
 	} else if a.stateMachine.Transition(StateStopping) == nil {
@@ -750,13 +736,10 @@ func (a *ConsumerActor) uncommitted(snap PollSnapshotResult, p types.PartitionIn
 }
 
 // redeliverIn 返回再等多久就应重投未提交的消息；没有未提交的消息时 ok 为 false。
-//
-// 只累计在 Poll 中的时间，不含使用方处理消息的耗时：处理一批的时间超过 timeout、又在另一个 goroutine 中提交时，
-// 否则下一次 Poll 会赶在提交之前立即重投整批
 func (a *ConsumerActor) redeliverIn(snap PollSnapshotResult, timeout time.Duration) (left time.Duration, ok bool) {
 	for _, p := range snap.Assignment {
 		if d, uncommitted := a.uncommitted(snap, p); uncommitted {
-			if l := timeout - (a.pollClock() - d.clock); !ok || l < left {
+			if l := timeout - time.Since(d.at); !ok || l < left {
 				left, ok = l, true
 			}
 		}
@@ -764,14 +747,9 @@ func (a *ConsumerActor) redeliverIn(snap PollSnapshotResult, timeout time.Durati
 	return left, ok
 }
 
-// pollClock 返回至今在 Poll 中度过的总时长，只能在 Poll 中调用
-func (a *ConsumerActor) pollClock() time.Duration {
-	return a.polled + time.Since(a.pollStart)
-}
-
 // recordDelivery 记录即将返回给使用方的消息
 func (a *ConsumerActor) recordDelivery(snap PollSnapshotResult, messages []ConsumerMessage) {
-	now, clock := time.Now(), a.pollClock()
+	now := time.Now()
 	if len(messages) > 0 {
 		a.deliveredAt = now
 	}
@@ -782,7 +760,7 @@ func (a *ConsumerActor) recordDelivery(snap PollSnapshotResult, messages []Consu
 		}
 	}
 	for p, m := range last {
-		s := deliveredState{maxSeq: m.Seq, epoch: m.epoch, at: now, clock: clock}
+		s := deliveredState{maxSeq: m.Seq, epoch: m.epoch, at: now}
 		_, s.again = a.uncommitted(snap, p)
 		a.delivered[p] = s
 	}
@@ -793,9 +771,7 @@ func (a *ConsumerActor) recordDelivery(snap PollSnapshotResult, messages []Consu
 // 每个分区总是从已提交的位置开始拉取，因此会再次投递未提交的消息。不能只投递其后的新消息：
 // 使用方处理失败后不提交、继续 Poll，若随后提交了更新的消息，失败的消息就会被越过。
 // 有未提交消息的分区，距上次投递不足 redeliverAfter 时整个跳过，避免新消息频繁到达时反复重投。
-// 不能只累计在 Poll 中的时间（见 redeliverIn）：其他分区一直有新消息时，Poll 总是立即返回，失败的消息会永远不重投。
-// 因此处理一批的时间超过 timeout 且异步提交时，若其他分区有新消息，整批仍可能在提交之前重投。
-// 不要为此跳过上一次 Poll 刚返回的分区：处理慢时，失败的消息要多等一整批才能重试。
+// 不要跳过上一次 Poll 刚返回的分区：处理慢时，失败的消息要多等一整批才能重试。
 func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResult, redeliverAfter time.Duration) (messages []ConsumerMessage, fresh bool, err error) {
 	fetchCtx, cancel := context.WithTimeout(ctx, a.config.GetPollFetchTimeout())
 	defer cancel()
@@ -833,7 +809,7 @@ func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResu
 		for _, r := range requests {
 			p := types.PartitionInfo{Topic: r.Topic, Partition: r.Partition}
 			if d, ok := a.uncommitted(snap, p); ok {
-				d.clock = a.pollClock()
+				d.at = time.Now()
 				a.delivered[p] = d
 			}
 		}
@@ -1238,11 +1214,6 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 	a.startSeqs = startSeqs
 	a.committedSeqs = maps.Clone(offsets)
 	maps.Copy(a.consumedSeqs, offsets)
-	if a.config.EnableAutoCommit { // 已确认而未能写入的不再投递，留待之后写入
-		for p, seq := range a.offsetsToCommit {
-			a.consumedSeqs[p] = max(seq, a.consumedSeqs[p])
-		}
-	}
 
 	// 更新 generation 和分配
 	a.generationID = newGenerationID
@@ -1452,18 +1423,17 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 		return nil, err
 	}
 
-	a.pollStart = time.Now()
-	defer func() { a.polled += time.Since(a.pollStart) }()
+	pollStart := time.Now()
 	likely, err := a.spaceOut(pollCtx, timeout)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { // 无法连接数据库时会立即失败
 		if errors.As(err, new(*ErrFailedFetchMessage)) {
-			a.pauseBeforeError(pollCtx, a.pollStart, timeout)
+			a.pauseBeforeError(pollCtx, pollStart, timeout)
 		}
 	}()
-	deadline := a.pollStart.Add(timeout)
+	deadline := pollStart.Add(timeout)
 	if a.customWaiter && a.notifier == nil {
 		// 只在等待结束后拉取，不检查有没有新消息。若 ctx 的期限不大于 timeout，需跨多次 Poll 累计，否则永远不会拉取
 		deadline = deadline.Add(-min(a.waited, timeout))
@@ -1471,7 +1441,7 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 			if err == nil {
 				a.waited = 0
 			} else if pollCtx.Err() != nil {
-				a.waited += time.Since(a.pollStart)
+				a.waited += time.Since(pollStart)
 			}
 		}()
 	}
@@ -1497,7 +1467,7 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 			if !first || !errors.As(err, new(*ErrRebalanceInProgress)) {
 				return nil, err
 			}
-			a.pauseBeforeError(pollCtx, a.pollStart, timeout)
+			a.pauseBeforeError(pollCtx, pollStart, timeout)
 			return nil, cmp.Or(pollCtx.Err(), err)
 		}
 		if first {
@@ -1531,12 +1501,8 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 			return messages, err
 		}
 
-		// 直接拉取，省去一次检查。有分区可以重投时仍须检查：没有新消息时不能提前重投，否则它们可能正在处理；
-		// 也不能在拉取时排除它们，否则其他分区一直有新消息时，失败的消息永远不会重投
-		fetched := likely && !lo.SomeBy(snap.Assignment, func(p types.PartitionInfo) bool {
-			d, ok := a.uncommitted(snap, p)
-			return ok && time.Since(d.at) >= timeout
-		})
+		// 直接拉取，省去一次检查
+		fetched := likely
 		if fetched {
 			likely = false
 			messages, fresh, err := a.fetchMessages(pollCtx, snap, timeout)
@@ -1673,7 +1639,8 @@ func (a *ConsumerActor) inUserTx(ctx context.Context) bool {
 // commit 提交已确认的全部位置，返回 nil 时均已写入数据库；分区已移走的忽略。
 //
 // 在调用者 goroutine 中写入，不占用主循环，以免数据库缓慢时耽误心跳。
-// 同时只有一个在写入，其间确认的由下一个一并写入
+// 同时只有一个在写入，其间确认的由下一个一并写入，共用它的结果。否则并发提交时每次只写入刚确认的几个分区，次数很多；
+// 数据库无响应时，排队的也会逐个等到超时
 func (a *ConsumerActor) commit(ctx context.Context) error {
 	count := a.commitCount.Load()
 	select {
@@ -1684,37 +1651,33 @@ func (a *ConsumerActor) commit(ctx context.Context) error {
 	case <-a.stopCh:
 		return context.Canceled
 	}
-	if a.commitDone > count { // 已由排在前面的一并写入。再写入的话，并发提交时每次只会写入刚确认的几个分区，次数很多
-		return nil
+	if a.commitLast > count {
+		return a.commitErr
 	}
-	if a.commitTimedOut > count { // 数据库无响应时，若排队的逐个等到超时，Close 也要等它们全部结束
-		return fmt.Errorf("batch commit offsets: %w", context.DeadlineExceeded)
-	}
-	start, current := time.Now(), a.commitCount.Add(1)
+	current := a.commitCount.Add(1)
 	cmd := NewPrepareCommitCmd(ctx)
 	pending, err := sendCmd(a, cmd, cmd.ResultChan())
 	if err != nil || len(pending.Offsets) == 0 {
 		return err
 	}
+	err = a.writeProgress(ctx, pending)
+	if ctx.Err() == nil { // 因调用者自己的 ctx 到期而失败的，不影响其他提交
+		a.commitLast, a.commitErr = current, err
+	}
+	return err
+}
 
+func (a *ConsumerActor) writeProgress(ctx context.Context, pending PendingCommit) error {
 	commitCtx, cancel := context.WithTimeout(ctx, commitTimeout)
 	defer cancel()
 	stale, err := a.progressRepo.Commit(commitCtx, a.config.GroupID, pending.GenerationID, pending.ServerID, pending.Offsets)
 	if errors.Is(err, consumerprogress.ErrLost) {
-		a.commitFailing = 0
 		a.reload(pending.GenerationID, pending.Epoch)
 		return fmt.Errorf("the messages will be redelivered: %w", err)
 	}
 	if err != nil {
-		if ctx.Err() == nil {
-			// 按累计的耗时判断：DSN 设置了 readTimeout 等时，驱动会先于 commitCtx 超时；而只是偶尔超时，不应使排队的也失败
-			if a.commitFailing += time.Since(start); a.commitFailing >= commitTimeout {
-				a.commitTimedOut = current
-			}
-		}
 		return fmt.Errorf("batch commit offsets: %w", err)
 	}
-	a.commitDone, a.commitFailing = current, 0
 	// 已写入，ctx 到期也须登记。不等待处理：之后的命令都排在它后面，而主循环可能正在等待数据库
 	pending.Offsets = lo.OmitByKeys(pending.Offsets, stale)
 	select {

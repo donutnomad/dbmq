@@ -159,6 +159,7 @@ cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 - `binlog_format` 为 ROW 或 MIXED；`autocommit`、`completion_type` 保持默认
 - 所有服务的 DSN：`charset=utf8mb4`、`parseTime=true`，`loc` 一致并与会话 `time_zone` 相符。时区不要有夏令时
 - DSN 还应设置 `readTimeout`（长于最慢的语句）；通过 DNS 切换主库的，加 `rejectReadOnly=true`
+- DSN 还应设置 `innodb_lock_wait_timeout=5` 与 `lock_wait_timeout=10`（秒，MySQL 默认 50 秒与一年）：客户端超时后，语句仍在数据库中等锁，每次重试都多占一条连接。写入被挂起时（半同步等不到从库、磁盘写满、`mysqldump` 不带 `--single-transaction`），不设置的话每个消费者最多占 11～15 条，协调器则一直增加，实测 1 个消费者加 2 个协调器约 4 分钟占满 151 条。代价是同一连接池的业务语句也只等这么久
 - 连接池必须设置 `SetMaxIdleConns`（与 `SetMaxOpenConns` 相同）和 `SetConnMaxIdleTime`（短于 `wait_timeout`）：Go 默认只保留 2 个空闲连接，并发高时会耗尽本机端口
 - `max_connections` 留有余量：数据库的写入被挂起时，超时的语句仍占用连接
 - 异步复制的故障切换可能丢失最近的事务，不能接受时使用半同步复制，并设置 `innodb_flush_log_at_trx_commit=1`、`sync_binlog=1`

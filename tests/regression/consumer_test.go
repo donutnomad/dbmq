@@ -356,52 +356,6 @@ func TestClose_DuringHeartbeat(t *testing.T) {
 	assert.Zero(t, online, "已关闭的消费者仍为在线")
 }
 
-// Close 等待进行中的回调时，须保持心跳与自动提交：否则回调较长时分区会被移交，剩余的消息由两个消费者同时处理。
-func TestClose_KeepsHeartbeatDuringCallback(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 1, nil)
-	send(t, newProducer(t, db), "t", 2)
-	startCoordinator(t, db)
-	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g", ClientID: "c", ConsumeStrategy: dbmq.ConsumeFromEarliest,
-		EnableAutoCommit: true, AutoCommitInterval: 200 * time.Millisecond, HeartbeatInterval: 200 * time.Millisecond}, "t")
-	waitReady(t, c)
-	received, acknowledge, finish := make(chan []dbmq.ConsumerMessage), make(chan struct{}), make(chan struct{})
-	release := sync.OnceFunc(func() { close(finish) })
-	defer release()
-	go func() {
-		_ = c.PollLoop(bg, time.Second, func(ms []dbmq.ConsumerMessage) {
-			received <- ms
-			<-acknowledge
-			c.Acknowledge(ms...)
-			<-finish
-		})
-	}()
-	ms := <-received
-	closed := make(chan struct{})
-	go func() {
-		c.Close()
-		close(closed)
-	}()
-	time.Sleep(500 * time.Millisecond) // 等待 Close 开始
-	lastHeartbeat := func() (at time.Time) {
-		require.NoError(t, db.Table("mq_consumer_heartbeats").Where("offline = FALSE").Pluck("last_heartbeat", &at).Error)
-		return at
-	}
-	before := lastHeartbeat()
-	close(acknowledge)
-	require.Eventually(t, func() bool { return committed(t, db, "g", "t", 0) == ms[len(ms)-1].Seq }, 5*time.Second, 50*time.Millisecond, "回调期间确认的消息未提交")
-	require.Eventually(t, func() bool { return lastHeartbeat().After(before) }, 5*time.Second, 50*time.Millisecond, "没有心跳")
-	select {
-	case <-closed:
-		t.Fatal("回调尚未结束，Close 已返回")
-	default:
-	}
-	release()
-	<-closed
-	assert.True(t, lastHeartbeat().IsZero(), "关闭后仍在线")
-}
-
 // 消费组首次分到某个分区时，两个先后的持有者可能同时登记起始位置。后来者不得把位置推后，否则会跳过前者已收到而未提交的消息。
 func TestProgress_RegisterKeepsExisting(t *testing.T) {
 	t.Parallel()

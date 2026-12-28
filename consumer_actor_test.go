@@ -1213,44 +1213,6 @@ func TestConsumerActor_ProgressLost(t *testing.T) {
 	require.Equal(t, epoch, actor.validEpoch[p])
 }
 
-// 数据库只是偶尔很慢时，前面的写入失败不得使其他排队的提交也失败。
-func TestConsumerActor_Commit_QueuedAfterSlowFailures(t *testing.T) {
-	mocks := newMockConsumerRepos()
-	started := make(chan struct{})
-	writes := 0
-	mocks.progress.onCommit = func() error { // 同时只有一个在写入
-		if writes++; writes > 2 {
-			return nil
-		}
-		if writes == 1 {
-			close(started)
-		}
-		time.Sleep(1200 * time.Millisecond)
-		return errors.New("invalid connection")
-	}
-	actor := NewConsumerActor(ConsumerConfig{GroupID: "g"}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(NewFakeClock(time.Now())))
-	for p := range uint(5) {
-		actor.assignment = append(actor.assignment, types.PartitionInfo{Topic: "t", Partition: p})
-	}
-	actor.generationID = 1
-	actor.Start()
-	defer actor.Stop()
-	var failed atomic.Int32
-	commit := func(p uint) {
-		if actor.commitMessages(context.Background(), []ConsumerMessage{{Topic: "t", Partition: p, Seq: 1}}) != nil {
-			failed.Add(1)
-		}
-	}
-	var wg sync.WaitGroup
-	wg.Go(func() { commit(0) })
-	<-started
-	for p := uint(1); p < 5; p++ {
-		wg.Go(func() { commit(p) })
-	}
-	wg.Wait()
-	assert.EqualValues(t, 2, failed.Load(), "只有执行写入的两个提交应失败")
-}
-
 // 使用自定义 Waiter 且已等满 timeout 时，若重新均衡一直失败，Poll 不得空转。
 func TestConsumerActor_Poll_CustomWaiterNoSpin(t *testing.T) {
 	mocks := newMockConsumerRepos()
