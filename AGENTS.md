@@ -83,7 +83,7 @@ cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 ## 消费序号 seq
 
 - 自增 `id` 在 INSERT 时分配、COMMIT 后才可见，按 `id` 消费会越过“ID 更小但提交更晚”的消息而永久丢失。因此**消费位置用 `seq`，不能用 `id`**，雪花 ID 同样不行
-- 同一次写入中同一分区的连续消息对应 `mq_message_batches` 的一行，与消息在同一事务写入，最多 1000 条。批次内 `seq = last_seq - (last_id - id)`
+- 同一次写入中同一分区的连续消息对应 `mq_message_batches` 的一行，与消息在同一事务写入，最多 1000 条或约 1MB（拉取时按批次的平均大小估计，大小悬殊的不能放在同一批次）。批次内 `seq = last_seq - (last_id - id)`
 - 写入时 `last_seq` 为 NULL，提交后由编号器（`message.Repo.AssignSeqs`）统一编号，编号后才可消费。**没有 Coordinator 运行时，新消息不可消费**
 - **必须通过 `message.Repo.CreateBatch` 写入消息**：直接 INSERT `mq_messages` 的不会被消费，也不会被清理
 - 编号由计数行 `mq_message_sequence` 的行锁保证正确，与 Leader 无关；用单条自动提交的语句完成，**不能改为多语句事务**：持锁期间主机断电会使所有实例无法编号。例外是 `lagCandidates`，扫描期间必须持有该锁
@@ -141,6 +141,7 @@ cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 - 使用普通的 `PUBLISH`/`SUBSCRIBE`，**不要改用分片频道**：一个消费者的分区位于不同 slot。也**不要改用 go-redis 的 `PubSub.Channel`**：对端断电时它不会重连
 - 主循环中不能有访问 Redis 的阻塞操作。空闲的 Poll 每 5 秒检查一次新消息，**不能只依赖通知**：订阅正常时也可能收不到
 - 生产者对每个分区至少间隔 10 毫秒才通知一次。**不要在 Redis 中保存“已通知”之类的状态**：任何一方异常都会使通知长时间失效
+- 等待时忽略有未提交消息的分区的通知（`wait`），否则它的每条新消息都会使其他分区被反复查询
 - 收到通知也可能取不到消息（未编号，或使用方的事务尚未提交），此时逐次加倍地重试，**不要增加“有没有新消息”的单独查询**
 - 发送后立即退出的进程，退出前须调用 `Producer.Flush`
 

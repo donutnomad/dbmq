@@ -60,7 +60,6 @@ type ConsumerActor struct {
 	messageRepo   message.Repo
 	clock         Clock
 	notifier      Notifier
-	waiter        Waiter // 等待接口，封装通知或超时等待逻辑
 
 	// 以下字段仅由持有 pollPermit 的 goroutine 访问
 	delivered map[types.PartitionInfo]deliveredState // 各分区最近一次投递的情况（含未提交），是否仍有效见 uncommitted
@@ -165,13 +164,6 @@ func WithNotifier(notifier Notifier) ConsumerActorOption {
 	}
 }
 
-// WithWaiter 设置自定义的等待器实现，Poll 在没有消息时用它等待
-func WithWaiter(waiter Waiter) ConsumerActorOption {
-	return func(a *ConsumerActor) {
-		a.waiter = waiter
-	}
-}
-
 // NewConsumerActor 创建一个新的 ConsumerActor
 // 可选参数 opts 用于自定义配置，如注入自定义的 Repo、Clock、Notifier 实现
 func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *ConsumerActor {
@@ -223,15 +215,6 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 	// 应用可选配置
 	for _, opt := range opts {
 		opt(actor)
-	}
-
-	// 设置默认 waiter：如果有 notifier 则用 notifier，否则用 NoopWaiter
-	if actor.waiter == nil {
-		if actor.notifier != nil {
-			actor.waiter = actor.notifier
-		} else {
-			actor.waiter = NoopWaiter{}
-		}
 	}
 
 	// 验证消费策略
@@ -824,15 +807,27 @@ const pollErrorDelay = 100 * time.Millisecond
 // wait 等待到 timeout、收到通知、重新均衡，或有分区此前投递的消息已全部提交：其后的新消息可以投递了。
 // snap 之前捕获的 rebalanced、progressed 使其后的变化不会错过。notified 表示提前收到了通知
 func (a *ConsumerActor) wait(ctx context.Context, timeout time.Duration, snap PollSnapshotResult, rebalanced, progressed <-chan struct{}) (notified bool, err error) {
-	waitCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	start := time.Now()
-	wake := a.waiter.Wait(waitCtx, timeout) // 只调用一次：取消后重新等待可能丢失刚到达的通知
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	var notify <-chan types.PartitionInfo
+	if a.notifier != nil {
+		notify = a.notifier.NotifyCh()
+	}
+	skipped := false
 	for {
 		select {
-		case <-wake:
-			return time.Since(start) < timeout, ctx.Err()
+		case <-timer.C:
+			return false, ctx.Err()
+		case p := <-notify:
+			// 有未提交消息的分区，提交之前不投递它的新消息。不忽略的话，它的每条新消息都会使其他分区被反复查询
+			if _, ok := a.uncommitted(snap, p); ok {
+				skipped = true
+				continue
+			}
+			for len(notify) > 0 {
+				<-notify
+			}
+			return true, ctx.Err()
 		case <-rebalanced:
 			return false, nil
 		case <-progressed:
@@ -843,12 +838,13 @@ func (a *ConsumerActor) wait(ctx context.Context, timeout time.Duration, snap Po
 				_, after := a.uncommitted(now, p)
 				return before && !after
 			}) {
+				if skipped { // 其新消息可能尚未编号
+					a.recheck = notifiedRecheck
+				}
 				return false, err
 			}
 		case <-ctx.Done():
 			return false, ctx.Err()
-		case <-a.stopCh:
-			return false, context.Canceled
 		}
 	}
 }

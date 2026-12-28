@@ -123,11 +123,6 @@ func (c *Consumer) PollLoopTimeout(ctx context.Context, fn func(c *Consumer, las
 			continue
 		} else {
 			consecutiveFetchFailures = 0
-			select {
-			case <-c.actor.lifecycleDone():
-				return context.Canceled
-			default:
-			}
 			lastMessageCount = int64(len(messages))
 			if messages == nil {
 				timeA.Reset(500 * time.Millisecond)

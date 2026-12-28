@@ -171,14 +171,13 @@ func TestIntegration_TriggerRebalanceWakesPollLoop(t *testing.T) {
 		Value: integrationJSONValue("consume-after-rebalance"),
 	})
 	require.NoError(t, err)
-	// 协调器刚启动时最多晚约 500ms 编号。重新均衡后只立即拉取一次，之后由自定义的 waiter 阻塞，届时须已编号
+	// 协调器刚启动时最多晚约 500ms 编号。重新均衡后只立即拉取一次，之后一直等待，届时须已编号
 	require.Eventually(t, func() bool {
 		var unnumbered int64
 		return dbClient.Raw("SELECT COUNT(*) FROM mq_message_batches WHERE last_seq IS NULL").Scan(&unnumbered).Error == nil && unnumbered == 0
 	}, 10*time.Second, 10*time.Millisecond)
 
-	waiter := newBlockingWaiter()
-	defer close(waiter.release)
+	notifier := newWaitingNotifier()
 	consumerConfig := ConsumerConfig{
 		DB:                dbClient,
 		GroupID:           groupID,
@@ -186,7 +185,7 @@ func TestIntegration_TriggerRebalanceWakesPollLoop(t *testing.T) {
 		HeartbeatInterval: 100 * time.Millisecond,
 		ConsumeStrategy:   ConsumeFromEarliest,
 	}
-	actor := NewConsumerActor(consumerConfig, WithWaiter(waiter))
+	actor := NewConsumerActor(consumerConfig, WithNotifier(notifier))
 	actor.Start()
 	consumer := &Consumer{config: consumerConfig, actor: actor}
 	consumer.SubscribeTopics(topic)
@@ -205,7 +204,7 @@ func TestIntegration_TriggerRebalanceWakesPollLoop(t *testing.T) {
 	}()
 
 	select {
-	case <-waiter.waitCalled:
+	case <-notifier.waitCalled:
 	case <-time.After(3 * time.Second):
 		t.Fatal("PollLoop 未进入长等待")
 	}

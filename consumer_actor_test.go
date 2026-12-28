@@ -1175,10 +1175,10 @@ func TestConsumerActor_ProgressLost(t *testing.T) {
 	require.Equal(t, epoch, actor.validEpoch[p])
 }
 
-// 使用自定义 Waiter 且已等满 timeout 时，若重新均衡一直失败，Poll 不得空转。
-func TestConsumerActor_Poll_CustomWaiterNoSpin(t *testing.T) {
+// 已等满 timeout 时，若重新均衡一直失败，Poll 不得空转。
+func TestConsumerActor_Poll_FailingRebalanceNoSpin(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	actor := NewConsumerActor(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Hour}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithWaiter(NoopWaiter{}))
+	actor := NewConsumerActor(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Hour}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
 	actor.Start()
 	defer actor.Stop()
 	actor.SubscribeTopics("t")
@@ -1645,42 +1645,26 @@ func TestBug_CoordinatorRaceWindow(t *testing.T) {
 	})
 }
 
-// blockingWaiter 测试用 Waiter：Wait() 被调用时向 waitCalled 发信号（用于确认
-// Poll 已进入等待，消除 sleep 竞态），返回的 channel 由测试通过 release 控制
-type blockingWaiter struct {
+// waitingNotifier 在 Poll 进入等待时向 waitCalled 发信号，消除 sleep 竞态
+type waitingNotifier struct {
+	*FakeNotifier
 	waitCalled chan struct{}
-	release    chan struct{}
 }
 
-func newBlockingWaiter() *blockingWaiter {
-	return &blockingWaiter{
-		waitCalled: make(chan struct{}, 10),
-		release:    make(chan struct{}),
-	}
+func newWaitingNotifier() *waitingNotifier {
+	return &waitingNotifier{FakeNotifier: NewFakeNotifier(), waitCalled: make(chan struct{}, 10)}
 }
 
-func (w *blockingWaiter) Wait(ctx context.Context, timeout time.Duration) <-chan struct{} {
+func (n *waitingNotifier) NotifyCh() <-chan types.PartitionInfo {
 	select {
-	case w.waitCalled <- struct{}{}:
+	case n.waitCalled <- struct{}{}:
 	default:
 	}
-	ch := make(chan struct{})
-	if timeout <= 0 {
-		close(ch)
-		return ch
-	}
-	go func() {
-		select {
-		case <-w.release:
-		case <-ctx.Done():
-		}
-		close(ch)
-	}()
-	return ch
+	return n.FakeNotifier.NotifyCh()
 }
 
 // startReadyActorWithConfig 创建并驱动一个消费者到 Ready(gen=1, [test-topic:0]) 状态。
-func startReadyActorWithConfig(t *testing.T, mocks *mockConsumerRepos, fakeClock *FakeClock, waiter Waiter, config ConsumerConfig) *ConsumerActor {
+func startReadyActorWithConfig(t *testing.T, mocks *mockConsumerRepos, fakeClock *FakeClock, notifier Notifier, config ConsumerConfig) *ConsumerActor {
 	t.Helper()
 
 	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{
@@ -1690,7 +1674,7 @@ func startReadyActorWithConfig(t *testing.T, mocks *mockConsumerRepos, fakeClock
 		},
 	})
 
-	actor := NewConsumerActor(config, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock), WithWaiter(waiter))
+	actor := NewConsumerActor(config, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock), WithNotifier(notifier))
 
 	actor.Start()
 	actor.SubscribeTopics("test-topic")
@@ -1704,10 +1688,10 @@ func startReadyActorWithConfig(t *testing.T, mocks *mockConsumerRepos, fakeClock
 	return actor
 }
 
-// startReadyActorWithWaiter 使用默认测试配置创建 Ready actor。
-func startReadyActorWithWaiter(t *testing.T, mocks *mockConsumerRepos, fakeClock *FakeClock, waiter Waiter) *ConsumerActor {
+// startReadyActor 使用默认测试配置创建 Ready actor。
+func startReadyActor(t *testing.T, mocks *mockConsumerRepos, fakeClock *FakeClock, notifier Notifier) *ConsumerActor {
 	t.Helper()
-	return startReadyActorWithConfig(t, mocks, fakeClock, waiter, ConsumerConfig{
+	return startReadyActorWithConfig(t, mocks, fakeClock, notifier, ConsumerConfig{
 		GroupID:           "test-group",
 		HeartbeatInterval: time.Second,
 		ConsumeStrategy:   ConsumeFromEarliest,
@@ -1721,9 +1705,9 @@ func startReadyActorWithWaiter(t *testing.T, mocks *mockConsumerRepos, fakeClock
 func TestConsumerActor_HeartbeatNotBlockedByPoll(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	fakeClock := NewFakeClock(time.Now())
-	waiter := newBlockingWaiter()
+	notifier := newWaitingNotifier()
 
-	actor := startReadyActorWithWaiter(t, mocks, fakeClock, waiter)
+	actor := startReadyActor(t, mocks, fakeClock, notifier)
 	defer actor.Stop()
 
 	// 启动一个长时间等待的 Poll
@@ -1737,7 +1721,7 @@ func TestConsumerActor_HeartbeatNotBlockedByPoll(t *testing.T) {
 
 	// 等待 Poll 进入等待状态
 	select {
-	case <-waiter.waitCalled:
+	case <-notifier.waitCalled:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Poll 未进入等待状态")
 	}
@@ -1759,14 +1743,14 @@ func TestConsumerActor_HeartbeatNotBlockedByPoll(t *testing.T) {
 }
 
 // TestConsumerActor_Close_NotBlockedByPoll Poll 等待期间 Close 必须能及时完成。
-// 历史 bug：CloseCmd 排在阻塞的 PollCmd 之后，若 waiter 长时间不触发，
-// Close 会阻塞整个 Poll timeout（waiter 永不触发时死锁）。
+// 历史 bug：CloseCmd 排在阻塞的 PollCmd 之后，若一直没有通知，
+// Close 会阻塞整个 Poll timeout。
 func TestConsumerActor_Close_NotBlockedByPoll(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	fakeClock := NewFakeClock(time.Now())
-	waiter := newBlockingWaiter()
+	notifier := newWaitingNotifier()
 
-	actor := startReadyActorWithWaiter(t, mocks, fakeClock, waiter)
+	actor := startReadyActor(t, mocks, fakeClock, notifier)
 
 	pollResult := make(chan error, 1)
 	go func() {
@@ -1775,12 +1759,12 @@ func TestConsumerActor_Close_NotBlockedByPoll(t *testing.T) {
 	}()
 
 	select {
-	case <-waiter.waitCalled:
+	case <-notifier.waitCalled:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Poll 未进入等待状态")
 	}
 
-	// waiter 永不释放，Close 必须仍能在限定时间内完成
+	// 没有通知时，Close 必须仍能在限定时间内完成
 	closeDone := make(chan struct{})
 	go func() {
 		actor.Close()
@@ -1805,10 +1789,9 @@ func TestConsumerActor_Close_NotBlockedByPoll(t *testing.T) {
 func TestConsumerActor_Poll_RebalanceDuringWait(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	fakeClock := NewFakeClock(time.Now())
-	waiter := newBlockingWaiter()
-	defer close(waiter.release)
+	notifier := newWaitingNotifier()
 
-	actor := startReadyActorWithWaiter(t, mocks, fakeClock, waiter)
+	actor := startReadyActor(t, mocks, fakeClock, notifier)
 	defer actor.Stop()
 
 	pollResult := make(chan error, 1)
@@ -1818,7 +1801,7 @@ func TestConsumerActor_Poll_RebalanceDuringWait(t *testing.T) {
 	}()
 
 	select {
-	case <-waiter.waitCalled:
+	case <-notifier.waitCalled:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Poll 未进入等待状态")
 	}
@@ -1841,15 +1824,14 @@ func TestConsumerActor_Poll_RebalanceDuringWait(t *testing.T) {
 	}
 }
 
-// TestConsumerActor_Wait_AllWaitersWakeOnRebalance 验证
+// TestConsumerActor_Wait_AllWakeOnRebalance 验证
 // rebalance channel 的广播语义。Poll 入口会在此层之上串行化。
-func TestConsumerActor_Wait_AllWaitersWakeOnRebalance(t *testing.T) {
+func TestConsumerActor_Wait_AllWakeOnRebalance(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	fakeClock := NewFakeClock(time.Now())
-	waiter := newBlockingWaiter()
-	defer close(waiter.release)
+	notifier := newWaitingNotifier()
 
-	actor := startReadyActorWithWaiter(t, mocks, fakeClock, waiter)
+	actor := startReadyActor(t, mocks, fakeClock, notifier)
 	defer actor.Stop()
 	rebalanced := actor.rebalanced.wait()
 
@@ -1863,7 +1845,7 @@ func TestConsumerActor_Wait_AllWaitersWakeOnRebalance(t *testing.T) {
 
 	for range 2 {
 		select {
-		case <-waiter.waitCalled:
+		case <-notifier.waitCalled:
 		case <-time.After(2 * time.Second):
 			t.Fatal("Poll 未进入等待状态")
 		}
@@ -1882,7 +1864,7 @@ func TestConsumerActor_Wait_AllWaitersWakeOnRebalance(t *testing.T) {
 		case err := <-waitResults:
 			require.NoError(t, err)
 		case <-time.After(2 * time.Second):
-			t.Fatal("rebalance 未唤醒全部 waiter")
+			t.Fatal("rebalance 未唤醒全部等待者")
 		}
 	}
 }
@@ -1890,10 +1872,9 @@ func TestConsumerActor_Wait_AllWaitersWakeOnRebalance(t *testing.T) {
 func TestConsumerActor_Poll_SerializesConcurrentCalls(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	fakeClock := NewFakeClock(time.Now())
-	waiter := newBlockingWaiter()
-	defer close(waiter.release)
+	notifier := newWaitingNotifier()
 
-	actor := startReadyActorWithWaiter(t, mocks, fakeClock, waiter)
+	actor := startReadyActor(t, mocks, fakeClock, notifier)
 	defer actor.Stop()
 
 	firstResult := make(chan error, 1)
@@ -1903,7 +1884,7 @@ func TestConsumerActor_Poll_SerializesConcurrentCalls(t *testing.T) {
 	}()
 
 	select {
-	case <-waiter.waitCalled:
+	case <-notifier.waitCalled:
 	case <-time.After(2 * time.Second):
 		t.Fatal("第一个 Poll 未进入等待状态")
 	}
@@ -1914,7 +1895,7 @@ func TestConsumerActor_Poll_SerializesConcurrentCalls(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 
 	select {
-	case <-waiter.waitCalled:
+	case <-notifier.waitCalled:
 		t.Fatal("并发 Poll 进入了第二个等待流程")
 	default:
 	}
@@ -1939,10 +1920,9 @@ func TestConsumerActor_Poll_SerializesConcurrentCalls(t *testing.T) {
 func TestConsumerActor_Poll_CloseCancelsActiveAndQueuedCalls(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	fakeClock := NewFakeClock(time.Now())
-	waiter := newBlockingWaiter()
-	defer close(waiter.release)
+	notifier := newWaitingNotifier()
 
-	actor := startReadyActorWithWaiter(t, mocks, fakeClock, waiter)
+	actor := startReadyActor(t, mocks, fakeClock, notifier)
 
 	results := make(chan error, 2)
 	go func() {
@@ -1951,7 +1931,7 @@ func TestConsumerActor_Poll_CloseCancelsActiveAndQueuedCalls(t *testing.T) {
 	}()
 
 	select {
-	case <-waiter.waitCalled:
+	case <-notifier.waitCalled:
 	case <-time.After(2 * time.Second):
 		t.Fatal("第一个 Poll 未进入等待状态")
 	}
@@ -1981,7 +1961,7 @@ func TestConsumerActor_Poll_CloseCancelsActiveAndQueuedCalls(t *testing.T) {
 func TestConsumer_PollLoop_RetriesInternalFetchTimeout(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	fakeClock := NewFakeClock(time.Now())
-	actor := startReadyActorWithConfig(t, mocks, fakeClock, NoopWaiter{}, ConsumerConfig{
+	actor := startReadyActorWithConfig(t, mocks, fakeClock, nil, ConsumerConfig{
 		GroupID:           "test-group",
 		HeartbeatInterval: time.Second,
 		PollFetchTimeout:  20 * time.Millisecond,
@@ -2053,7 +2033,7 @@ func TestDefaultFetchRetryDelayBounds(t *testing.T) {
 func TestConsumer_PollLoop_FetchBackoffResetsAfterSuccess(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	fakeClock := NewFakeClock(time.Now())
-	actor := startReadyActorWithWaiter(t, mocks, fakeClock, NoopWaiter{})
+	actor := startReadyActor(t, mocks, fakeClock, nil)
 	defer actor.Close()
 
 	var fetchAttempt int
@@ -2098,7 +2078,7 @@ func TestConsumer_PollLoop_FetchBackoffResetsAfterSuccess(t *testing.T) {
 func TestConsumerActor_Poll_InternalFetchTimeoutPreservesCause(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	fakeClock := NewFakeClock(time.Now())
-	actor := startReadyActorWithConfig(t, mocks, fakeClock, NoopWaiter{}, ConsumerConfig{
+	actor := startReadyActorWithConfig(t, mocks, fakeClock, nil, ConsumerConfig{
 		GroupID:           "test-group",
 		HeartbeatInterval: time.Second,
 		PollFetchTimeout:  20 * time.Millisecond,
@@ -2120,7 +2100,7 @@ func TestConsumerActor_Poll_InternalFetchTimeoutPreservesCause(t *testing.T) {
 // 无法连接数据库时查询立即失败，Poll 须稍等再报错，否则使用方直接循环调用 Poll 时会空转
 func TestConsumerActor_Poll_PausesOnError(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	actor := startReadyActorWithWaiter(t, mocks, NewFakeClock(time.Now()), NoopWaiter{})
+	actor := startReadyActor(t, mocks, NewFakeClock(time.Now()), nil)
 	defer actor.Stop()
 	mocks.message.fetchBatchFn = func(context.Context, []message.FetchRequest) ([]*message.Message, error) {
 		return nil, errors.New("connection refused")
@@ -2144,7 +2124,7 @@ func TestConsumer_PollLoop_StopsOnParentCancellation(t *testing.T) {
 	t.Run("before poll", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
 		fakeClock := NewFakeClock(time.Now())
-		actor := startReadyActorWithWaiter(t, mocks, fakeClock, NoopWaiter{})
+		actor := startReadyActor(t, mocks, fakeClock, nil)
 		defer actor.Stop()
 
 		consumer := &Consumer{config: actor.config, actor: actor}
@@ -2159,7 +2139,7 @@ func TestConsumer_PollLoop_StopsOnParentCancellation(t *testing.T) {
 	t.Run("during fetch", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
 		fakeClock := NewFakeClock(time.Now())
-		actor := startReadyActorWithConfig(t, mocks, fakeClock, NoopWaiter{}, ConsumerConfig{
+		actor := startReadyActorWithConfig(t, mocks, fakeClock, nil, ConsumerConfig{
 			GroupID:           "test-group",
 			HeartbeatInterval: time.Second,
 			PollFetchTimeout:  time.Hour,
@@ -2203,10 +2183,9 @@ func TestConsumer_PollLoop_StopsOnParentCancellation(t *testing.T) {
 func TestConsumer_PollLoop_RebalanceFetchesWithoutLongWait(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	fakeClock := NewFakeClock(time.Now())
-	waiter := newBlockingWaiter()
-	defer close(waiter.release)
+	notifier := newWaitingNotifier()
 
-	actor := startReadyActorWithWaiter(t, mocks, fakeClock, waiter)
+	actor := startReadyActor(t, mocks, fakeClock, notifier)
 	defer actor.Stop()
 
 	consumer := &Consumer{config: actor.config, actor: actor}
@@ -2221,7 +2200,7 @@ func TestConsumer_PollLoop_RebalanceFetchesWithoutLongWait(t *testing.T) {
 	}()
 
 	select {
-	case <-waiter.waitCalled:
+	case <-notifier.waitCalled:
 	case <-time.After(2 * time.Second):
 		t.Fatal("PollLoop 未进入长等待")
 	}
@@ -2256,7 +2235,7 @@ func TestConsumer_PollLoop_RebalanceFetchesWithoutLongWait(t *testing.T) {
 // timeout 为 0 且没有消息时，PollLoop 不得不停地查询数据库。
 func TestConsumer_PollLoop_ZeroTimeoutDoesNotSpin(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	actor := startReadyActorWithWaiter(t, mocks, NewFakeClock(time.Now()), NoopWaiter{})
+	actor := startReadyActor(t, mocks, NewFakeClock(time.Now()), nil)
 	defer actor.Stop()
 	mocks.message.fetchBatchFn = func(context.Context, []message.FetchRequest) ([]*message.Message, error) {
 		return []*message.Message{}, nil
@@ -2413,7 +2392,7 @@ func TestConsumer_Poll_CommittedBacklogNotSpacedOut(t *testing.T) {
 // ctx 的期限很短时（定时任务、单个请求中调用），PollLoop 也能收到积压的消息。
 func TestConsumer_PollLoop_ShortContext(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	actor := startReadyActorWithWaiter(t, mocks, NewFakeClock(time.Now()), nil)
+	actor := startReadyActor(t, mocks, NewFakeClock(time.Now()), nil)
 	defer actor.Stop()
 	mocks.message.mu.Lock()
 	mocks.message.fetchedMessages = []*message.Message{{ID: 1, Seq: 1, Topic: "test-topic", Partition: 0}}
@@ -2433,7 +2412,7 @@ func TestConsumer_PollLoop_ShortContext(t *testing.T) {
 func TestConsumer_ContextHonoredWhileActorBusy(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	fakeClock := NewFakeClock(time.Now())
-	actor := startReadyActorWithWaiter(t, mocks, fakeClock, nil)
+	actor := startReadyActor(t, mocks, fakeClock, nil)
 	defer actor.Stop()
 	entered, release := make(chan struct{}), make(chan struct{})
 	defer close(release)
@@ -2469,7 +2448,7 @@ func TestConsumer_ContextHonoredWhileActorBusy(t *testing.T) {
 func TestConsumer_PollLoop_StopsWhenConsumerClosesDuringTimer(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	fakeClock := NewFakeClock(time.Now())
-	actor := startReadyActorWithWaiter(t, mocks, fakeClock, NoopWaiter{})
+	actor := startReadyActor(t, mocks, fakeClock, nil)
 	consumer := &Consumer{config: actor.config, actor: actor}
 	t.Cleanup(consumer.Close)
 
@@ -2499,7 +2478,7 @@ func TestConsumer_PollLoop_StopsWhenConsumerClosesDuringTimer(t *testing.T) {
 func TestConsumer_PollLoop_CloseDuringFetchPreventsDelivery(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	fakeClock := NewFakeClock(time.Now())
-	actor := startReadyActorWithConfig(t, mocks, fakeClock, NoopWaiter{}, ConsumerConfig{
+	actor := startReadyActorWithConfig(t, mocks, fakeClock, nil, ConsumerConfig{
 		GroupID:           "test-group",
 		HeartbeatInterval: time.Second,
 		PollFetchTimeout:  time.Hour,
@@ -2549,7 +2528,7 @@ func TestConsumer_PollLoop_CloseDuringFetchPreventsDelivery(t *testing.T) {
 func TestConsumer_CloseWaitsForInFlightCallback(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	fakeClock := NewFakeClock(time.Now())
-	actor := startReadyActorWithWaiter(t, mocks, fakeClock, NoopWaiter{})
+	actor := startReadyActor(t, mocks, fakeClock, nil)
 	mocks.message.fetchedMessages = []*message.Message{{ID: 45, Topic: "test-topic", Partition: 0}}
 	consumer := &Consumer{config: actor.config, actor: actor}
 
@@ -2604,11 +2583,11 @@ func TestConsumer_CloseWaitsForInFlightCallback(t *testing.T) {
 func TestConsumerActor_Poll_SameGenAssignmentChange_UsesNewAssignment(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	fakeClock := NewFakeClock(time.Now())
-	waiter := newBlockingWaiter()
+	notifier := newWaitingNotifier()
 
 	p1 := types.PartitionInfo{Topic: "test-topic", Partition: 1}
 
-	actor := startReadyActorWithWaiter(t, mocks, fakeClock, waiter) // Ready: gen=1, [p0]
+	actor := startReadyActor(t, mocks, fakeClock, notifier) // Ready: gen=1, [p0]
 	defer actor.Stop()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2619,7 +2598,7 @@ func TestConsumerActor_Poll_SameGenAssignmentChange_UsesNewAssignment(t *testing
 	}()
 
 	select {
-	case <-waiter.waitCalled:
+	case <-notifier.waitCalled:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Poll 未进入等待状态")
 	}
@@ -2634,7 +2613,7 @@ func TestConsumerActor_Poll_SameGenAssignmentChange_UsesNewAssignment(t *testing
 	require.NoError(t, err)
 
 	before := len(mocks.message.getFetchBatchCalls())
-	close(waiter.release)
+	notifier.Notify(types.PartitionInfo{})
 	require.Eventually(t, func() bool { return len(mocks.message.getFetchBatchCalls()) > before+1 }, 2*time.Second, 5*time.Millisecond)
 	cancel()
 
@@ -2657,14 +2636,14 @@ func TestConsumerActor_Poll_SameGenAssignmentChange_UsesNewAssignment(t *testing
 func TestConsumerActor_Poll_OffsetsTakenAfterWait(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	fakeClock := NewFakeClock(time.Now())
-	waiter := newBlockingWaiter()
+	notifier := newWaitingNotifier()
 
 	// 初始已提交位置为 10
 	mocks.progress.committedOffsets = []*consumerprogress.Progress{
 		{Topic: "test-topic", Partition: 0, LastConsumedSeq: 10},
 	}
 
-	actor := startReadyActorWithWaiter(t, mocks, fakeClock, waiter)
+	actor := startReadyActor(t, mocks, fakeClock, notifier)
 	defer actor.Stop()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2675,7 +2654,7 @@ func TestConsumerActor_Poll_OffsetsTakenAfterWait(t *testing.T) {
 	}()
 
 	select {
-	case <-waiter.waitCalled:
+	case <-notifier.waitCalled:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Poll 未进入等待状态")
 	}
@@ -2685,7 +2664,7 @@ func TestConsumerActor_Poll_OffsetsTakenAfterWait(t *testing.T) {
 	require.NoError(t, actor.CommitSync(context.Background()))
 
 	before := len(mocks.message.getFetchBatchCalls())
-	close(waiter.release)
+	notifier.Notify(types.PartitionInfo{})
 	require.Eventually(t, func() bool { return len(mocks.message.getFetchBatchCalls()) > before+1 }, 2*time.Second, 5*time.Millisecond)
 	cancel()
 
@@ -2964,7 +2943,7 @@ func TestConsumerActor_AutoCommitLoop(t *testing.T) {
 // 自动提交模式：确认后拉取位置立即前进；重平衡时先以旧代际提交，再读取新分配的进度。
 func TestConsumerActor_AutoCommit_AcknowledgeAndRebalance(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	actor := startReadyActorWithConfig(t, mocks, NewFakeClock(time.Now()), newBlockingWaiter(), ConsumerConfig{
+	actor := startReadyActorWithConfig(t, mocks, NewFakeClock(time.Now()), newWaitingNotifier(), ConsumerConfig{
 		GroupID:            "test-group",
 		HeartbeatInterval:  time.Second,
 		ConsumeStrategy:    ConsumeFromEarliest,
@@ -3188,4 +3167,45 @@ func TestConsumer_Poll_SpacingWithinDeadline(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	assert.InDelta(t, 1, (<-done).Seconds(), 0.3)
+}
+
+// 分区有未提交的消息时，它的新消息不得使其他分区被反复查询；提交后，新消息即使尚未编号也须很快收到。
+func TestConsumer_Poll_UncommittedPartitionNotified(t *testing.T) {
+	c, mocks, last := newSpacedActor(t, 10*time.Millisecond)
+	p := types.PartitionInfo{Topic: "t"}
+	var numbered atomic.Bool
+	fetch := mocks.message.fetchBatchFn
+	mocks.message.fetchBatchFn = func(ctx context.Context, requests []message.FetchRequest) ([]*message.Message, error) {
+		ms, err := fetch(ctx, requests)
+		return lo.Filter(ms, func(m *message.Message, _ int) bool { return m.Seq == 1 || numbered.Load() }), err
+	}
+	last[p] = 2
+	first, err := c.Poll(t.Context(), time.Minute)
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+
+	type result struct {
+		ms []ConsumerMessage
+		at time.Time
+	}
+	done := make(chan result, 1)
+	before := len(mocks.message.getFetchBatchCalls())
+	go func() {
+		ms, err := c.Poll(t.Context(), time.Minute)
+		assert.NoError(t, err)
+		done <- result{ms, time.Now()}
+	}()
+	for range 50 {
+		c.actor.notifier.(*FakeNotifier).Notify(p)
+		time.Sleep(10 * time.Millisecond)
+	}
+	assert.LessOrEqual(t, len(mocks.message.getFetchBatchCalls())-before, 1)
+
+	require.NoError(t, c.CommitMessages(t.Context(), first...))
+	time.Sleep(200 * time.Millisecond)
+	numbered.Store(true)
+	start := time.Now()
+	r := <-done
+	require.Len(t, r.ms, 1)
+	assert.Less(t, r.at.Sub(start), 500*time.Millisecond)
 }

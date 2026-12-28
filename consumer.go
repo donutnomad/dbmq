@@ -12,9 +12,6 @@ import (
 	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
 	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/interfaces"
-	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
-	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
-	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/logger"
 	"github.com/samber/lo"
 )
@@ -84,23 +81,7 @@ func NewConsumer(config ConsumerConfig, opts ...ConsumerOption) (*Consumer, erro
 		config.Redis = nil
 	}
 
-	config.AutoCommitInterval = config.GetAutoCommitInterval()
-
-	// 创建 Actor，使用自定义配置
-	actorOpts := make([]ConsumerActorOption, 0, len(opts)+2)
-
-	// 默认设置
-	if config.DB != nil {
-		actorOpts = append(actorOpts,
-			WithHeartbeatRepo(heartbeatrepo.New(config.DB)),
-			WithProgressRepo(consumerprogressrepo.New(config.DB)),
-			WithMessageRepo(messagerepo.New(config.DB)),
-		)
-	}
-	if config.NotificationEnabled && config.Redis != nil {
-		actorOpts = append(actorOpts, WithNotifier(NewRedisNotifier(config.Redis)))
-	}
-
+	actorOpts := make([]ConsumerActorOption, 0, len(opts))
 	// 将 ConsumerOption 转换为 ConsumerActorOption
 	for _, opt := range opts {
 		actorOpts = append(actorOpts, ConsumerActorOption(opt))

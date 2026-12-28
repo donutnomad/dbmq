@@ -17,32 +17,6 @@ import (
 	"github.com/samber/lo"
 )
 
-// NotifyMessage 表示从 Notifier 接收到的通知消息
-type NotifyMessage struct {
-	Partition types.PartitionInfo
-}
-
-// NoopWaiter 空实现，仅基于超时等待
-type NoopWaiter struct{}
-
-func (NoopWaiter) Wait(ctx context.Context, timeout time.Duration) <-chan struct{} {
-	ch := make(chan struct{}, 1)
-	go func() {
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-		case <-timer.C:
-		}
-		select {
-		case ch <- struct{}{}:
-		default:
-		}
-		close(ch)
-	}()
-	return ch
-}
-
 // RedisNotifier 基于 Redis PubSub 的 Notifier 实现
 //
 // 使用普通的 PUBLISH/SUBSCRIBE，Redis Cluster 会把消息广播到所有节点，因此无论订阅在哪个节点都能收到。
@@ -60,8 +34,7 @@ type RedisNotifier struct {
 	changed  chan struct{}       // channels 变化时关闭并重建
 	exited   chan struct{}       // 后台 goroutine 退出后关闭；未启动时为 nil
 
-	notifyCh chan NotifyMessage
-	waitCh   chan struct{} // 用于 Wait() 的 channel
+	notifyCh chan types.PartitionInfo
 	done     chan struct{}
 	closed   atomic.Bool
 }
@@ -81,8 +54,7 @@ func NewRedisNotifier(client redis.UniversalClient) *RedisNotifier {
 		redis:    client,
 		channels: make(map[string]struct{}),
 		changed:  make(chan struct{}),
-		notifyCh: make(chan NotifyMessage, 100),
-		waitCh:   make(chan struct{}, 1),
+		notifyCh: make(chan types.PartitionInfo, 100),
 		done:     make(chan struct{}),
 	}
 }
@@ -211,24 +183,23 @@ func (n *RedisNotifier) receive(channels []string, changed <-chan struct{}) erro
 				continue // 忽略无法解析的消息
 			}
 			select {
-			case n.notifyCh <- NotifyMessage{Partition: partition}:
+			case n.notifyCh <- partition:
 			default:
 				// channel 已满，丢弃消息
 			}
-			n.wake()
 		}
 	}
 }
 
 func (n *RedisNotifier) wake() {
 	select {
-	case n.waitCh <- struct{}{}:
+	case n.notifyCh <- types.PartitionInfo{}:
 	default:
 	}
 }
 
 // NotifyCh 返回通知 channel
-func (n *RedisNotifier) NotifyCh() <-chan NotifyMessage {
+func (n *RedisNotifier) NotifyCh() <-chan types.PartitionInfo {
 	return n.notifyCh
 }
 
@@ -257,32 +228,6 @@ func (n *RedisNotifier) Close() error {
 // IsHealthy 返回连接是否健康
 func (n *RedisNotifier) IsHealthy() bool {
 	return n.healthy.Load() && !n.closed.Load()
-}
-
-// Wait 等待通知到达或超时
-// 返回的 channel 在有通知、超时或 ctx 取消时会收到信号
-func (n *RedisNotifier) Wait(ctx context.Context, timeout time.Duration) <-chan struct{} {
-	ch := make(chan struct{}, 1)
-
-	go func() {
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-
-		select {
-		case <-ctx.Done():
-		case <-n.done:
-		case <-timer.C:
-		case <-n.waitCh:
-		}
-
-		select {
-		case ch <- struct{}{}:
-		default:
-		}
-		close(ch)
-	}()
-
-	return ch
 }
 
 // notifyChannel 构造 Pub/Sub 通知频道名（生产者发布与消费者订阅共用，保证两端一致）
@@ -323,8 +268,7 @@ func channelToPartition(channel string) (types.PartitionInfo, error) {
 // FakeNotifier 用于测试的 Notifier 实现
 type FakeNotifier struct {
 	mu           sync.Mutex
-	notifyCh     chan NotifyMessage
-	waitCh       chan struct{} // 用于 Wait() 的 channel
+	notifyCh     chan types.PartitionInfo
 	healthy      atomic.Bool
 	closed       atomic.Bool
 	subscribed   map[string]struct{}     // 已订阅的 channel 集合
@@ -335,8 +279,7 @@ type FakeNotifier struct {
 // NewFakeNotifier 创建一个新的 FakeNotifier
 func NewFakeNotifier() *FakeNotifier {
 	n := &FakeNotifier{
-		notifyCh:   make(chan NotifyMessage, 100),
-		waitCh:     make(chan struct{}, 1),
+		notifyCh:   make(chan types.PartitionInfo, 100),
 		subscribed: make(map[string]struct{}),
 	}
 	n.healthy.Store(true)
@@ -390,7 +333,7 @@ func (n *FakeNotifier) Unsubscribe(partitions []types.PartitionInfo) error {
 }
 
 // NotifyCh 返回通知 channel
-func (n *FakeNotifier) NotifyCh() <-chan NotifyMessage {
+func (n *FakeNotifier) NotifyCh() <-chan types.PartitionInfo {
 	return n.notifyCh
 }
 
@@ -412,47 +355,15 @@ func (n *FakeNotifier) IsHealthy() bool {
 	return n.healthy.Load() && !n.closed.Load()
 }
 
-// Wait 等待通知到达或超时
-// 返回的 channel 在有通知、超时或 ctx 取消时会收到信号
-func (n *FakeNotifier) Wait(ctx context.Context, timeout time.Duration) <-chan struct{} {
-	ch := make(chan struct{}, 1)
-
-	go func() {
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-
-		select {
-		case <-ctx.Done():
-		case <-timer.C:
-		case <-n.waitCh:
-		}
-
-		select {
-		case ch <- struct{}{}:
-		default:
-		}
-		close(ch)
-	}()
-
-	return ch
-}
-
 // Notify 手动触发通知（用于测试）
 func (n *FakeNotifier) Notify(partition types.PartitionInfo) bool {
 	if n.closed.Load() {
 		return false
 	}
 
-	// 发送到 waitCh（非阻塞）
-	select {
-	case n.waitCh <- struct{}{}:
-	default:
-		// channel 已满，忽略
-	}
-
 	// 发送到 notifyCh
 	select {
-	case n.notifyCh <- NotifyMessage{Partition: partition}:
+	case n.notifyCh <- partition:
 		return true
 	default:
 		return false // channel 已满

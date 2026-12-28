@@ -77,7 +77,7 @@ func TestNotifier_FakeNotifier_Notify(t *testing.T) {
 	// 接收通知
 	select {
 	case msg := <-n.NotifyCh():
-		assert.Equal(t, partition, msg.Partition)
+		assert.Equal(t, partition, msg)
 	case <-time.After(100 * time.Millisecond):
 		t.Fatal("expected notification but none received")
 	}
@@ -104,7 +104,7 @@ func TestNotifier_FakeNotifier_NotifyMultiple(t *testing.T) {
 	for range len(partitions) {
 		select {
 		case msg := <-n.NotifyCh():
-			received = append(received, msg.Partition)
+			received = append(received, msg)
 		case <-time.After(100 * time.Millisecond):
 			t.Fatalf("expected %d notifications but only received %d", len(partitions), len(received))
 		}

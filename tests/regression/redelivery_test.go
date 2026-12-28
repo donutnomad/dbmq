@@ -243,13 +243,13 @@ func TestPoll_RedeliveryTimeAccumulates(t *testing.T) {
 	})
 }
 
-// 使用自定义 Waiter 且每次 Poll 的 ctx 期限不长于 timeout 时，消息仍须能收到。
-func TestPoll_CustomWaiterShortContext(t *testing.T) {
+// 每次 Poll 的 ctx 期限不长于 timeout 时，消息仍须能收到。
+func TestPoll_ShortContext(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	startCoordinator(t, db)
-	c, err := dbmq.NewConsumer(dbmq.ConsumerConfig{DB: db, GroupID: "g", HeartbeatInterval: 200 * time.Millisecond}, dbmq.ConsumerOption(dbmq.WithWaiter(dbmq.NoopWaiter{})))
+	c, err := dbmq.NewConsumer(dbmq.ConsumerConfig{DB: db, GroupID: "g", HeartbeatInterval: 200 * time.Millisecond})
 	require.NoError(t, err)
 	t.Cleanup(c.Close)
 	c.SubscribeTopics("t")
