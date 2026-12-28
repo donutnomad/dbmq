@@ -6,23 +6,6 @@ import "time"
 // Cluster DTOs
 // =============================================================================
 
-// ClusterStats 集群统计数据
-type ClusterStats struct {
-	TopicCount      int       // Topic 总数
-	PartitionCount  int       // 分区总数
-	MessageCount    int64     // 消息总数
-	ConsumerGroups  int       // 消费组数量
-	ActiveConsumers int       // 活跃消费者数量
-	Timestamp       time.Time // 统计时间戳
-}
-
-// BrokerStats Broker 统计数据
-type BrokerStats struct {
-	TopicCount     int   // Topic 数量
-	PartitionCount int   // 分区数量
-	MessageCount   int64 // 消息总数
-}
-
 type TableStats struct {
 	EstimatedRows int64 `gorm:"column:estimated_rows"` // 估算行数
 	TotalBytes    int64 `gorm:"column:total_bytes"`    // 数据和索引总大小
@@ -242,27 +225,9 @@ type PartitionLagMetrics struct {
 
 // ClusterMetrics 集群级别监控指标 DTO
 type ClusterMetrics struct {
-	ClusterID       string    `json:"clusterId"`
-	BrokerCount     int       `json:"brokerCount"`
-	TopicCount      int       `json:"topicCount"`
-	PartitionCount  int       `json:"partitionCount"`
-	MessageCount    int64     `json:"messageCount"`
-	SizeBytes       int64     `json:"sizeBytes"` // 消息表的数据与索引大小
-	ConsumerGroups  int       `json:"consumerGroups"`
-	ActiveConsumers int       `json:"activeConsumers"`
-	Timestamp       time.Time `json:"timestamp"`
-}
-
-// BrokerMetrics Broker 监控指标 DTO
-type BrokerMetrics struct {
-	BrokerID       int       `json:"brokerId"`
-	Host           string    `json:"host"`
-	Port           int       `json:"port"`
-	IsController   bool      `json:"isController"`
-	TopicCount     int       `json:"topicCount"`
-	PartitionCount int       `json:"partitionCount"`
-	MessageCount   int64     `json:"messageCount"`
-	Uptime         int64     `json:"uptime"`
-	Version        string    `json:"version"`
-	LastUpdated    time.Time `json:"lastUpdated"`
+	TopicCount     int   `json:"topicCount"`
+	PartitionCount int   `json:"partitionCount"`
+	MessageCount   int64 `json:"messageCount"`
+	SizeBytes      int64 `json:"sizeBytes"` // 消息表的数据与索引大小
+	ConsumerGroups int   `json:"consumerGroups"`
 }

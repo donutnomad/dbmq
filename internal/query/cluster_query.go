@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/interfaces"
-	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
 	"gorm.io/gorm"
@@ -13,16 +12,8 @@ import (
 
 // ClusterQuery 集群级别查询接口
 type ClusterQuery interface {
-	// GetClusterStats 获取集群统计信息
-	GetClusterStats(ctx context.Context) (*ClusterStats, error)
-	// GetBrokerStats 获取 Broker 统计信息
-	GetBrokerStats(ctx context.Context) (*BrokerStats, error)
-	// GetActiveConsumerCount 获取活跃消费者数量
-	GetActiveConsumerCount(ctx context.Context, heartbeatTimeout time.Duration) (int, error)
 	// GetClusterMetrics 获取集群完整监控指标
 	GetClusterMetrics(ctx context.Context) (*ClusterMetrics, error)
-	// GetBrokerMetrics 获取 Broker 完整监控指标
-	GetBrokerMetrics(ctx context.Context, startTime func() int64) (*BrokerMetrics, error)
 	// GetTopicSummaryStats 获取 Topic 和分区汇总统计
 	GetTopicSummaryStats(ctx context.Context) (*TopicSummaryStats, error)
 	// GetConsumerGroupCount 获取消费组数量
@@ -33,7 +24,8 @@ type ClusterQuery interface {
 
 // clusterQueryMySQL 集群查询 MySQL 实现
 type clusterQueryMySQL struct {
-	db interfaces.DB
+	db       interfaces.DB
+	messages cached[int64] // 消息总数
 }
 
 const topicSummaryStatsSelectSQL = "COUNT(*) AS topic_count, COALESCE(SUM(partition_count), 0) AS partition_count"
@@ -42,24 +34,6 @@ const consumerGroupCountTable = "mq_consumer_group_generations"
 // NewClusterQuery 创建集群查询实例
 func NewClusterQuery(db interfaces.DB) ClusterQuery {
 	return &clusterQueryMySQL{db: db}
-}
-
-// getBasicStats 获取基础统计信息 (抽取的共享方法)
-func (q *clusterQueryMySQL) getBasicStats(ctx context.Context) (topicCount int, partitionCount int, messageCount int64, err error) {
-	var topics []topicrepo.TopicPO
-	if err = q.db.WithContext(ctx).Find(&topics).Error; err != nil {
-		return
-	}
-
-	topicCount = len(topics)
-	for _, topic := range topics {
-		partitionCount += int(topic.PartitionCount)
-	}
-
-	// 从批次表累加，远少于逐条统计消息表
-	err = q.db.WithContext(ctx).Model(&messagerepo.BatchPO{}).
-		Select("COALESCE(SUM(last_id - first_id + 1), 0)").Scan(&messageCount).Error
-	return
 }
 
 func (q *clusterQueryMySQL) GetMessageTableStats(ctx context.Context) (*TableStats, error) {
@@ -112,51 +86,18 @@ func (q *clusterQueryMySQL) GetConsumerGroupCount(ctx context.Context) (int, err
 	return int(count), nil
 }
 
-// GetClusterStats 获取集群统计信息
-func (q *clusterQueryMySQL) GetClusterStats(ctx context.Context) (*ClusterStats, error) {
-	topicCount, partitionCount, messageCount, err := q.getBasicStats(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	return &ClusterStats{
-		TopicCount:     topicCount,
-		PartitionCount: partitionCount,
-		MessageCount:   messageCount,
-		Timestamp:      time.Now(),
-	}, nil
-}
-
-// GetBrokerStats 获取 Broker 统计信息
-func (q *clusterQueryMySQL) GetBrokerStats(ctx context.Context) (*BrokerStats, error) {
-	topicCount, partitionCount, messageCount, err := q.getBasicStats(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	return &BrokerStats{
-		TopicCount:     topicCount,
-		PartitionCount: partitionCount,
-		MessageCount:   messageCount,
-	}, nil
-}
-
-// GetActiveConsumerCount 获取活跃消费者数量
-func (q *clusterQueryMySQL) GetActiveConsumerCount(ctx context.Context, heartbeatTimeout time.Duration) (int, error) {
-	var count int64
-	err := q.db.WithContext(ctx).Model(&heartbeatrepo.HeartbeatPO{}).
-		Where("offline = FALSE AND last_heartbeat > NOW(3) - INTERVAL ? MICROSECOND", heartbeatTimeout.Microseconds()).
-		Count(&count).Error
-	if err != nil {
-		return 0, err
-	}
-	return int(count), nil
-}
-
 // GetClusterMetrics 获取集群完整监控指标
 func (q *clusterQueryMySQL) GetClusterMetrics(ctx context.Context) (*ClusterMetrics, error) {
-	// 获取集群统计信息
-	clusterStats, err := q.GetClusterStats(ctx)
+	topics, err := q.GetTopicSummaryStats(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// 需要扫描整个批次表，而页面会自动刷新，因此缓存结果
+	messages, err := q.messages.get(ctx, 50, time.Minute, func() (n int64, err error) {
+		err = q.db.WithContext(ctx).Model(&messagerepo.BatchPO{}).
+			Select("COALESCE(SUM(last_id - first_id + 1), 0)").Scan(&n).Error
+		return n, err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -170,50 +111,11 @@ func (q *clusterQueryMySQL) GetClusterMetrics(ctx context.Context) (*ClusterMetr
 		return nil, err
 	}
 
-	// 获取活跃消费者数量
-	activeConsumers, err := q.GetActiveConsumerCount(ctx, 30*time.Second)
-	if err != nil {
-		return nil, err
-	}
-
 	return &ClusterMetrics{
-		ClusterID:       "dbmq-cluster",
-		BrokerCount:     1, // DBMQ 是单实例
-		TopicCount:      clusterStats.TopicCount,
-		PartitionCount:  clusterStats.PartitionCount,
-		MessageCount:    clusterStats.MessageCount,
-		SizeBytes:       table.TotalBytes,
-		ConsumerGroups:  groups,
-		ActiveConsumers: activeConsumers,
-		Timestamp:       clusterStats.Timestamp,
-	}, nil
-}
-
-// GetBrokerMetrics 获取 Broker 完整监控指标
-func (q *clusterQueryMySQL) GetBrokerMetrics(ctx context.Context, startTime func() int64) (*BrokerMetrics, error) {
-	brokerStats, err := q.GetBrokerStats(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	var uptime int64
-	if startTime != nil {
-		uptime = time.Now().Unix() - startTime()
-	} else {
-		// 默认 24 小时
-		uptime = int64(24 * time.Hour.Seconds())
-	}
-
-	return &BrokerMetrics{
-		BrokerID:       0,
-		Host:           "localhost",
-		Port:           9092,
-		IsController:   true,
-		TopicCount:     brokerStats.TopicCount,
-		PartitionCount: brokerStats.PartitionCount,
-		MessageCount:   brokerStats.MessageCount,
-		Version:        "",
-		LastUpdated:    time.Now(),
-		Uptime:         uptime,
+		TopicCount:     topics.TopicCount,
+		PartitionCount: topics.PartitionCount,
+		MessageCount:   messages,
+		SizeBytes:      table.TotalBytes,
+		ConsumerGroups: groups,
 	}, nil
 }

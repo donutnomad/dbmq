@@ -37,15 +37,6 @@ type Deps struct {
 	StartTime            func() int64 // 返回启动时间戳（秒）
 }
 
-func (d *Deps) GetBrokerMetrics(ctx context.Context) (*query.BrokerMetrics, error) {
-	result, err := d.ClusterQuery.GetBrokerMetrics(ctx, d.StartTime)
-	if err != nil {
-		return nil, err
-	}
-	result.Version = dbmq.Version()
-	return result, nil
-}
-
 // checkGroup 消费组不存在时返回 404，以免写错名称时误以为没有积压或已删除
 func (d *Deps) checkGroup(ctx context.Context, groupID string) error {
 	exists, err := d.ConsumerQuery.GroupExists(ctx, groupID)

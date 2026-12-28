@@ -3,6 +3,9 @@ package dbmqapi
 import (
 	"context"
 	"fmt"
+	"time"
+
+	"github.com/donutnomad/dbmq"
 )
 
 // ClusterAPI 集群管理 API
@@ -55,18 +58,12 @@ func (a *clusterAPI) GetMetrics(ctx context.Context, clusterId string) (ClusterM
 }
 
 func (a *clusterAPI) GetBrokers(ctx context.Context, clusterId string) ([]BrokerResp, error) {
-	metrics, err := a.deps.GetBrokerMetrics(ctx)
-	if err != nil {
-		return nil, err
-	}
-
 	return []BrokerResp{
 		{
-			BrokerID: metrics.BrokerID,
-			Host:     metrics.Host,
-			Port:     metrics.Port,
-			Version:  metrics.Version,
-			Uptime:   fmt.Sprintf("%ds", metrics.Uptime),
+			Host:    "localhost",
+			Port:    9092,
+			Version: dbmq.Version(),
+			Uptime:  fmt.Sprintf("%ds", time.Now().Unix()-a.deps.StartTime()),
 		},
 	}, nil
 }

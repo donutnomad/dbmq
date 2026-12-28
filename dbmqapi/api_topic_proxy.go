@@ -68,17 +68,6 @@ func (a *topicProxyAPI) GetPartitions(ctx context.Context, topicName string) ([]
 	return result, nil
 }
 
-func (a *topicProxyAPI) ListBrokers(ctx context.Context) ([]BrokerResp, error) {
-	metrics, err := a.deps.GetBrokerMetrics(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	return []BrokerResp{
-		{
-			BrokerID: metrics.BrokerID,
-			Host:     metrics.Host,
-			Port:     metrics.Port,
-		},
-	}, nil
+func (a *topicProxyAPI) ListBrokers(context.Context) ([]BrokerResp, error) {
+	return []BrokerResp{{Host: "localhost", Port: 9092}}, nil
 }
