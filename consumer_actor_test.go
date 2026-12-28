@@ -1833,12 +1833,13 @@ func TestConsumerActor_Wait_AllWakeOnRebalance(t *testing.T) {
 
 	actor := startReadyActor(t, mocks, fakeClock, notifier)
 	defer actor.Stop()
-	rebalanced := actor.rebalanced.wait()
+	snap, err := actor.pollSnapshot(context.Background())
+	require.NoError(t, err)
 
 	waitResults := make(chan error, 2)
 	for range 2 {
 		go func() {
-			_, err := actor.wait(context.Background(), time.Hour, PollSnapshotResult{}, rebalanced, nil)
+			_, err := actor.wait(context.Background(), time.Hour, snap)
 			waitResults <- err
 		}()
 	}
@@ -1856,7 +1857,7 @@ func TestConsumerActor_Wait_AllWakeOnRebalance(t *testing.T) {
 		AssignedPartitions: []types.PartitionInfo{{Topic: "test-topic", Partition: 0}},
 	})
 	cmd := NewHeartbeatCmd(context.Background())
-	_, err := sendCmd(actor, cmd, cmd.ResultChan())
+	_, err = sendCmd(actor, cmd, cmd.ResultChan())
 	require.NoError(t, err)
 
 	for range 2 {

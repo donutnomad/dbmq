@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -42,7 +41,7 @@ type mysqlRepo struct {
 	// 服务端 auto_increment_increment 的缓存，见 CreateBatch
 	idIncrement atomic.Int64
 
-	assignMu      sync.Mutex // 保护以下字段，见 AssignSeqs
+	// 以下字段仅由 AssignSeqs 访问，它不能并发调用
 	purgeLagging  bool
 	nextPurgeLook time.Time
 	lagPage       int
@@ -688,8 +687,6 @@ func deleteByIDs(tx *gorm.DB, table string, ids []int64, where string, args ...a
 // 若同时有未提交的写入，一致性读还要逐条回表判断可见性，空查也需数百毫秒。
 // 此时改用 assignPurgeLagging，平时仍用只需一次往返的查询。
 func (r *mysqlRepo) AssignSeqs(ctx context.Context, limit int) (n int, err error) {
-	r.assignMu.Lock()
-	defer r.assignMu.Unlock()
 	// 删除 Topic 时可能死锁
 	if !r.purgeLagging {
 		start := time.Now()

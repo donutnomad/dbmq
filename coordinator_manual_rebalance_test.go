@@ -68,9 +68,7 @@ func newTestSnapshotInfo(matchResult map[string][]types.PartitionInfo) (*snapsho
 }
 
 func testCanRebalance(ctx context.Context, snapshots *snapshotInfo, repo *mockManualAssignmentRepo, groupID string, consumers []*heartbeat.Heartbeat, partitionHash string, currentGenerationID uint) bool {
-	snapshots.mu.Lock()
 	snapshot := snapshots.groupSnapshots[utils.FoldCase(groupID)]
-	snapshots.mu.Unlock()
 
 	return canRebalance(ctx, snapshot, repo, groupID, consumers, partitionHash, currentGenerationID)
 }
@@ -366,8 +364,7 @@ func TestCoordinatorTask_TryRebalance_StableSnapshotSkipsGenerationIncrement(t *
 			HeartbeatTimeout: 30 * time.Second,
 			RebalanceTimeout: time.Second,
 		},
-		rebalancingLocks: newGroupLocks(),
-		snapshotInfo:     newSnapshotInfo(),
+		snapshotInfo: newSnapshotInfo(),
 		repos: repos{
 			topicRepo:            &rebalanceTopicRepo{topics: []*topic.Topic{{Name: topicName, PartitionCount: 1}}},
 			messageRepo:          rebalanceMessageRepo{},
@@ -399,9 +396,8 @@ func TestCoordinatorTask_TryRebalance_ServerChanged(t *testing.T) {
 	groupRepo := &rebalanceGroupRepo{heartbeats: consumers, serverID: "a"}
 	heartbeatRepo := &rebalanceHeartbeatRepo{active: consumers, serverID: "a"}
 	task := &coordinatorTask{
-		cfg:              &CoordinatorConfig{HeartbeatTimeout: 30 * time.Second, RebalanceTimeout: time.Second},
-		rebalancingLocks: newGroupLocks(),
-		snapshotInfo:     newSnapshotInfo(),
+		cfg:          &CoordinatorConfig{HeartbeatTimeout: 30 * time.Second, RebalanceTimeout: time.Second},
+		snapshotInfo: newSnapshotInfo(),
 		repos: repos{
 			topicRepo:            &rebalanceTopicRepo{topics: []*topic.Topic{{Name: "t", PartitionCount: 1}}},
 			heartbeatRepo:        heartbeatRepo,
@@ -778,8 +774,7 @@ func TestCoordinatorTask_TryRebalance_HeartbeatRowRecreated_ForcesRebalance(t *t
 			HeartbeatTimeout: 30 * time.Second,
 			RebalanceTimeout: time.Second,
 		},
-		rebalancingLocks: newGroupLocks(),
-		snapshotInfo:     newSnapshotInfo(),
+		snapshotInfo: newSnapshotInfo(),
 		repos: repos{
 			topicRepo:            &rebalanceTopicRepo{topics: []*topic.Topic{{Name: topicName, PartitionCount: 1}}},
 			messageRepo:          rebalanceMessageRepo{},

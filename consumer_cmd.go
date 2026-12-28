@@ -47,6 +47,7 @@ type PollSnapshotResult struct {
 	Epoch      int64                         // 见 ConsumerActor.epoch
 	ValidEpoch map[types.PartitionInfo]int64 // 见 ConsumerActor.validEpoch
 	ServerID   string                        // 见 ConsumerActor.serverID
+	Changed    <-chan struct{}               // 此后开始重新均衡或消费位置前进时关闭
 }
 type PollSnapshotCmd struct{ BaseCmd[PollSnapshotResult] }
 

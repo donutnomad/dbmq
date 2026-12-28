@@ -52,6 +52,7 @@ type ConsumerActor struct {
 	unassignedSince time.Time                     // 从何时起协调器一直没有处理本消费者，见 warnUnassigned
 	epoch           int64                         // 从 1 开始，有投递过的消息作废时递增，见 invalidate
 	validEpoch      map[types.PartitionInfo]int64 // 从哪个 epoch 起投递的消息有效
+	changed         chan struct{}                 // 开始重新均衡或消费位置前进时关闭并重建，见 signalChanged
 	topics          []string
 
 	// 依赖（接口）
@@ -81,8 +82,6 @@ type ConsumerActor struct {
 	commitCount     atomic.Int64  // 已开始的写入次数，在读取待提交的位置之前递增
 	commitLast      int64         // 最近完成的是第几次写入，仅由持有 commitPermit 的 goroutine 访问
 	commitErr       error         // 它的结果，访问约束同上
-	rebalanced      broadcast     // 开始重新均衡
-	progressed      broadcast     // 消费位置前进
 
 	// 回调准入：deliveryMu 仅保护以下字段，不在 onMessage 执行期间持有，
 	// 因此回调内同步调用 Close/Stop 不会自锁（见 waitDeliveriesIdle 的重入处理）。
@@ -97,31 +96,6 @@ type deliveredState struct {
 	maxSeq int64 // 其中最大的 seq
 	epoch  int64 // 投递时的 ConsumerActor.epoch
 	at     time.Time
-}
-
-// broadcast 唤醒当前的所有等待者，零值即可使用
-type broadcast struct {
-	mu sync.Mutex
-	ch chan struct{}
-}
-
-// wait 返回的 channel 在下一次 signal 时关闭。须在读取状态之前调用，否则会错过其间的变化
-func (b *broadcast) wait() <-chan struct{} {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.ch == nil {
-		b.ch = make(chan struct{})
-	}
-	return b.ch
-}
-
-func (b *broadcast) signal() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.ch != nil {
-		close(b.ch)
-		b.ch = nil
-	}
 }
 
 // ConsumerActorOption 定义 ConsumerActor 的可选配置函数
@@ -186,6 +160,7 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 		offsetsToCommit: make(map[types.PartitionInfo]int64),
 		epoch:           1,
 		validEpoch:      make(map[types.PartitionInfo]int64),
+		changed:         make(chan struct{}),
 		delivered:       make(map[types.PartitionInfo]deliveredState),
 		recheck:         idleRecheck,
 		committedSeqs:   make(map[types.PartitionInfo]int64),
@@ -517,7 +492,14 @@ func (a *ConsumerActor) handlePollSnapshot() PollSnapshotResult {
 		Epoch:        a.epoch,
 		ValidEpoch:   lo.PickByKeys(a.validEpoch, a.assignment),
 		ServerID:     a.serverID,
+		Changed:      a.changed,
 	}
+}
+
+// signalChanged 唤醒等待中的 Poll
+func (a *ConsumerActor) signalChanged() {
+	close(a.changed)
+	a.changed = make(chan struct{})
 }
 
 // checkPollable 校验快照状态是否允许 Poll
@@ -805,8 +787,8 @@ func (a *ConsumerActor) pauseBeforeError(ctx context.Context, start time.Time, t
 const pollErrorDelay = 100 * time.Millisecond
 
 // wait 等待到 timeout、收到通知、重新均衡，或有分区此前投递的消息已全部提交：其后的新消息可以投递了。
-// snap 之前捕获的 rebalanced、progressed 使其后的变化不会错过。notified 表示提前收到了通知
-func (a *ConsumerActor) wait(ctx context.Context, timeout time.Duration, snap PollSnapshotResult, rebalanced, progressed <-chan struct{}) (notified bool, err error) {
+// notified 表示提前收到了通知
+func (a *ConsumerActor) wait(ctx context.Context, timeout time.Duration, snap PollSnapshotResult) (notified bool, err error) {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	var notify <-chan types.PartitionInfo
@@ -814,7 +796,7 @@ func (a *ConsumerActor) wait(ctx context.Context, timeout time.Duration, snap Po
 		notify = a.notifier.NotifyCh()
 	}
 	skipped := false
-	for {
+	for changed := snap.Changed; ; {
 		select {
 		case <-timer.C:
 			return false, ctx.Err()
@@ -828,12 +810,9 @@ func (a *ConsumerActor) wait(ctx context.Context, timeout time.Duration, snap Po
 				<-notify
 			}
 			return true, ctx.Err()
-		case <-rebalanced:
-			return false, nil
-		case <-progressed:
-			progressed = a.progressed.wait()
+		case <-changed:
 			now, err := a.pollSnapshot(ctx)
-			if err != nil || lo.SomeBy(snap.Assignment, func(p types.PartitionInfo) bool {
+			if err != nil || now.State != StateReady || now.GenerationID != snap.GenerationID || !slices.Equal(now.Assignment, snap.Assignment) || lo.SomeBy(snap.Assignment, func(p types.PartitionInfo) bool {
 				_, before := a.uncommitted(snap, p)
 				_, after := a.uncommitted(now, p)
 				return before && !after
@@ -843,6 +822,7 @@ func (a *ConsumerActor) wait(ctx context.Context, timeout time.Duration, snap Po
 				}
 				return false, err
 			}
+			changed = now.Changed
 		case <-ctx.Done():
 			return false, ctx.Err()
 		}
@@ -865,7 +845,7 @@ func (a *ConsumerActor) doRebalance(ctx context.Context, newGeneration uint, new
 	if err := a.stateMachine.Transition(StateRebalancing); err != nil {
 		return fmt.Errorf("state transition failed: %s -> %s: %w", prevState, StateRebalancing, err)
 	}
-	a.rebalanced.signal()
+	a.signalChanged()
 
 	oldPartitions := a.assignment
 
@@ -1134,7 +1114,7 @@ func (a *ConsumerActor) handleCommitted(c PendingCommit) struct{} {
 			delete(a.offsetsToCommit, p)
 		}
 	}
-	a.progressed.signal()
+	a.signalChanged()
 	return struct{}{}
 }
 
@@ -1171,7 +1151,7 @@ func (a *ConsumerActor) handleUpdateOffsets(offsets acked) struct{} {
 		a.logger().Warn("忽略已作废的消息确认，它们将重新投递", "consumer-id", a.id)
 	}
 	if a.config.EnableAutoCommit {
-		a.progressed.signal()
+		a.signalChanged()
 	}
 	return struct{}{}
 }
@@ -1203,7 +1183,6 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) ([]Cons
 	var generation uint
 	serverChanged := false
 	for first := true; ; first = false {
-		rebalanced, progressed := a.rebalanced.wait(), a.progressed.wait()
 		snap, err := a.pollSnapshot(ctx)
 		if err != nil {
 			return nil, err
@@ -1224,7 +1203,7 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) ([]Cons
 			select {
 			case <-time.After(time.Until(deadline)):
 				return nil, nil
-			case <-rebalanced:
+			case <-snap.Changed:
 				continue
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -1253,7 +1232,7 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) ([]Cons
 		// 收到通知也可能还取不到消息：尚未编号，或者在使用方的事务中写入而尚未提交。因此从 notifiedRecheck 起逐次加倍地重试
 		wait := min(left, a.recheck, a.redeliverIn(snap, timeout))
 		a.recheck = min(2*a.recheck, idleRecheck)
-		notified, err := a.wait(ctx, wait, snap, rebalanced, progressed)
+		notified, err := a.wait(ctx, wait, snap)
 		if err != nil {
 			return nil, err
 		}

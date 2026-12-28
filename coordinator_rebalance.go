@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
-	"sync"
 
 	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
 	"github.com/donutnomad/dbmq/internal/pkg/utils"
@@ -15,18 +14,16 @@ import (
 )
 
 type coordinatorTask struct {
-	cfg              *CoordinatorConfig
-	rebalancingLocks *groupLocks // 分消费组的重新均衡锁
-	snapshotInfo     *snapshotInfo
+	cfg          *CoordinatorConfig
+	snapshotInfo *snapshotInfo
 	repos
 }
 
 func newCoordinatorTask(cfg *CoordinatorConfig, repos repos) *coordinatorTask {
 	return &coordinatorTask{
-		cfg:              cfg,
-		rebalancingLocks: newGroupLocks(),
-		snapshotInfo:     newSnapshotInfo(),
-		repos:            repos,
+		cfg:          cfg,
+		snapshotInfo: newSnapshotInfo(),
+		repos:        repos,
 	}
 }
 
@@ -80,13 +77,6 @@ func (t *coordinatorTask) tryRebalanceGroups(ctx context.Context) {
 // tryRebalance 负责在消费者成员变化时重新分配分区，确保每个分区只被一个活跃消费者处理，实现高可用和负载均衡。
 func (t *coordinatorTask) tryRebalance(parentCtx context.Context, groupID string) error {
 	log := t.logger()
-
-	// ========== 1. 按消费组加锁 ==========
-	if !t.rebalancingLocks.TryLock(groupID) {
-		log.Debug("[LEADER] Rebalance check for group skipped", "group", groupID, "reason", "another rebalance is already in progress")
-		return nil
-	}
-	defer t.rebalancingLocks.Unlock(groupID)
 
 	ctx, cancel := context.WithTimeout(parentCtx, t.cfg.RebalanceTimeout)
 	defer cancel()
@@ -174,30 +164,24 @@ type groupSnapshot struct {
 	serverID             string            // 当时所在的数据库实例，用于检测故障切换
 }
 
+// snapshotInfo 只在 coordinatorTask 的循环中访问
 type snapshotInfo struct {
-	mu             sync.Mutex
 	groupSnapshots map[string]*groupSnapshot // 缓存消费组成员和订阅/分区快照，键为忽略大小写的消费组名：同组消费者的大小写可能不同
 }
 
 func newSnapshotInfo() *snapshotInfo {
 	return &snapshotInfo{
-		mu:             sync.Mutex{},
 		groupSnapshots: make(map[string]*groupSnapshot),
 	}
 }
 
 func (c *snapshotInfo) get(groupID string) *groupSnapshot {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	return c.groupSnapshots[utils.FoldCase(groupID)]
 }
 
 // getMemberIDs 获取指定消费组当前缓存的成员ID列表。
 func (c *snapshotInfo) getMemberIDs(groupID string) []string {
-	c.mu.Lock()
-	snapshot := c.groupSnapshots[utils.FoldCase(groupID)]
-	c.mu.Unlock()
-
+	snapshot := c.get(groupID)
 	if snapshot == nil {
 		return nil
 	}
@@ -220,11 +204,9 @@ func (c *snapshotInfo) updateGroupSnapshot(groupID string, generationID uint, co
 		snapshot.memberTopics[consumer.ConsumerID] = hashSubscribedTopics(consumer.SubscribedTopics)
 	}
 	groupID = utils.FoldCase(groupID)
-	c.mu.Lock()
 	if len(snapshot.memberTopics) == 0 && partitionHash == "" {
 		delete(c.groupSnapshots, groupID)
 	} else {
 		c.groupSnapshots[groupID] = snapshot
 	}
-	c.mu.Unlock()
 }

@@ -3,7 +3,6 @@ package dbmq
 import (
 	"context"
 	"log/slog"
-	"sync"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/domain/message"
@@ -34,8 +33,7 @@ type sequencer struct {
 	// 数据库很慢时逐次放宽，否则会一直超时
 	timeout time.Duration
 
-	mu     sync.Mutex
-	cancel context.CancelFunc
+	cancel context.CancelFunc // 与 done 仅由 Coordinator 在持有 mu 时访问
 	done   chan struct{}
 }
 
@@ -44,11 +42,6 @@ func newSequencer(repo message.Repo, interval time.Duration, isLeader func() boo
 }
 
 func (s *sequencer) start() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.cancel != nil {
-		return
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel, s.done = cancel, make(chan struct{})
 	go func(done chan struct{}) {
@@ -58,8 +51,6 @@ func (s *sequencer) start() {
 }
 
 func (s *sequencer) stop() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.cancel == nil {
 		return
 	}
