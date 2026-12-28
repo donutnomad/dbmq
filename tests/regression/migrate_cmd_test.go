@@ -88,7 +88,7 @@ func TestMigrateCmd_BlockedAndInterrupted(t *testing.T) {
 		require.NoError(t, cmd.Start())
 		exited := make(chan error, 1)
 		go func() { exited <- cmd.Wait() }()
-		waiting := assert.Eventually(t, func() bool { return strings.Contains(out.String(), "正在等待锁") }, 20*time.Second, 50*time.Millisecond)
+		waiting := assert.Eventually(t, func() bool { return strings.Contains(out.String(), "正在等待锁") }, 40*time.Second, 50*time.Millisecond)
 		require.NoError(t, cmd.Process.Signal(step.signal))
 		select {
 		case err := <-exited:

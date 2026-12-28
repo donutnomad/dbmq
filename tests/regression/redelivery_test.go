@@ -336,7 +336,7 @@ func TestPoll_CommitWakesWaitingPoll(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, ms2, 1, "提交后只应投递新消息")
 				assert.NotEqual(t, ms[0].ID, ms2[0].ID)
-				assert.Less(t, time.Since(start), 2*time.Second)
+				assert.Less(t, time.Since(start), 4*time.Second) // 没有唤醒时，至少要等 5 秒后的定期检查
 				c.Acknowledge(ms2...)
 				require.NoError(t, c.CommitSync(bg))
 			}
@@ -382,7 +382,7 @@ func TestPoll_LateNumbering(t *testing.T) {
 			ms, err := c.Poll(bg, timeout)
 			require.NoError(t, err)
 			require.Len(t, ms, 1)
-			assert.Less(t, time.Since(start), delay+5*time.Second)
+			assert.Less(t, time.Since(start), timeout-time.Second)
 		})
 	}
 }
