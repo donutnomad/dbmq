@@ -166,8 +166,12 @@ func TestPoll_FailingPartitionNeitherStarvesNorBlocks(t *testing.T) {
 		ctx, cancel := context.WithTimeout(bg, 10*time.Second)
 		defer cancel()
 		var sentAt sync.Map
+		var stall time.Duration // 发送停顿的最长时间，即数据库写入的停顿
+		last := time.Now()
 		sent := produceEvery(ctx, t, p, 20*time.Millisecond, func(i int) dbmq.ProducerMessage { // 轮询分区
-			sentAt.Store(int64(i), time.Now())
+			now := time.Now()
+			stall, last = max(stall, now.Sub(last)), now
+			sentAt.Store(int64(i), now)
 			return dbmq.ProducerMessage{Topic: topic, Value: fmt.Appendf(nil, "%d", i)}
 		})
 		const timeout = time.Second
@@ -201,10 +205,10 @@ func TestPoll_FailingPartitionNeitherStarvesNorBlocks(t *testing.T) {
 		}
 		slices.Sort(latencies)
 		median := latencies[len(latencies)/2] // 不用平均值：数据库偶尔停顿一两秒时，期间的消息都会延迟
-		t.Logf("失败分区投递 %d 次，最大间隔 %v；正常分区 %d 条，延迟中位数 %v", len(redelivered), maxGap, len(latencies), median)
+		t.Logf("失败分区投递 %d 次，最大间隔 %v；正常分区 %d 条，延迟中位数 %v；数据库最长停顿 %v", len(redelivered), maxGap, len(latencies), median, stall)
 		assert.LessOrEqual(t, len(redelivered), 12, "重投过于频繁")
-		assert.GreaterOrEqual(t, len(redelivered), 7, "失败的消息未按时重投")
-		assert.Less(t, maxGap, 2*timeout)
+		assert.GreaterOrEqual(t, len(redelivered), 7-int(stall/timeout), "失败的消息未按时重投")
+		assert.Less(t, maxGap, 2*timeout+stall)
 		if rdb != nil { // 未启用通知时只在 Poll 开始时检查新消息，平均要等待半个 timeout
 			assert.Less(t, median, 300*time.Millisecond)
 		}
