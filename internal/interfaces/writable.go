@@ -18,15 +18,12 @@ func CheckSession(ctx context.Context, db DB) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	var bad bool
-	err := db.WithContext(ctx).Raw("SELECT @@transaction_isolation = 'READ-UNCOMMITTED' OR @@sql_select_limit < 18446744073709551615" + NoSelectLimit).Scan(&bad).Error
+	err := db.WithContext(ctx).Raw("SELECT @@transaction_isolation = 'READ-UNCOMMITTED' OR @@sql_select_limit < 18446744073709551615").Scan(&bad).Error
 	if err == nil && bad {
 		err = ErrBadSession
 	}
 	return err
 }
-
-// NoSelectLimit 加在语句末尾，使会话的 sql_select_limit 对它不起作用
-const NoSelectLimit = " LIMIT 18446744073709551615"
 
 // ErrReadOnly 连接的是只读实例
 var ErrReadOnly = errors.New("dbmq: the database is read-only: connect to the primary, not to a replica or a read/write splitting endpoint")

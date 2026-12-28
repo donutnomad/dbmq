@@ -191,6 +191,9 @@ func (c *Coordinator) IsLeader() bool {
 //
 // 数据库停机时间超过 HeartbeatRetentionAge 的，恢复后须等 HeartbeatTimeout 再调用：在线的消费者更新心跳之前，它们尚未消费的消息会被清理
 func (c *Coordinator) CleanupExpiredMessages(ctx context.Context) error {
+	if err := interfaces.CheckSession(ctx, c.config.DB); err != nil {
+		return err
+	}
 	return newCleanerTask(&c.config, c.repos).clean(ctx)
 }
 

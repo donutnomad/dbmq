@@ -336,7 +336,7 @@ func (r *mysqlRepo) nextRefs(ctx context.Context, serverID string, requests []me
 			Idx     int `gorm:"column:idx"`
 			BatchPO `gorm:"embedded"`
 		}
-		if err := r.db.WithContext(ctx).Raw(strings.Join(selects, " UNION ALL ")+interfaces.NoSelectLimit, args...).Scan(&rows).Error; err != nil {
+		if err := r.db.WithContext(ctx).Raw(strings.Join(selects, " UNION ALL "), args...).Scan(&rows).Error; err != nil {
 			return nil, err
 		}
 		batches := make([][]BatchPO, len(chunk))
@@ -411,7 +411,7 @@ func (r *mysqlRepo) findMessages(ctx context.Context, serverID string, requests 
 			return nil
 		}
 		stmt := "(SELECT " + strconv.Itoa(idxServerChanged) + " AS idx, m.* FROM (SELECT 1) one LEFT JOIN " + MessagePO{}.TableName() + " m ON FALSE WHERE " + serverChanged + ") UNION ALL " +
-			strings.Join(selects, " UNION ALL ") + interfaces.NoSelectLimit
+			strings.Join(selects, " UNION ALL ")
 		var rows []row
 		// 必须先检查错误：读取某行时 ctx 到期的话，gorm 会在该行中填入其他查询留下的值，用其中的 idx 取下标会越界
 		if err := r.db.WithContext(ctx).Raw(stmt, append([]any{serverID}, args...)...).Scan(&rows).Error; err != nil {
@@ -456,7 +456,7 @@ func (r *mysqlRepo) GetLatestSeqs(ctx context.Context, partitions []types.Partit
 			Idx    int    `gorm:"column:idx"`
 			MaxSeq *int64 `gorm:"column:max_seq"`
 		}
-		if err := r.db.WithContext(ctx).Raw(strings.Join(selects, " UNION ALL ")+interfaces.NoSelectLimit, args...).Scan(&rows).Error; err != nil {
+		if err := r.db.WithContext(ctx).Raw(strings.Join(selects, " UNION ALL "), args...).Scan(&rows).Error; err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
@@ -605,7 +605,7 @@ func DeleteTopicMessages(ctx context.Context, db interfaces.DB, topic string) (d
 func DeleteTopicRemainder(tx *gorm.DB, topic string) error {
 	for _, t := range []struct{ table, index string }{{MessagePO{}.TableName(), "idx_topic_created"}, {batchTable, "idx_consume"}} {
 		var ids []int64
-		if err := tx.Raw("SELECT `id` FROM "+t.table+" FORCE INDEX (`"+t.index+"`) WHERE `topic` = ?"+interfaces.NoSelectLimit, topic).Scan(&ids).Error; err != nil {
+		if err := tx.Raw("SELECT `id` FROM "+t.table+" FORCE INDEX (`"+t.index+"`) WHERE `topic` = ?", topic).Scan(&ids).Error; err != nil {
 			return err
 		}
 		slices.Sort(ids)
