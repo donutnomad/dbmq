@@ -1025,6 +1025,27 @@ func assertContinues(t *testing.T, migrated, seqs []int64) {
 	assert.Greater(t, seqs[len(migrated)], migrated[len(migrated)-1])
 }
 
+// 旧版按应用的时区写入心跳，新版按数据库的时区判断。异常退出的旧消费者不能因时区不同而在数小时内被当作在线，否则分给它的分区一直积压
+func TestMigration_CrashedConsumerInOtherTimezone(t *testing.T) {
+	t.Parallel()
+	db := newLegacyDB(t, 3, 0)
+	admin := dbmq.NewAdminClient(db)
+	crash := func() {
+		require.NoError(t, db.Exec("REPLACE INTO mq_consumer_heartbeats (group_id, consumer_id, generation_id, subscribed_topics, assigned_partitions, offline, last_heartbeat)"+
+			" VALUES ('g', 'crashed', 1, '[\"t\"]', '[]', FALSE, NOW(3) + INTERVAL 14 HOUR)").Error)
+	}
+	online := func() (n int64) {
+		require.NoError(t, db.Raw("SELECT COUNT(*) FROM mq_consumer_heartbeats WHERE last_heartbeat > NOW(3) - INTERVAL 1 MINUTE").Scan(&n).Error)
+		return n
+	}
+	crash()
+	require.NoError(t, admin.MigrateToSeq(bg, false))
+	assert.Zero(t, online(), "升级后")
+	crash()
+	require.NoError(t, admin.RollbackFromSeq(bg, false))
+	assert.Zero(t, online(), "回滚后")
+}
+
 func TestMigration_Guards(t *testing.T) {
 	t.Parallel()
 

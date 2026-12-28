@@ -112,6 +112,9 @@ func migrateToSeq(ctx context.Context, db interfaces.DB, force bool, p *progress
 	}
 
 	tx := db.WithContext(ctx)
+	if err := backdateHeartbeats(tx); err != nil {
+		return err
+	}
 
 	// 1. 旧进度表仍在说明尚未切换，批次与计数器可能是上次中断的残留，丢弃重建。
 	// 放在重建消息表之前，缺少建表、删表权限时能立即发现
@@ -239,6 +242,9 @@ func rollbackFromSeq(ctx context.Context, db interfaces.DB, force bool, p *progr
 	}
 
 	tx := db.WithContext(ctx)
+	if err := backdateHeartbeats(tx); err != nil {
+		return err
+	}
 	body, bodyType, err := bodyColumn(db, messages)
 	if err != nil {
 		return err
@@ -545,6 +551,13 @@ func onlineHeartbeats(ctx context.Context, db interfaces.DB) (map[string]string,
 		heartbeats[r.Consumer] = r.Heartbeat
 	}
 	return heartbeats, err
+}
+
+// backdateHeartbeats 使已停止的消费者不再被当作在线。旧版按应用的时区写入与判断心跳，新版用数据库的时区，
+// 二者不同时，没有正常关闭的消费者在此后数小时内仍像在线，分给它的分区一直积压。
+// 不能删除这些记录，也不能标记为下线：清理消息时据此保留它们尚未消费的消息
+func backdateHeartbeats(db *gorm.DB) error {
+	return db.Exec("UPDATE `" + heartbeatrepo.HeartbeatPO{}.TableName() + "` SET `last_heartbeat` = `last_heartbeat` - INTERVAL 1 DAY").Error
 }
 
 func alterTable(db *gorm.DB, table string, clauses []string) error {
