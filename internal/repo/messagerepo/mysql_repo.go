@@ -102,11 +102,6 @@ func (r *mysqlRepo) CreateBatch(ctx context.Context, messages []*message.Message
 				return err
 			}
 		}
-		for chunk := range slices.Chunk(pos, idChunkSize) {
-			if err := deleteByIDs(tx, MessagePO{}.TableName(), lo.Map(chunk, func(po *MessagePO, _ int) int64 { return po.ID }), "TRUE"); err != nil {
-				return err
-			}
-		}
 		return message.ErrTopicChanged
 	})
 	if err != nil {
@@ -119,9 +114,6 @@ func (r *mysqlRepo) CreateBatch(ctx context.Context, messages []*message.Message
 }
 
 // atomically 在事务中执行 write，失败时撤销其全部写入；db 已在使用方的事务中时使用保存点。
-//
-// REPEATABLE READ 下回滚到保存点后，被撤销的行上的锁会变为表末尾的间隙锁，使所有生产者的发送停顿，直到使用方的事务结束。
-// 因此 write 返回 ErrTopicChanged 时须已自行删除写入的行：调用方随后会重试，事务会继续执行。
 //
 // 与删除 Topic 加锁顺序不同，可能死锁，因此 write 可能执行多次；在使用方的事务中时不重试：死锁已使整个事务回滚。
 //
@@ -138,7 +130,7 @@ func atomically(ctx context.Context, db interfaces.DB, write func(tx *gorm.DB) e
 	}
 	done := false
 	defer func() {
-		if done && (err == nil || errors.Is(err, message.ErrTopicChanged)) {
+		if done && err == nil {
 			return
 		}
 		// 忽略错误：保存点不存在说明整个事务已因死锁回滚；连接已断开（执行超时时驱动会断开）时事务也会回滚，均不会残留

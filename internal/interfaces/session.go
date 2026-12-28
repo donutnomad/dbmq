@@ -95,16 +95,6 @@ func InTransaction(db *gorm.DB) bool {
 	return ok
 }
 
-// OutsideTx 返回事务之外的连接，db 须来自 Plain。使用方直接用 sql.Tx 创建 gorm 实例时没有
-func OutsideTx(ctx context.Context, db *gorm.DB) (*gorm.DB, bool) {
-	pool, ok := db.Config.ConnPool.(txPool)
-	if ok {
-		db = db.Session(&gorm.Session{NewDB: true, Context: ctx})
-		db.Statement.ConnPool = pool
-	}
-	return db, ok
-}
-
 // txPool 开启的事务与 sql.Tx 有两点不同：
 //
 //  1. 临时缩短会话的 wait_timeout，以及返回大量数据时起作用的 net_write_timeout。事务进行中主机断电、断网或被挂起时，MySQL 收不到断开信号，
