@@ -3172,3 +3172,20 @@ func TestNew_RequiresConfig(t *testing.T) {
 	require.NoError(t, err, "已注入全部仓储")
 	c.Close()
 }
+
+// 临近截止时间收到多次通知时，不得因间隔而超过 timeout
+func TestConsumer_Poll_SpacingWithinDeadline(t *testing.T) {
+	c, _, _ := newSpacedActor(t, time.Hour)
+	start, done := time.Now(), make(chan time.Duration, 1)
+	go func() {
+		_, err := c.Poll(t.Context(), time.Second)
+		assert.NoError(t, err)
+		done <- time.Since(start)
+	}()
+	time.Sleep(700 * time.Millisecond)
+	for range 2 {
+		c.actor.notifier.(*FakeNotifier).Notify(types.PartitionInfo{Topic: "t"})
+		time.Sleep(100 * time.Millisecond)
+	}
+	assert.InDelta(t, 1, (<-done).Seconds(), 0.3)
+}

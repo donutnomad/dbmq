@@ -796,9 +796,9 @@ const (
 //
 // 启用通知时，每条消息都会唤醒订阅它的每个消费组，每次唤醒需要数条查询：每秒只有几十条消息、但消费组较多时，
 // 数据库的 CPU 几乎全部用于此。有积压时不等待。
-// 间隔包括使用方的处理时间，消息较少或处理较慢时也不增加延迟
-func (a *ConsumerActor) spaceOut(ctx context.Context, timeout time.Duration) error {
-	wait := time.Until(a.spacedAt.Add(min(a.config.GetMinPollInterval(), timeout)))
+// 间隔包括使用方的处理时间，消息较少或处理较慢时也不增加延迟。timeout 与 deadline 为 Poll 的参数与应返回的时刻
+func (a *ConsumerActor) spaceOut(ctx context.Context, timeout time.Duration, deadline time.Time) error {
+	wait := min(time.Until(a.spacedAt.Add(min(a.config.GetMinPollInterval(), timeout))), time.Until(deadline))
 	if a.backlog || wait <= 0 {
 		return ctx.Err()
 	}
@@ -1201,7 +1201,7 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) ([]Cons
 
 	start := time.Now()
 	deadline := start.Add(timeout)
-	if err := a.spaceOut(ctx, timeout); err != nil {
+	if err := a.spaceOut(ctx, timeout, deadline); err != nil {
 		return nil, err
 	}
 	var generation uint
@@ -1263,7 +1263,7 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) ([]Cons
 		}
 		if notified {
 			a.recheck = notifiedRecheck
-			if err := a.spaceOut(ctx, timeout); err != nil {
+			if err := a.spaceOut(ctx, timeout, deadline); err != nil {
 				return nil, err
 			}
 			a.spacedAt = time.Now()

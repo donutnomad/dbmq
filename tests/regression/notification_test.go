@@ -541,7 +541,7 @@ func TestPoll_SpacingBacklogAndSparse(t *testing.T) {
 	require.Equal(t, n, received)
 	require.Less(t, time.Since(start), 20*time.Second, "共 40 次投递，积压时不应间隔")
 
-	_, err := c.Poll(bg, 500*time.Millisecond) // 收下之前的通知
+	_, err := c.Poll(bg, 3*time.Second) // 收下之前的通知，须长于间隔，否则不会等待通知
 	require.NoError(t, err)
 	time.Sleep(2 * time.Second)
 	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: true})
