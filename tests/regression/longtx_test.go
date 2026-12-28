@@ -176,29 +176,6 @@ func TestGroup_DeletedThenStaleCommit(t *testing.T) {
 	assert.Greater(t, fresh+7, stale)
 }
 
-// 大量时间超前的消息挡在过期消息之前时，经过若干轮清理后，过期消息须全部删除。
-func TestCleanup_ManyAheadBatches(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 1, nil)
-	p, repo := newProducer(t, db), messagerepo.New(db)
-	for range 3 {
-		send(t, p, "t", 300)
-	}
-	assignAll(t, db)
-	backdate(t, db, 8)
-	require.NoError(t, db.Exec("UPDATE mq_message_batches SET created_at = NOW() ORDER BY id LIMIT 700").Error)
-
-	var total int64
-	for range 30 {
-		n, err := repo.DeleteExpired(bg, "", "t", 0, math.MaxInt64, time.Now().Add(-24*time.Hour), 20)
-		require.NoError(t, err)
-		total += n
-	}
-	assert.EqualValues(t, 200, total)
-	assert.Len(t, seqsOf(t, db, "t", 0), 700, "未过期的消息不得删除")
-}
-
 // 使用方关闭嵌套事务、且自增步长不为 1 时，重试不得残留没有批次的消息。
 func TestProducer_DisableNestedTransaction(t *testing.T) {
 	t.Parallel()

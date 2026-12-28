@@ -88,6 +88,7 @@ func (c *cleanerTask) cleanMessages(ctx context.Context, log *slog.Logger) (dele
 	limits, err := c.loadLimits(ctx, log)
 	queue := limits.all
 	checked := make(map[types.PartitionInfo]time.Time) // 各分区上次检查的时间
+	after := make(map[types.PartitionInfo]int64)       // 各分区上一批的末尾，见 DeleteExpired
 	var failed error
 	for err == nil && len(queue) > 0 {
 		if time.Since(limits.at) > c.reloadInterval {
@@ -112,7 +113,7 @@ func (c *cleanerTask) cleanMessages(ctx context.Context, log *slog.Logger) (dele
 		}
 		start := time.Now()
 		stepCtx, cancel := context.WithTimeout(ctx, cleanStepTimeout)
-		n, stepErr := c.messageRepo.DeleteExpired(stepCtx, limits.serverID, p.Topic, p.Partition, limit.maxSeq, limits.at.Add(-limit.retention), batchSize)
+		n, next, stepErr := c.messageRepo.DeleteExpired(stepCtx, limits.serverID, p.Topic, p.Partition, after[p], limit.maxSeq, limits.at.Add(-limit.retention), batchSize)
 		cancel()
 		if ctx.Err() != nil {
 			return deleted, ctx.Err()
@@ -129,7 +130,7 @@ func (c *cleanerTask) cleanMessages(ctx context.Context, log *slog.Logger) (dele
 			continue
 		}
 		deleted += n
-		if n >= batchSize {
+		if after[p] = next; next > 0 {
 			queue = append(queue, p)
 		}
 		gt.SleepCtx(ctx, min(2*time.Since(start), 100*time.Millisecond)) // 按耗时休息，给正常读写留出余量

@@ -171,7 +171,7 @@ func TestCleanup_NothingExpired(t *testing.T) {
 	}}
 	repo := messagerepo.New(db.Session(&gorm.Session{Logger: log}))
 	clean := func() int64 {
-		n, err := repo.DeleteExpired(bg, "", "t", 0, 1<<62, time.Now().Add(-time.Hour), 1000)
+		n, _, err := repo.DeleteExpired(bg, "", "t", 0, 0, 1<<62, time.Now().Add(-time.Hour), 1000)
 		require.NoError(t, err)
 		return n
 	}
@@ -204,7 +204,7 @@ func TestCleanup_PrecheckTimeout(t *testing.T) {
 	require.NoError(t, err)
 	slow, err := gorm.Open(mysql.New(mysql.Config{Conn: precheckTimeout{sqlDB}, SkipInitializeWithVersion: true}), &gorm.Config{Logger: db.Logger, DisableAutomaticPing: true})
 	require.NoError(t, err)
-	n, err := messagerepo.New(slow).DeleteExpired(bg, "", "t", 0, 1<<62, time.Now().Add(-time.Hour), 1000)
+	n, _, err := messagerepo.New(slow).DeleteExpired(bg, "", "t", 0, 0, 1<<62, time.Now().Add(-time.Hour), 1000)
 	require.NoError(t, err)
 	assert.EqualValues(t, 5, n)
 }

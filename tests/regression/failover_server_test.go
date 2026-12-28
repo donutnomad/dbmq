@@ -417,7 +417,8 @@ func TestFailover_CleanupChecksServer(t *testing.T) {
 	server := newPrimary(t, db)
 	messages, heartbeats := messagerepo.New(server.db), heartbeatrepo.New(server.db)
 	expire := func(serverID string) (int64, error) {
-		return messages.DeleteExpired(bg, serverID, "t", 0, math.MaxInt64, time.Now().Add(time.Hour), 1000)
+		n, _, err := messages.DeleteExpired(bg, serverID, "t", 0, 0, math.MaxInt64, time.Now().Add(time.Hour), 1000)
+		return n, err
 	}
 	_, err := expire("server-1")
 	require.ErrorIs(t, err, message.ErrServerChanged)

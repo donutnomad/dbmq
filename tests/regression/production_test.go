@@ -714,13 +714,10 @@ func TestCleanup_NotBlockedByAheadClock(t *testing.T) {
 	require.NoError(t, db.Exec("UPDATE mq_message_batches SET created_at = NOW() ORDER BY id LIMIT 45").Error)
 
 	var total int64
-	for {
-		n, err := repo.DeleteExpired(bg, "", "t", 0, math.MaxInt64, time.Now().Add(-24*time.Hour), 20)
+	for after, more := int64(0), true; more; more = after > 0 {
+		n, next, err := repo.DeleteExpired(bg, "", "t", 0, after, math.MaxInt64, time.Now().Add(-24*time.Hour), 20)
 		require.NoError(t, err)
-		total += n
-		if n < 20 { // 与清理任务的结束条件相同
-			break
-		}
+		total, after = total+n, next
 	}
 	assert.EqualValues(t, 255, total)
 	assert.Len(t, seqsOf(t, db, "t", 0), 45, "未过期的消息不得删除")

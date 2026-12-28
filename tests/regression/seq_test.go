@@ -180,10 +180,10 @@ func TestCleanup_TimezoneMismatch(t *testing.T) {
 		send(t, newProducer(t, other), "t", 3)
 		assignAll(t, other)
 		repo := messagerepo.New(other)
-		n, err := repo.DeleteExpired(bg, "", "t", 0, math.MaxInt64, time.Now().Add(-time.Minute), 100)
+		n, _, err := repo.DeleteExpired(bg, "", "t", 0, 0, math.MaxInt64, time.Now().Add(-time.Minute), 100)
 		require.NoError(t, err)
 		assert.Zero(t, n, "%s: 未过期的消息被删除", zone)
-		n, err = repo.DeleteExpired(bg, "", "t", 0, math.MaxInt64, time.Now().Add(time.Minute), 100)
+		n, _, err = repo.DeleteExpired(bg, "", "t", 0, 0, math.MaxInt64, time.Now().Add(time.Minute), 100)
 		require.NoError(t, err)
 		assert.EqualValues(t, 3, n, "%s: 已过期的消息未删除", zone)
 		closeDB(other)
@@ -258,7 +258,7 @@ func TestCleanup_MessagesAndBatches(t *testing.T) {
 	cutoff := time.Now().Add(-24 * time.Hour)
 
 	// 低水位线位于第 3 个批次中间：只能删除前 2 个完整批次
-	n, err := repo.DeleteExpired(bg, "", "t", 0, seqs[24], cutoff, 1000)
+	n, _, err := repo.DeleteExpired(bg, "", "t", 0, 0, seqs[24], cutoff, 1000)
 	require.NoError(t, err)
 	assert.EqualValues(t, 20, n)
 	messages, batches := remaining()
@@ -266,10 +266,10 @@ func TestCleanup_MessagesAndBatches(t *testing.T) {
 	assert.EqualValues(t, 50, batches)
 
 	// 无消费组时按时间清理：保留未编号的 10 条与未过期的 10 条
-	n, err = repo.DeleteExpired(bg, "", "t", 0, math.MaxInt64, cutoff, 15)
+	n, _, err = repo.DeleteExpired(bg, "", "t", 0, 0, math.MaxInt64, cutoff, 15)
 	require.NoError(t, err)
 	assert.GreaterOrEqual(t, n, int64(15), "未删完时返回值必须 >= limit，否则清理会提前结束")
-	_, err = repo.DeleteExpired(bg, "", "t", 0, math.MaxInt64, cutoff, 1000)
+	_, _, err = repo.DeleteExpired(bg, "", "t", 0, 0, math.MaxInt64, cutoff, 1000)
 	require.NoError(t, err)
 	messages, batches = remaining()
 	assert.EqualValues(t, 20, messages)
@@ -292,7 +292,7 @@ func TestCleanup_HugeSend(t *testing.T) {
 
 	backdate(t, db, 8)
 	for left := total; left > 0; {
-		n, err := repo.DeleteExpired(bg, "", "t", 0, math.MaxInt64, time.Now().Add(-24*time.Hour), 100)
+		n, _, err := repo.DeleteExpired(bg, "", "t", 0, 0, math.MaxInt64, time.Now().Add(-24*time.Hour), 100)
 		require.NoError(t, err)
 		require.Positive(t, n)
 		require.LessOrEqual(t, n, int64(1000))

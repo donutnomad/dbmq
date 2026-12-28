@@ -214,8 +214,8 @@ func (rebalanceMessageRepo) FetchBatch(context.Context, string, []message.FetchR
 	return nil, false, nil
 }
 func (rebalanceMessageRepo) AssignSeqs(context.Context, int) (int, error) { return 0, nil }
-func (rebalanceMessageRepo) DeleteExpired(context.Context, string, string, uint, int64, time.Time, int) (int64, error) {
-	return 0, nil
+func (rebalanceMessageRepo) DeleteExpired(context.Context, string, string, uint, int64, int64, time.Time, int) (int64, int64, error) {
+	return 0, 0, nil
 }
 
 // TestManualAssignment_ConsumerRestart_PartitionShouldReturn 模拟场景：

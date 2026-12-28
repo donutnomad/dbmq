@@ -3,6 +3,7 @@ package dbmq
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -39,23 +40,31 @@ func (r *cleanerProgressRepo) GetLowWatermarks(context.Context, []*topic.Topic) 
 type cleanerMessageRepo struct {
 	message.Repo
 	remaining map[types.PartitionInfo]int64
+	next      map[types.PartitionInfo]int64
 	calls     []types.PartitionInfo
 	maxSeqs   []int64
 	onDelete  func()
 }
 
-func (r *cleanerMessageRepo) DeleteExpired(_ context.Context, _, topic string, partition uint, maxSeq int64, _ time.Time, limit int) (int64, error) {
+func (r *cleanerMessageRepo) DeleteExpired(_ context.Context, _, topic string, partition uint, after, maxSeq int64, _ time.Time, limit int) (deleted, next int64, err error) {
 	p := types.PartitionInfo{Topic: topic, Partition: partition}
 	r.calls = append(r.calls, p)
 	if topic == "hot" {
 		r.maxSeqs = append(r.maxSeqs, maxSeq)
+	}
+	if after != r.next[p] {
+		return 0, 0, fmt.Errorf("从 %d 继续，应为 %d", after, r.next[p])
 	}
 	n := min(r.remaining[p], int64(limit))
 	r.remaining[p] -= n
 	if r.onDelete != nil {
 		r.onDelete()
 	}
-	return n, nil
+	if n == int64(limit) {
+		next = after + n
+	}
+	r.next[p] = next
+	return n, next, nil
 }
 
 // 重新读取低水位线时须从停下的分区继续：分区很多时若每次都从头开始，后面的分区永远得不到清理，积压多的分区也清理不完。
@@ -65,7 +74,7 @@ func TestCleaner_ResumesAfterReload(t *testing.T) {
 	progress := &cleanerProgressRepo{}
 	hot, last := types.PartitionInfo{Topic: "hot"}, types.PartitionInfo{Topic: "last"}
 	cfg := &CoordinatorConfig{DefaultRetentionAge: time.Hour, RetentionCheckInterval: time.Hour}
-	messages := &cleanerMessageRepo{remaining: map[types.PartitionInfo]int64{hot: 5500, last: 10}}
+	messages := &cleanerMessageRepo{next: map[types.PartitionInfo]int64{}, remaining: map[types.PartitionInfo]int64{hot: 5500, last: 10}}
 	task := newCleanerTask(cfg, repos{topicRepo: topics, progressRepo: progress, messageRepo: messages, heartbeatRepo: &cleanerHeartbeatRepo{}})
 	task.reloadInterval = 0 // 每次删除前都重新读取
 
@@ -85,7 +94,7 @@ func TestCleaner_ResumesAfterReload(t *testing.T) {
 // 清理期间 Topic 被删除、协调器停止时须及时结束。
 func TestCleaner_TopicDeletedAndStop(t *testing.T) {
 	topics := &cleanerTopicRepo{topics: []*topic.Topic{{Name: "hot", PartitionCount: 1}}}
-	messages := &cleanerMessageRepo{remaining: map[types.PartitionInfo]int64{{Topic: "hot"}: 1 << 40}}
+	messages := &cleanerMessageRepo{next: map[types.PartitionInfo]int64{}, remaining: map[types.PartitionInfo]int64{{Topic: "hot"}: 1 << 40}}
 	cfg := &CoordinatorConfig{DefaultRetentionAge: time.Hour, RetentionCheckInterval: time.Hour}
 	task := newCleanerTask(cfg, repos{topicRepo: topics, progressRepo: &cleanerProgressRepo{}, messageRepo: messages, heartbeatRepo: &cleanerHeartbeatRepo{}})
 	task.reloadInterval = 0
@@ -97,6 +106,7 @@ func TestCleaner_TopicDeletedAndStop(t *testing.T) {
 	topics.topics = []*topic.Topic{{Name: "hot", PartitionCount: 1}}
 	ctx, cancel := context.WithCancel(context.Background())
 	messages.onDelete = cancel
+	clear(messages.next) // 每轮清理都从头开始
 	_, err = task.cleanMessages(ctx, task.logger())
 	require.ErrorIs(t, err, context.Canceled)
 }
@@ -105,7 +115,7 @@ func TestCleaner_TopicDeletedAndStop(t *testing.T) {
 func TestCleaner_OthersNotStarvedByBacklog(t *testing.T) {
 	topics := &cleanerTopicRepo{topics: []*topic.Topic{{Name: "hot", PartitionCount: 1}, {Name: "small", PartitionCount: 1}}}
 	hot, small, added := types.PartitionInfo{Topic: "hot"}, types.PartitionInfo{Topic: "small"}, types.PartitionInfo{Topic: "added"}
-	messages := &cleanerMessageRepo{remaining: map[types.PartitionInfo]int64{hot: 1 << 40, small: 1}}
+	messages := &cleanerMessageRepo{next: map[types.PartitionInfo]int64{}, remaining: map[types.PartitionInfo]int64{hot: 1 << 40, small: 1}}
 	heartbeats := &cleanerHeartbeatRepo{}
 	cfg := &CoordinatorConfig{DefaultRetentionAge: time.Hour, RetentionCheckInterval: 50 * time.Millisecond}
 	task := newCleanerTask(cfg, repos{topicRepo: topics, progressRepo: &cleanerProgressRepo{}, messageRepo: messages, heartbeatRepo: heartbeats})
@@ -139,7 +149,7 @@ func TestCleaner_InvalidRetention(t *testing.T) {
 		{Name: "bad", PartitionCount: 1, Configs: map[string]any{"retention_ms": "7d"}},
 		{Name: "good", PartitionCount: 1, Configs: map[string]any{"retention_ms": "1000"}},
 	}}
-	messages := &cleanerMessageRepo{remaining: map[types.PartitionInfo]int64{{Topic: "bad"}: 1, {Topic: "good"}: 1}}
+	messages := &cleanerMessageRepo{next: map[types.PartitionInfo]int64{}, remaining: map[types.PartitionInfo]int64{{Topic: "bad"}: 1, {Topic: "good"}: 1}}
 	task := newCleanerTask(&CoordinatorConfig{DefaultRetentionAge: time.Hour}, repos{topicRepo: topics, progressRepo: &cleanerProgressRepo{}, messageRepo: messages})
 	deleted, err := task.cleanMessages(context.Background(), task.logger())
 	require.NoError(t, err)
@@ -200,9 +210,10 @@ type expiryMessageRepo struct {
 	onDelete func(retentionDate time.Time) (more bool)
 }
 
-func (r *expiryMessageRepo) DeleteExpired(_ context.Context, _, _ string, _ uint, _ int64, retentionDate time.Time, limit int) (int64, error) {
+func (r *expiryMessageRepo) DeleteExpired(_ context.Context, _, _ string, _ uint, _, _ int64, retentionDate time.Time, limit int) (int64, int64, error) {
 	time.Sleep(10 * time.Millisecond)
-	return lo.Ternary(r.onDelete(retentionDate), int64(limit), 0), nil
+	n := lo.Ternary(r.onDelete(retentionDate), int64(limit), 0)
+	return n, n, nil
 }
 
 // 过期须按读取低水位线之前的时刻判断，每次重新读取后随之更新：其后上线的消费组不在低水位线中。
@@ -295,18 +306,19 @@ type failoverMessageRepo struct {
 	*failoverRepos
 }
 
-func (r failoverMessageRepo) DeleteExpired(_ context.Context, serverID, _ string, _ uint, maxSeq int64, _ time.Time, limit int) (int64, error) {
+func (r failoverMessageRepo) DeleteExpired(_ context.Context, serverID, _ string, _ uint, _, maxSeq int64, _ time.Time, limit int) (int64, int64, error) {
 	time.Sleep(10 * time.Millisecond)
 	switch {
 	case serverID != r.serverID():
-		return 0, message.ErrServerChanged
+		return 0, 0, message.ErrServerChanged
 	case serverID == "old":
-		return lo.Ternary(r.backlog, int64(limit), 0), nil
+		n := lo.Ternary(r.backlog, int64(limit), 0)
+		return n, n, nil
 	case serverID == "middle":
-		return 0, errors.New("cleaned before consumers have sent heartbeats")
+		return 0, 0, errors.New("cleaned before consumers have sent heartbeats")
 	default:
 		r.onNew(maxSeq)
-		return 0, nil
+		return 0, 0, nil
 	}
 }
 

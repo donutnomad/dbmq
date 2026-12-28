@@ -300,8 +300,8 @@ func (m *mockMessageRepo) AssignSeqs(ctx context.Context, limit int) (int, error
 	return 0, nil
 }
 
-func (m *mockMessageRepo) DeleteExpired(ctx context.Context, _, topic string, partition uint, maxSeq int64, retentionDate time.Time, limit int) (int64, error) {
-	return 0, nil
+func (m *mockMessageRepo) DeleteExpired(ctx context.Context, _, topic string, partition uint, _, maxSeq int64, retentionDate time.Time, limit int) (int64, int64, error) {
+	return 0, 0, nil
 }
 
 // ========== Combined Mock for backward compatibility ==========

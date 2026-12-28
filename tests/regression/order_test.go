@@ -177,7 +177,7 @@ func TestCleanup_SmallTableNotBlocked(t *testing.T) {
 	send(t, newProducer(t, tx), "other", 1)
 	ctx, cancel := context.WithTimeout(bg, 5*time.Second)
 	defer cancel()
-	n, err := repo.DeleteExpired(ctx, "", "old", 0, math.MaxInt64, time.Now().Add(time.Hour), 1000)
+	n, _, err := repo.DeleteExpired(ctx, "", "old", 0, 0, math.MaxInt64, time.Now().Add(time.Hour), 1000)
 	require.NoError(t, err)
 	assert.EqualValues(t, 1000, n)
 	assert.EqualValues(t, 2000, messagesIn(t, db, "old", 0))

@@ -46,16 +46,12 @@ type mysqlRepo struct {
 	purgeLagging  bool
 	nextPurgeLook time.Time
 	lagPage       int
-
-	cleanupMu     sync.Mutex
-	cleanupHead   map[types.PartitionInfo]int64 // 连续删除时上一批的末尾，见 DeleteExpired
-	cleanupResume map[types.PartitionInfo]int64 // 清理扫描的续扫位置，见 DeleteExpired
 }
 
 // New 创建 MySQL 实现的消息仓储
 func New(db interfaces.DB) message.Repo {
 	r := &mysqlRepo{
-		db: db, cleanupHead: make(map[types.PartitionInfo]int64), cleanupResume: make(map[types.PartitionInfo]int64),
+		db:           db,
 		purgeLagging: true, // 重启时可能正处于 purge 滞后，先按滞后处理，确认没有后再切换
 		lagPage:      lagPageSize,
 	}
@@ -482,62 +478,28 @@ func (r *mysqlRepo) GetLatestSeqs(ctx context.Context, partitions []types.Partit
 // 清理时连续遇到这么多页都没有过期批次即停止，避免每轮都扫描整个分区
 const maxUnexpiredPages = 10
 
-// DeleteExpired 按 seq 顺序删除早于 retentionDate 的整批消息，maxSeq 之后的消息不会被删除。
-// 未编号的批次尚未对消费者可见，不参与清理。
-//
-// created_at 来自生产者时钟，大量时间超前的批次可能挡在已过期的批次之前。
-// 因此从头扫描没有结果时，再从上次停下的位置续扫一段，经过若干轮即可覆盖整个分区。
-//
-// 返回值达到 limit 时调用方会接着删下一批，那时从本批末尾开始扫描：有写入的长事务期间，
-// 已删除的条目无法被 purge 清除，每批都从头扫描会越删越慢。
-func (r *mysqlRepo) DeleteExpired(ctx context.Context, serverID, topic string, partition uint, maxSeq int64, retentionDate time.Time, limit int) (int64, error) {
+// DeleteExpired 按 seq 顺序删除早于 retentionDate 的整批消息。未编号的批次尚未对消费者可见，不参与清理。
+func (r *mysqlRepo) DeleteExpired(ctx context.Context, serverID, topic string, partition uint, after, maxSeq int64, retentionDate time.Time, limit int) (deleted, next int64, err error) {
 	p := types.PartitionInfo{Topic: topic, Partition: partition}
-	r.cleanupMu.Lock()
-	head, ok := r.cleanupHead[p]
-	r.cleanupMu.Unlock()
-	if !ok {
-		head = math.MinInt64
+	if after == 0 {
 		if unexpired, err := r.nothingExpired(ctx, p, retentionDate); err != nil || unexpired {
-			return 0, err
+			return 0, 0, err
 		}
 	}
-	expired, next, err := r.findExpired(ctx, serverID, p, head, maxSeq, retentionDate, limit)
+	expired, err := r.findExpired(ctx, serverID, p, after, maxSeq, retentionDate, limit)
 	if err != nil {
-		return 0, err
-	}
-	if len(expired) == 0 && next != nil {
-		r.cleanupMu.Lock()
-		from := max(*next, r.cleanupResume[p])
-		r.cleanupMu.Unlock()
-		if expired, next, err = r.findExpired(ctx, serverID, p, from, maxSeq, retentionDate, limit); err != nil {
-			return 0, err
-		}
-		if len(expired) > 0 {
-			next = &from // 其后可能还有过期批次，下次仍从这里开始
-		}
-		r.cleanupMu.Lock()
-		if next != nil {
-			r.cleanupResume[p] = *next
-		} else {
-			delete(r.cleanupResume, p)
-		}
-		r.cleanupMu.Unlock()
+		return 0, 0, err
 	}
 	if err := deleteBatches(ctx, r.db, serverID, expired, "`topic` = ? AND `partition` = ?", topic, partition); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	var messages int64
 	for _, b := range expired {
-		messages += b.LastID - b.FirstID + 1
+		deleted += b.LastID - b.FirstID + 1
 	}
-	r.cleanupMu.Lock()
-	defer r.cleanupMu.Unlock()
-	if messages >= int64(limit) {
-		r.cleanupHead[p] = *expired[len(expired)-1].LastSeq
-	} else {
-		delete(r.cleanupHead, p)
+	if deleted >= int64(limit) {
+		next = *expired[len(expired)-1].LastSeq
 	}
-	return messages, nil
+	return deleted, next, nil
 }
 
 // nothingExpired 从索引确认分区没有过期消息。多数分区如此，可以避免每轮都回表读取大量批次的 created_at。
@@ -556,8 +518,8 @@ func (r *mysqlRepo) nothingExpired(ctx context.Context, p types.PartitionInfo, r
 }
 
 // findExpired 从 after 之后查找过期批次，直到凑满 limit 条消息、扫描到末尾或连续多页没有过期批次。
-// 最后一种情况下 next 为停下的位置，否则为 nil。
-func (r *mysqlRepo) findExpired(ctx context.Context, serverID string, p types.PartitionInfo, after, maxSeq int64, retentionDate time.Time, limit int) (expired []BatchPO, next *int64, err error) {
+// created_at 来自生产者的时钟，时钟超前的批次可能排在已过期的之前，因此遇到未过期的不能立即停止
+func (r *mysqlRepo) findExpired(ctx context.Context, serverID string, p types.PartitionInfo, after, maxSeq int64, retentionDate time.Time, limit int) (expired []BatchPO, err error) {
 	var messages int64
 	for unexpiredPages := 0; unexpiredPages < maxUnexpiredPages; {
 		var page []struct {
@@ -571,11 +533,11 @@ func (r *mysqlRepo) findExpired(ctx context.Context, serverID string, p types.Pa
 				retentionDate, p.Topic, p.Partition, after, maxSeq, limit).
 			Scan(&page).Error
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		// 新旧主库的消息 ID 可能重复，在旧主库上查到的不能用于在新主库上删除
 		if serverID != "" && len(page) > 0 && page[0].ServerID != serverID {
-			return nil, nil, message.ErrServerChanged
+			return nil, message.ErrServerChanged
 		}
 		unexpiredPages++
 		for _, b := range page {
@@ -586,14 +548,14 @@ func (r *mysqlRepo) findExpired(ctx context.Context, serverID string, p types.Pa
 			unexpiredPages = 0
 			expired = append(expired, b.BatchPO)
 			if messages += b.LastID - b.FirstID + 1; messages >= int64(limit) {
-				return expired, nil, nil
+				return expired, nil
 			}
 		}
 		if len(page) < limit {
-			return expired, nil, nil
+			return expired, nil
 		}
 	}
-	return expired, &after, nil
+	return expired, nil
 }
 
 // DeleteTopicMessages 分批删除 Topic 此刻已有的消息，返回删除的消息数。
