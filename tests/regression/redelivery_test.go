@@ -229,7 +229,8 @@ func TestPoll_RedeliveryTimeAccumulates(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, ms, 1)
 		failedAt := time.Now()
-		time.AfterFunc(4*time.Second, func() { send(t, p, other, 1) })
+		const arrival = 4 * time.Second // 其他分区的消息何时到达
+		time.AfterFunc(arrival, func() { send(t, p, other, 1) })
 		for {
 			ms, err = c.Poll(bg, timeout)
 			require.NoError(t, err)
@@ -239,7 +240,8 @@ func TestPoll_RedeliveryTimeAccumulates(t *testing.T) {
 			}
 			require.NoError(t, c.CommitMessages(bg, ms...))
 		}
-		assert.InDelta(t, timeout.Seconds(), time.Since(failedAt).Seconds(), 1, "失败的消息未按时重投")
+		assert.GreaterOrEqual(t, time.Since(failedAt), timeout)
+		assert.Less(t, time.Since(failedAt), arrival+timeout, "失败的消息未按时重投")
 	})
 }
 

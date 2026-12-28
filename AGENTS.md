@@ -55,6 +55,7 @@ go test -tags=integration ./...          # 集成测试，需要 Docker
 # 回归测试：不需要 Docker，每个用例使用独立的临时库
 DBMQ_TEST_MYSQL_DSN='user:pass@tcp(host:3306)/' DBMQ_TEST_REDIS_ADDR='host:6379' \
   go test -tags=integration -parallel 6 -v ./tests/regression/
+# 部分用例有时间上限，机器或数据库繁忙（写入停顿 1 秒以上）时会误报，须空闲时重跑确认
 # 另设 DBMQ_TEST_REDIS_CLUSTER_ADDRS='host:7000,host:7001' 可运行 Redis Cluster 用例
 
 cd dbmqapi && go tool gogen ./...        # 修改 dbmqapi/*.go 的 @GET/@POST 注解或接口签名后重新生成
