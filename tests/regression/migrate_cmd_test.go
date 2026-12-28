@@ -48,6 +48,7 @@ func migrateCmd(t *testing.T, db *gorm.DB) func(args ...string) (*exec.Cmd, *out
 	require.NoError(t, db.Raw("SELECT DATABASE()").Scan(&cfg.DBName).Error)
 	return func(args ...string) (*exec.Cmd, *output) {
 		cmd, out := exec.Command(bin, args...), new(output)
+		cmd.Dir = filepath.Dir(bin) // 进度文件写在当前目录
 		cmd.Env = append(os.Environ(), "DBMQ_MYSQL_DSN="+cfg.FormatDSN())
 		cmd.Stdout, cmd.Stderr = out, out
 		return cmd, out
@@ -143,4 +144,29 @@ func TestMigrateCmd_OutputClosed(t *testing.T) {
 	require.NoError(t, blocker.Rollback().Error)
 	require.NoError(t, cmd.Wait())
 	require.True(t, tableExists(t, db, "mq_consumer_group_progress"))
+}
+
+// 重建消息表时须输出百分比与预计剩余时间，并写入进度文件。
+func TestMigrateCmd_Progress(t *testing.T) {
+	t.Parallel()
+	db := newLegacyDB(t, 100, 1)
+	require.NoError(t, db.Exec("UPDATE mq_messages SET message_key = 'k'").Error)
+	// 复制每行约需 0.1 秒
+	require.NoError(t, db.Exec("ALTER TABLE mq_messages ADD COLUMN slow INT AS (LENGTH(SHA2(REPEAT(message_key, 30000000), 512))) STORED").Error)
+	cmd, out := migrateCmd(t, db)("-force", "-log", "progress.log", "up")
+	require.NoError(t, cmd.Run(), out)
+	require.Regexp(t, `重建消息表" .*进度=\d+\.\d% 已处理行数=\d+ 总行数=100 .*预计还需=\d+s`, out.String())
+	file, err := os.ReadFile(filepath.Join(cmd.Dir, "progress.log"))
+	require.NoError(t, err)
+	require.Equal(t, out.String(), string(file))
+}
+
+// 进度文件无法写入时，须在修改数据库之前报错。
+func TestMigrateCmd_LogNotWritable(t *testing.T) {
+	t.Parallel()
+	db := newLegacyDB(t, 3, 1)
+	cmd, out := migrateCmd(t, db)("-force", "-log", "no-such-dir/progress.log", "up")
+	require.Error(t, cmd.Run())
+	require.Contains(t, out.String(), "无法写入进度文件")
+	require.True(t, tableExists(t, db, "mq_consumer_group_consumption_progress"))
 }

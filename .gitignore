@@ -10,3 +10,4 @@ examples/rmq_demo
 examples/lock_holder
 examples/rest_api_demo
 docs/superpowers
+dbmq-migrate.log

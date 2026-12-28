@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/interfaces"
@@ -32,8 +33,7 @@ const (
 	backfillBatchSize   = 10000
 	// 观察心跳是否更新的时间，须大于消费者的 HeartbeatInterval（默认 3 秒）
 	heartbeatObservation = 10 * time.Second
-	progressInterval     = 5 * time.Second // 执行期间报告进度的间隔
-	rerunLockWait        = 5               // 秒。中断后立即重新执行时，服务端可能还没有释放上一次的锁
+	rerunLockWait        = 5 // 秒。中断后立即重新执行时，服务端可能还没有释放上一次的锁
 )
 
 // addRejectColumn 添加一个只用于拒绝旧版写入的列，不占空间，读取恒为 NULL。
@@ -74,13 +74,13 @@ var (
 // force 跳过在线服务检查。
 func MigrateToSeq(ctx context.Context, db interfaces.DB, force bool) error {
 	return exclusive(ctx, db, rerunLockWait, func(conn *gorm.DB) error {
-		defer reportProgress(ctx, db, conn)()
-		return explainLockWait(migrateToSeq(ctx, conn, force))
+		p, stop := startProgress(ctx, db, conn)
+		defer stop()
+		return explainLockWait(migrateToSeq(ctx, conn, force, p))
 	})
 }
 
-func migrateToSeq(ctx context.Context, db interfaces.DB, force bool) error {
-	log := logger.GetLogger().With("component", "migration")
+func migrateToSeq(ctx context.Context, db interfaces.DB, force bool, p *progress) error {
 	progressTable := consumerprogressrepo.ProgressPO{}.TableName()
 	messages := messagerepo.MessagePO{}.TableName()
 
@@ -102,7 +102,7 @@ func migrateToSeq(ctx context.Context, db interfaces.DB, force bool) error {
 		if err != nil {
 			return err
 		}
-		log.Info("已完成迁移，无需操作")
+		p.log.Info("已完成迁移，无需操作")
 		return initSequenceCounter(db)
 	case !legacy:
 		return errors.New("未找到旧版表结构；新库请直接使用 InitDB")
@@ -146,16 +146,24 @@ func migrateToSeq(ctx context.Context, db interfaces.DB, force bool) error {
 	if body != bodyColumnName || bodyType != "longblob" {
 		changes = append(changes, "CHANGE `"+body+"` `"+bodyColumnName+"` LONGBLOB NOT NULL", addRejectColumn)
 	}
-	rows, size := tableSize(tx, messages)
-	log.Info("第 1 步，共 3 步：重建消息表，耗时随表的大小增长", "估计行数", rows, "大小MB", size>>20)
+	rows, size, err := messageCount(tx, messages, p)
+	if err != nil {
+		return err
+	}
+	if len(changes) > 0 {
+		p.beginCopy("第 1 步，共 3 步：重建消息表", rows, "行数", rows, "大小MB", size>>20)
+	} else {
+		p.log.Info("第 1 步，共 3 步：重建消息表，此前已完成，跳过")
+	}
 	if err := alterTable(tx, messages, changes); err != nil {
 		return err
 	}
-	log.Info("第 2 步，共 3 步：为历史消息编号")
-	if err := backfillBatches(tx, messages); err != nil {
+	var numbered atomic.Int64
+	p.begin("第 2 步，共 3 步：为历史消息编号", rows, func(*gorm.DB) (int64, bool) { return numbered.Load(), true })
+	if err := backfillBatches(tx, messages, &numbered); err != nil {
 		return err
 	}
-	log.Info("第 3 步，共 3 步：切换消费进度表")
+	p.begin("第 3 步，共 3 步：切换消费进度表", 0, nil)
 
 	// 3. 计数器从所有已用位置之后开始；消息可能已被清理，故同时比较消费进度
 	if err := createSequenceCounter(tx, legacyProgressTable, "last_consumed_message_id"); err != nil {
@@ -201,13 +209,13 @@ func migrateToSeq(ctx context.Context, db interfaces.DB, force bool) error {
 // 消息体转回 JSON 列：空消息体变为 null，数字等会被 MySQL 规范化（与旧版写入时相同）。
 func RollbackFromSeq(ctx context.Context, db interfaces.DB, force bool) error {
 	return exclusive(ctx, db, rerunLockWait, func(conn *gorm.DB) error {
-		defer reportProgress(ctx, db, conn)()
-		return explainLockWait(rollbackFromSeq(ctx, conn, force))
+		p, stop := startProgress(ctx, db, conn)
+		defer stop()
+		return explainLockWait(rollbackFromSeq(ctx, conn, force, p))
 	})
 }
 
-func rollbackFromSeq(ctx context.Context, db interfaces.DB, force bool) error {
-	log := logger.GetLogger().With("component", "migration")
+func rollbackFromSeq(ctx context.Context, db interfaces.DB, force bool, p *progress) error {
 	progressTable := consumerprogressrepo.ProgressPO{}.TableName()
 	messages := messagerepo.MessagePO{}.TableName()
 
@@ -235,16 +243,19 @@ func rollbackFromSeq(ctx context.Context, db interfaces.DB, force bool) error {
 	if err != nil {
 		return err
 	}
-	rows, size := tableSize(tx, messages)
+	rows, size, err := messageCount(tx, messages, p)
+	if err != nil {
+		return err
+	}
 	if bodyType != "json" {
-		log.Info("第 1 步，共 4 步：检查所有消息体能否转回 JSON 列，尚未修改任何内容", "估计行数", rows, "大小MB", size>>20)
+		p.begin("第 1 步，共 4 步：检查所有消息体能否转回 JSON 列，尚未修改任何内容", 0, nil, "行数", rows, "大小MB", size>>20)
 		if err := ensureBodiesFitJSON(tx, messages, body); err != nil {
 			return err
 		}
 	}
 
 	if migrated {
-		log.Info("第 2 步，共 4 步：换算并切换消费进度表")
+		p.begin("第 2 步，共 4 步：换算并切换消费进度表", 0, nil)
 		// 换算结果先写入独立列，再由单条 DDL 切换，保证中途失败后可安全重跑
 		hasTmp, err := hasColumn(db, progressTable, "rollback_message_id")
 		if err != nil {
@@ -289,11 +300,11 @@ func rollbackFromSeq(ctx context.Context, db interfaces.DB, force bool) error {
 		changes = append(changes, "DROP COLUMN `"+legacyBodyColumn+"`")
 	}
 	if bodyType == "longblob" {
-		log.Info("第 3 步，共 4 步：重建消息表，将消息体转为文本", "估计行数", rows, "大小MB", size>>20)
 		if err := tx.Exec("UPDATE `" + messages + "` SET `" + body + "` = 'null' WHERE `" + body + "` = ''").Error; err != nil {
 			return err
 		}
 		// MySQL 不允许由二进制列直接转为 JSON，需先转为文本
+		p.beginCopy("第 3 步，共 4 步：重建消息表，将消息体转为文本", rows)
 		if err := alterTable(tx, messages, append(changes, "CHANGE `"+body+"` `"+legacyBodyColumn+"` LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL")); err != nil {
 			return err
 		}
@@ -307,59 +318,16 @@ func rollbackFromSeq(ctx context.Context, db interfaces.DB, force bool) error {
 	if bodyType != "json" {
 		changes = append(changes, "MODIFY `"+legacyBodyColumn+"` JSON NOT NULL")
 	}
-	log.Info("第 4 步，共 4 步：重建消息表，将消息体转为 JSON 并恢复旧版索引")
+	p.beginCopy("第 4 步，共 4 步：重建消息表，将消息体转为 JSON 并恢复旧版索引", rows)
 	return alterTable(tx, messages, changes)
 }
 
-// reportProgress 定期记录 conn 正在执行的语句的状态，直到返回的函数被调用。
-// 重建大表需要很久，被长事务、长查询或备份的锁挡住时则会一直等待，没有输出就无从区分
-func reportProgress(ctx context.Context, db interfaces.DB, conn *gorm.DB) (stop func()) {
-	var id int64
-	if err := conn.Raw("SELECT CONNECTION_ID()").Scan(&id).Error; err != nil {
-		return func() {}
-	}
-	log := logger.GetLogger().With("component", "migration")
-	ctx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		start := time.Now()
-		ticker := time.NewTicker(progressInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-			case <-ctx.Done():
-				return
-			}
-			var state string // 查询自己账号的连接不需要额外的权限
-			err := db.WithContext(ctx).Raw("SELECT COALESCE(STATE, '') FROM information_schema.PROCESSLIST WHERE ID = ? AND COMMAND <> 'Sleep'", id).Scan(&state).Error
-			elapsed := time.Since(start).Round(time.Second).String()
-			switch {
-			case err != nil || state == "": // 两条语句之间
-			case waitingForLock(state):
-				log.Warn("正在等待锁：有未结束的事务、查询或备份占用了表，结束它们之后才会继续", "已用时", elapsed, "数据库状态", state)
-			default:
-				log.Info("仍在执行", "已用时", elapsed, "数据库状态", state)
-			}
-		}
-	}()
-	return func() {
-		cancel()
-		<-done
-	}
-}
-
-// waitingForLock 判断 PROCESSLIST 中的状态是否为等待锁。以 Waiting for 开头的不都是，如等待半同步复制的应答
-func waitingForLock(state string) bool {
-	return strings.HasPrefix(state, "Waiting for") && (strings.HasSuffix(state, "lock") || strings.HasSuffix(state, "flush"))
-}
-
-// tableSize 返回表的估计行数与字节数，只用于日志
-func tableSize(db *gorm.DB, table string) (rows, bytes int64) {
-	var t struct{ Rows, Bytes int64 }
-	_ = db.Raw("SELECT COALESCE(TABLE_ROWS, 0) AS `rows`, COALESCE(DATA_LENGTH + INDEX_LENGTH, 0) AS bytes FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?", table).Scan(&t).Error
-	return t.Rows, t.Bytes
+// messageCount 返回消息表的行数与估计的字节数。information_schema 中的行数可能相差一半，不能用来计算进度
+func messageCount(db *gorm.DB, table string, p *progress) (rows, bytes int64, err error) {
+	p.log.Info("正在统计消息行数")
+	_ = db.Raw("SELECT COALESCE(DATA_LENGTH + INDEX_LENGTH, 0) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?", table).Scan(&bytes).Error
+	err = db.Raw("SELECT COUNT(*) FROM `" + table + "`").Scan(&rows).Error
+	return rows, bytes, err
 }
 
 // ensureBodiesFitJSON 检查所有消息体都能转回 JSON 列，避免回滚到一半才失败。
@@ -492,17 +460,9 @@ func createSequenceCounter(db interfaces.DB, progressTable, progressColumn strin
 		"ON DUPLICATE KEY UPDATE `next_seq` = `next_seq`").Error // 并发初始化时以先写入者为准
 }
 
-// backfillBatches 为每条历史消息建立一个批次，seq = id
-func backfillBatches(db *gorm.DB, messages string) error {
-	var from, last int64
-	if err := db.Raw("SELECT COALESCE(MAX(`id`), 0) FROM `" + messages + "`").Scan(&last).Error; err != nil {
-		return err
-	}
-	for reported := time.Now(); ; {
-		if time.Since(reported) >= progressInterval {
-			reported = time.Now()
-			logger.GetLogger().Info("正在为历史消息编号", "component", "migration", "已处理到ID", from, "最大ID", last)
-		}
+// backfillBatches 为每条历史消息建立一个批次，seq = id。numbered 为已处理的行数
+func backfillBatches(db *gorm.DB, messages string, numbered *atomic.Int64) error {
+	for from := int64(0); ; {
 		var upper []int64
 		if err := db.Raw("SELECT MAX(`id`) FROM (SELECT `id` FROM `"+messages+"` WHERE `id` > ? ORDER BY `id` LIMIT ?) t HAVING MAX(`id`) IS NOT NULL", from, backfillBatchSize).Scan(&upper).Error; err != nil {
 			return err
@@ -510,10 +470,12 @@ func backfillBatches(db *gorm.DB, messages string) error {
 		if len(upper) == 0 {
 			return nil
 		}
-		if err := db.Exec("INSERT INTO `"+messagerepo.BatchPO{}.TableName()+"` (`topic`, `partition`, `first_id`, `last_id`, `size_bytes`, `last_seq`, `created_at`)"+
-			" SELECT `topic`, `partition`, `id`, `id`, LENGTH(`"+bodyColumnName+"`), `id`, `created_at` FROM `"+messages+"` WHERE `id` > ? AND `id` <= ? ORDER BY `id`", from, upper[0]).Error; err != nil {
-			return err
+		result := db.Exec("INSERT INTO `"+messagerepo.BatchPO{}.TableName()+"` (`topic`, `partition`, `first_id`, `last_id`, `size_bytes`, `last_seq`, `created_at`)"+
+			" SELECT `topic`, `partition`, `id`, `id`, LENGTH(`"+bodyColumnName+"`), `id`, `created_at` FROM `"+messages+"` WHERE `id` > ? AND `id` <= ? ORDER BY `id`", from, upper[0])
+		if result.Error != nil {
+			return result.Error
 		}
+		numbered.Add(result.RowsAffected)
 		from = upper[0]
 	}
 }

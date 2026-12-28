@@ -208,6 +208,7 @@ cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 回滚：停止所有服务，执行 `go run ./cmd/dbmq-migrate down`，再启动旧版。
 
 - 会重建消息表，空闲磁盘须不少于其 3 倍；先结束长查询和备份
+- 每 5 秒输出一次百分比与预计剩余时间，同时写入当前目录的 `dbmq-migrate.log`（`-log` 可修改）。重建时的百分比需要 `performance_schema` 的 SELECT 权限，没有时只显示已用时间
 - 账号需要这些表的 SELECT、INSERT、UPDATE、DELETE、CREATE、ALTER、DROP 权限；按表授权的，还须为服务账号授予新表的读写权限
 - 工具会检查未停止的消费者与协调器，但**查不到生产者**，也查不到使用自定义 `LockTable` 的协调器，须人工确认
 - 引用了 `mq_messages.body` 的触发器、视图需自行修改

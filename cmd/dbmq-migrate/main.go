@@ -8,7 +8,9 @@
 // 执行前必须停止所有生产者、消费者和协调器，并备份数据库。
 //
 //   - 也可以用 go run 执行，但向 go 进程发送 SIGTERM 只会结束它自己，迁移仍会继续
-//   - 大表耗时较长，应在 tmux 中或用 nohup 执行：终端断开时会中断，重新执行即可
+//   - 每 5 秒输出一次进度与预计剩余时间，同时追加到当前目录的 dbmq-migrate.log（可用 -log 修改），可在其他终端用 tail -f 查看
+//   - 重建消息表的百分比取自 performance_schema，账号没有它的 SELECT 权限时只显示已用时间，不影响迁移
+//   - 大表耗时较长，应在 tmux 中或用 nohup 执行：终端断开时会中断，重新执行即可。已完成到哪一步由表结构判断，不依赖进度文件
 //   - v0.2.8 及更早版本的协调器没有使用锁表，漏停时无法发现，须人工确认
 //   - 服务账号按表授权的，迁移之后才能为它授予新表的权限：表不存在时 GRANT 会报错
 package main
@@ -17,12 +19,16 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"github.com/donutnomad/dbmq"
+	dbmqlogger "github.com/donutnomad/dbmq/logger"
 	mysqldriver "github.com/go-sql-driver/mysql"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
@@ -33,8 +39,9 @@ const envDSN = "DBMQ_MYSQL_DSN"
 
 func main() {
 	force := flag.Bool("force", false, "跳过在线消费者与协调器检查")
+	logPath := flag.String("log", "dbmq-migrate.log", "进度文件，内容与终端相同，追加写入")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "用法: %s=<dsn> dbmq-migrate [-force] up|down\n  up\t迁移到新版的表结构\n  down\t回滚到旧版的表结构\n", envDSN)
+		fmt.Fprintf(os.Stderr, "用法: %s=<dsn> dbmq-migrate [-force] [-log 文件] up|down\n  up\t迁移到新版的表结构\n  down\t回滚到旧版的表结构\n", envDSN)
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -45,17 +52,38 @@ func main() {
 		fmt.Fprintln(os.Stderr, "失败: 须指定一个操作，选项写在操作之前")
 		os.Exit(2)
 	}
-	if err := run(flag.Arg(0), *force); err != nil {
-		fmt.Fprintln(os.Stderr, "失败:", err)
+	action := flag.Arg(0)
+	if action != "up" && action != "down" {
+		flag.Usage()
+		fmt.Fprintf(os.Stderr, "失败: 未知操作 %q\n", action)
+		os.Exit(2)
+	}
+	file, err := os.OpenFile(*logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "失败: 无法写入进度文件，可用 -log 指定其他位置:", err)
+		os.Exit(1)
+	}
+	log := slog.New(slog.NewTextHandler(tee{os.Stdout, file}, nil))
+	dbmqlogger.SetLogger(log)
+	path, _ := filepath.Abs(*logPath)
+	log.Info("开始 "+action, "进度文件", path)
+	if err := run(action, *force, log); err != nil {
+		log.Error("失败: " + err.Error())
 		os.Exit(1)
 	}
 }
 
-func run(action string, force bool) error {
-	if action != "up" && action != "down" {
-		flag.Usage()
-		return fmt.Errorf("未知操作 %q", action)
+// tee 同时写入终端与进度文件。终端断开或磁盘写满时忽略错误，不影响迁移，也不影响另一个
+type tee []io.Writer
+
+func (t tee) Write(p []byte) (int, error) {
+	for _, w := range t {
+		_, _ = w.Write(p)
 	}
+	return len(p), nil
+}
+
+func run(action string, force bool, log *slog.Logger) error {
 	cfg, err := mysqldriver.ParseDSN(os.Getenv(envDSN))
 	if err != nil {
 		return fmt.Errorf("解析 %s: %w", envDSN, err)
@@ -91,6 +119,6 @@ func run(action string, force bool) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("%s %s 完成，耗时 %s\n", cfg.DBName, action, time.Since(start).Round(time.Millisecond))
+	log.Info(cfg.DBName+" "+action+" 完成", "总用时", time.Since(start).Round(time.Millisecond).String())
 	return nil
 }
