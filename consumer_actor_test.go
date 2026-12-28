@@ -243,8 +243,6 @@ type mockMessageRepo struct {
 	latestSeqsErr    error
 	fetchedMessages  []*message.Message
 	fetchMessagesErr error
-	hasNew           bool
-	hasNewCalls      int
 	fetchBatchFn     func(context.Context, []message.FetchRequest) ([]*message.Message, error)
 }
 
@@ -262,7 +260,7 @@ func (m *mockMessageRepo) CreateBatch(ctx context.Context, messages []*message.M
 	return nil
 }
 
-func (m *mockMessageRepo) FetchBatch(ctx context.Context, _ string, requests []message.FetchRequest) ([]*message.Message, map[types.PartitionInfo]bool, error) {
+func (m *mockMessageRepo) FetchBatch(ctx context.Context, _ string, requests []message.FetchRequest) ([]*message.Message, bool, error) {
 	m.mu.Lock()
 	m.fetchBatchCalls = append(m.fetchBatchCalls, fetchBatchCall{requests: requests})
 	fn := m.fetchBatchFn
@@ -272,13 +270,11 @@ func (m *mockMessageRepo) FetchBatch(ctx context.Context, _ string, requests []m
 
 	if fn != nil {
 		messages, err := fn(ctx, requests)
-		unread := make(map[types.PartitionInfo]bool)
-		for _, r := range requests {
-			unread[types.PartitionInfo{Topic: r.Topic, Partition: r.Partition}] = r.Limit <= lo.CountBy(messages, func(m *message.Message) bool { return m.Topic == r.Topic && m.Partition == r.Partition })
-		}
-		return messages, unread, err
+		return messages, lo.SomeBy(requests, func(r message.FetchRequest) bool {
+			return r.Limit <= lo.CountBy(messages, func(m *message.Message) bool { return m.Topic == r.Topic && m.Partition == r.Partition })
+		}), err
 	}
-	return fetchedMessages, nil, fetchMessagesErr
+	return fetchedMessages, false, fetchMessagesErr
 }
 
 func (m *mockMessageRepo) getFetchBatchCalls() []fetchBatchCall {
@@ -298,13 +294,6 @@ func (m *mockMessageRepo) getLatestSeqsCallCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.latestSeqsCallCount
-}
-
-func (m *mockMessageRepo) HasNew(ctx context.Context, requests []message.FetchRequest) (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.hasNewCalls++
-	return m.hasNew, nil
 }
 
 func (m *mockMessageRepo) AssignSeqs(ctx context.Context, limit int) (int, error) {
@@ -1738,10 +1727,12 @@ func TestConsumerActor_HeartbeatNotBlockedByPoll(t *testing.T) {
 	defer actor.Stop()
 
 	// 启动一个长时间等待的 Poll
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	pollDone := make(chan struct{})
 	go func() {
 		defer close(pollDone)
-		_, _ = actor.Poll(context.Background(), 1*time.Hour)
+		_, _ = actor.Poll(ctx, 1*time.Hour)
 	}()
 
 	// 等待 Poll 进入等待状态
@@ -1759,12 +1750,11 @@ func TestConsumerActor_HeartbeatNotBlockedByPoll(t *testing.T) {
 		return mocks.heartbeat.getUpsertCallCount() > baseline
 	}, 3*time.Second, 50*time.Millisecond, "Poll 等待期间心跳 Upsert 应照常执行")
 
-	// 清理：释放 waiter 让 Poll 结束
-	close(waiter.release)
+	cancel()
 	select {
 	case <-pollDone:
 	case <-time.After(2 * time.Second):
-		t.Fatal("释放 waiter 后 Poll 未返回")
+		t.Fatal("取消后 Poll 未返回")
 	}
 }
 
@@ -1851,9 +1841,9 @@ func TestConsumerActor_Poll_RebalanceDuringWait(t *testing.T) {
 	}
 }
 
-// TestConsumerActor_WaitForNotification_AllWaitersWakeOnRebalance 验证
+// TestConsumerActor_Wait_AllWaitersWakeOnRebalance 验证
 // rebalance channel 的广播语义。Poll 入口会在此层之上串行化。
-func TestConsumerActor_WaitForNotification_AllWaitersWakeOnRebalance(t *testing.T) {
+func TestConsumerActor_Wait_AllWaitersWakeOnRebalance(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	fakeClock := NewFakeClock(time.Now())
 	waiter := newBlockingWaiter()
@@ -1861,12 +1851,13 @@ func TestConsumerActor_WaitForNotification_AllWaitersWakeOnRebalance(t *testing.
 
 	actor := startReadyActorWithWaiter(t, mocks, fakeClock, waiter)
 	defer actor.Stop()
-	rebalanceCh := actor.currentRebalanceCh()
+	rebalanced := actor.rebalanced.wait()
 
 	waitResults := make(chan error, 2)
 	for range 2 {
 		go func() {
-			waitResults <- actor.waitForNotification(context.Background(), time.Hour, rebalanceCh, nil, nil)
+			_, err := actor.wait(context.Background(), time.Hour, PollSnapshotResult{}, rebalanced, nil)
+			waitResults <- err
 		}()
 	}
 
@@ -2217,7 +2208,6 @@ func TestConsumer_PollLoop_RebalanceFetchesWithoutLongWait(t *testing.T) {
 
 	actor := startReadyActorWithWaiter(t, mocks, fakeClock, waiter)
 	defer actor.Stop()
-	mocks.message.fetchedMessages = []*message.Message{{ID: 43, Topic: "test-topic", Partition: 0}}
 
 	consumer := &Consumer{config: actor.config, actor: actor}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2236,6 +2226,9 @@ func TestConsumer_PollLoop_RebalanceFetchesWithoutLongWait(t *testing.T) {
 		t.Fatal("PollLoop 未进入长等待")
 	}
 
+	mocks.message.mu.Lock()
+	mocks.message.fetchedMessages = []*message.Message{{ID: 43, Topic: "test-topic", Partition: 0}}
+	mocks.message.mu.Unlock()
 	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{
 		GenerationID:       2,
 		AssignedPartitions: []types.PartitionInfo{{Topic: "test-topic", Partition: 0}},
@@ -2300,52 +2293,10 @@ func newSpacedActor(t *testing.T, interval time.Duration) (c *Consumer, mocks *m
 	return &Consumer{config: actor.config, actor: actor}, mocks, last
 }
 
-// 攒几次 Poll 再一起提交时，之后的 Poll 只读取其他分区，不能因此忘记前面的分区还有积压而等待间隔。
-func TestConsumer_Poll_BacklogNotSpacedOut(t *testing.T) {
-	c, mocks, last := newSpacedActor(t, time.Hour)
-	poll := func() []ConsumerMessage {
-		t.Helper()
-		start := time.Now()
-		ms, err := c.Poll(t.Context(), 5*time.Second)
-		require.NoError(t, err)
-		require.Less(t, time.Since(start), 2*time.Second, "有积压时不应等待间隔")
-		return ms
-	}
-	last[types.PartitionInfo{Topic: "t"}] = 15
-	mocks.message.hasNew = true
-	first := poll()
-	require.Len(t, first, 5)
-	last[types.PartitionInfo{Topic: "t", Partition: 1}] = 1
-	second := poll()
-	require.Len(t, second, 1)
-	require.NoError(t, c.CommitMessages(t.Context(), append(first, second...)...))
-	require.Len(t, poll(), 5)
-}
-
-// 一个分区处理一直失败、其后积压满一批时，积压在它成功之前投递不了，其他分区的间隔须照常生效
-func TestConsumer_Poll_FailingBacklogSpacedOut(t *testing.T) {
-	c, mocks, last := newSpacedActor(t, time.Hour)
-	const timeout = 300 * time.Millisecond
-	last[types.PartitionInfo{Topic: "t"}] = 15
-	mocks.message.hasNew = true
-	for range 2 { // 第二次为重新投递
-		ms, err := c.Poll(t.Context(), timeout)
-		require.NoError(t, err)
-		require.Len(t, ms, 5)
-	}
-	last[types.PartitionInfo{Topic: "t", Partition: 1}] = 1
-	start := time.Now()
-	ms, err := c.Poll(t.Context(), timeout)
-	require.NoError(t, err)
-	require.NotEmpty(t, ms)
-	assert.GreaterOrEqual(t, time.Since(start), timeout-10*time.Millisecond)
-}
-
 // 间隔不超过 timeout，每次 Poll 的 ctx 都先于 timeout 到期时同样如此，不能每次重新计时
 func TestConsumer_Poll_SpacingLimitedByTimeout(t *testing.T) {
-	c, mocks, last := newSpacedActor(t, time.Hour)
+	c, _, last := newSpacedActor(t, time.Hour)
 	const timeout = 300 * time.Millisecond
-	mocks.message.hasNew = true
 	for i := range int64(3) {
 		last[types.PartitionInfo{Topic: "t"}] = i + 1
 		var ms []ConsumerMessage
@@ -2363,7 +2314,7 @@ func TestConsumer_Poll_SpacingLimitedByTimeout(t *testing.T) {
 	}
 }
 
-// 通知早于编号，且只有一次：编号推迟时须持续检查，不能等到 idleRecheck
+// 通知早于编号，且只有一次：编号推迟时须持续检查，不能等到 idleRecheck。事务中写入的消息同理，提交后才可见
 func TestConsumer_Poll_NumberingDelayed(t *testing.T) {
 	c, mocks, last := newSpacedActor(t, -1)
 	last[types.PartitionInfo{Topic: "t"}] = 1
@@ -2380,25 +2331,21 @@ func TestConsumer_Poll_NumberingDelayed(t *testing.T) {
 	numbering.Go(func() {
 		time.Sleep(100 * time.Millisecond)
 		c.actor.notifier.(*FakeNotifier).Notify(types.PartitionInfo{Topic: "t"})
-		time.Sleep(3 * time.Second)
-		mocks.message.mu.Lock()
-		defer mocks.message.mu.Unlock()
-		mocks.message.hasNew = true
+		time.Sleep(time.Second)
 		numbered.Store(true)
 	})
 	start := time.Now()
 	ms, err := c.Poll(t.Context(), time.Minute)
 	require.NoError(t, err)
 	require.Len(t, ms, 1)
-	assert.Less(t, time.Since(start), 3*time.Second+unnumberedRecheck+500*time.Millisecond)
+	assert.Less(t, time.Since(start), 2500*time.Millisecond, "不超过推迟时间的两倍")
 }
 
 // 有积压的分区在另一个 goroutine 中处理很久而未提交时，其他分区的间隔同样须生效，不能等到它重新投递
 func TestConsumer_Poll_SlowBacklogSpacedOut(t *testing.T) {
 	const interval = 300 * time.Millisecond
-	c, mocks, last := newSpacedActor(t, interval)
+	c, _, last := newSpacedActor(t, interval)
 	last[types.PartitionInfo{Topic: "t"}] = 15
-	mocks.message.hasNew = true
 	poll := func() ([]ConsumerMessage, time.Duration) {
 		t.Helper()
 		start := time.Now()
@@ -2408,7 +2355,7 @@ func TestConsumer_Poll_SlowBacklogSpacedOut(t *testing.T) {
 	}
 	slow, _ := poll()
 	require.Len(t, slow, 5)
-	time.Sleep(backlogHold)
+	time.Sleep(time.Second)
 	for i := range int64(3) {
 		last[types.PartitionInfo{Topic: "t", Partition: 1}] = i + 1
 		ms, took := poll()
@@ -2431,15 +2378,14 @@ func TestConsumer_Poll_CommittedBacklogNotSpacedOut(t *testing.T) {
 		fail    bool          // 首次处理失败，重新投递后才提交
 		async   bool          // 在另一个 goroutine 中处理，下一次 Poll 等待间隔期间才提交
 	}{
-		"处理较慢":  {process: backlogHold + 100*time.Millisecond},
+		"处理较慢":  {process: time.Second},
 		"重新投递过": {fail: true},
-		"异步提交":  {process: backlogHold + 100*time.Millisecond, async: true},
+		"异步提交":  {process: time.Second, async: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			consumer, mocks, last := newSpacedActor(t, time.Hour)
+			consumer, _, last := newSpacedActor(t, time.Hour)
 			last[types.PartitionInfo{Topic: "t"}] = 15
-			mocks.message.hasNew = true
 			ms, err := consumer.Poll(t.Context(), timeout)
 			require.NoError(t, err)
 			require.Len(t, ms, 5)
@@ -2464,33 +2410,12 @@ func TestConsumer_Poll_CommittedBacklogNotSpacedOut(t *testing.T) {
 	}
 }
 
-// 等满间隔后拉取扑空时，重置合并状态之前不必再检查一次：两条消息的间隔较长时，每条消息都会多一次查询
-func TestConsumer_Poll_SparseChecksOnce(t *testing.T) {
-	c, mocks, last := newSpacedActor(t, 50*time.Millisecond)
-	n := &flakyNotifier{FakeNotifier: NewFakeNotifier()}
-	n.resets.Store(1)
-	c.actor.notifier, c.actor.waiter = n, n
-	last[types.PartitionInfo{Topic: "t"}] = 1
-	mocks.message.hasNew = true
-	ms, err := c.Poll(t.Context(), time.Second)
-	require.NoError(t, err)
-	require.Len(t, ms, 1)
-	require.NoError(t, c.CommitMessages(t.Context(), ms...))
-	mocks.message.hasNew, mocks.message.hasNewCalls = false, 0
-	ms, err = c.Poll(t.Context(), 200*time.Millisecond)
-	require.NoError(t, err)
-	require.Empty(t, ms)
-	assert.EqualValues(t, 2, n.resets.Load(), "须重置合并状态")
-	assert.Equal(t, 1, mocks.message.hasNewCalls, "重置之后仍须检查")
-}
-
 // ctx 的期限很短时（定时任务、单个请求中调用），PollLoop 也能收到积压的消息。
 func TestConsumer_PollLoop_ShortContext(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	actor := startReadyActorWithWaiter(t, mocks, NewFakeClock(time.Now()), nil)
 	defer actor.Stop()
 	mocks.message.mu.Lock()
-	mocks.message.hasNew = true
 	mocks.message.fetchedMessages = []*message.Message{{ID: 1, Seq: 1, Topic: "test-topic", Partition: 0}}
 	mocks.message.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
@@ -2686,10 +2611,11 @@ func TestConsumerActor_Poll_SameGenAssignmentChange_UsesNewAssignment(t *testing
 	actor := startReadyActorWithWaiter(t, mocks, fakeClock, waiter) // Ready: gen=1, [p0]
 	defer actor.Stop()
 
+	ctx, cancel := context.WithCancel(context.Background())
 	pollDone := make(chan struct{})
 	go func() {
 		defer close(pollDone)
-		_, _ = actor.Poll(context.Background(), 1*time.Hour)
+		_, _ = actor.Poll(ctx, 1*time.Hour)
 	}()
 
 	select {
@@ -2707,7 +2633,10 @@ func TestConsumerActor_Poll_SameGenAssignmentChange_UsesNewAssignment(t *testing
 	_, err := sendCmd(actor, cmd, cmd.ResultChan())
 	require.NoError(t, err)
 
+	before := len(mocks.message.getFetchBatchCalls())
 	close(waiter.release)
+	require.Eventually(t, func() bool { return len(mocks.message.getFetchBatchCalls()) > before+1 }, 2*time.Second, 5*time.Millisecond)
+	cancel()
 
 	select {
 	case <-pollDone:
@@ -2738,10 +2667,11 @@ func TestConsumerActor_Poll_OffsetsTakenAfterWait(t *testing.T) {
 	actor := startReadyActorWithWaiter(t, mocks, fakeClock, waiter)
 	defer actor.Stop()
 
+	ctx, cancel := context.WithCancel(context.Background())
 	pollDone := make(chan struct{})
 	go func() {
 		defer close(pollDone)
-		_, _ = actor.Poll(context.Background(), 1*time.Hour)
+		_, _ = actor.Poll(ctx, 1*time.Hour)
 	}()
 
 	select {
@@ -2754,7 +2684,10 @@ func TestConsumerActor_Poll_OffsetsTakenAfterWait(t *testing.T) {
 	actor.Acknowledge(ConsumerMessage{Topic: "test-topic", Partition: 0, ID: 7, Seq: 42})
 	require.NoError(t, actor.CommitSync(context.Background()))
 
+	before := len(mocks.message.getFetchBatchCalls())
 	close(waiter.release)
+	require.Eventually(t, func() bool { return len(mocks.message.getFetchBatchCalls()) > before+1 }, 2*time.Second, 5*time.Millisecond)
+	cancel()
 
 	select {
 	case <-pollDone:
@@ -2769,30 +2702,39 @@ func TestConsumerActor_Poll_OffsetsTakenAfterWait(t *testing.T) {
 	assert.Equal(t, int64(42), lastCall.requests[0].AfterSeq, "fetch 应使用等待后（commit 推进过）的 offset")
 }
 
-// TestConsumerActor_Poll_UnsequencedMessagesDoNotFloodDB 没有 Coordinator 运行时消息一直未编号：
-// HasNew 始终为 true 但拉取不到。Poll 必须等满 timeout，且重试额度用完后每次最多拉取 2 次（等待前后各一次）。
-func TestConsumerActor_Poll_UnsequencedMessagesDoNotFloodDB(t *testing.T) {
-	mocks := newMockConsumerRepos()
-	mocks.message.hasNew = true
-	actor := startReadyActorWithWaiter(t, mocks, NewFakeClock(time.Now()), nil)
-	defer actor.Stop()
-
+// 没有 Coordinator 运行时，消息一直未编号：收到通知却取不到，重试的间隔须逐次加倍，Poll 等满 timeout
+func TestConsumerActor_Poll_UnnumberedDoesNotFloodDB(t *testing.T) {
+	c, mocks, _ := newSpacedActor(t, 50*time.Millisecond)
 	poll := func(timeout time.Duration) (fetches int) {
 		before, start := len(mocks.message.getFetchBatchCalls()), time.Now()
-		messages, err := actor.Poll(context.Background(), timeout)
+		messages, err := c.Poll(t.Context(), timeout)
 		require.NoError(t, err)
 		require.Empty(t, messages)
 		require.GreaterOrEqual(t, time.Since(start), timeout, "Poll 空转")
 		return len(mocks.message.getFetchBatchCalls()) - before
 	}
-	assert.Equal(t, len(notifiedFetchRetryDelays)+2, poll(maxNotifiedFetchRetry))
-	for range 3 {
-		poll(100 * time.Millisecond) // 用完剩余的重试额度
-	}
-	for range 3 {
-		assert.Equal(t, 2, poll(100*time.Millisecond))
-	}
-	assert.Equal(t, 1, poll(0), "timeout=0 时不检查")
+	assert.Equal(t, 2, poll(100*time.Millisecond), "没有通知时只在开始与结束时各查一次")
+	c.actor.notifier.(*FakeNotifier).Notify(types.PartitionInfo{Topic: "t"})
+	assert.LessOrEqual(t, poll(time.Second), 10)
+	assert.LessOrEqual(t, poll(time.Second), 3, "跨多次 Poll 也继续加倍")
+	assert.Equal(t, 1, poll(0))
+
+	stop := make(chan struct{})
+	var notifying sync.WaitGroup
+	notifying.Go(func() { // 通知很频繁时，两次拉取仍须间隔
+		for tick := time.Tick(time.Millisecond); ; {
+			select {
+			case <-tick:
+				c.actor.notifier.(*FakeNotifier).Notify(types.PartitionInfo{Topic: "t"})
+			case <-stop:
+				return
+			}
+		}
+	})
+	fetches := poll(time.Second)
+	close(stop)
+	notifying.Wait()
+	assert.LessOrEqual(t, fetches, 25)
 }
 
 // getActorState 通过命令通道线程安全地读取 actor 状态
@@ -3117,25 +3059,6 @@ func TestConsumerActor_InitialPositionRegisteredByOther(t *testing.T) {
 	snap, err := actor.pollSnapshot(context.Background())
 	require.NoError(t, err)
 	assert.EqualValues(t, 100, snap.Offsets[partition])
-}
-
-// 分区移走后逐条确认一批消息时，每个分区只提示一次；重新均衡后再次发生的仍须提示。
-func TestConsumerActor_RevokedAckWarnedOnce(t *testing.T) {
-	logs := new(syncBuffer)
-	logger.SetLogger(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
-	defer logger.SetLogger(nil)
-	actor := NewConsumerActor(ConsumerConfig{GroupID: "g"})
-	ack := func() {
-		for seq := range int64(100) {
-			actor.handleUpdateOffsets(acked{{types.PartitionInfo{Topic: "t"}, 0}: seq + 1})
-		}
-	}
-	ack()
-	ack()
-	require.Equal(t, 1, strings.Count(logs.String(), "忽略未分配分区的消息确认"))
-	actor.generationID++
-	ack()
-	require.Equal(t, 2, strings.Count(logs.String(), "忽略未分配分区的消息确认"))
 }
 
 // 回调卡住时，心跳照常进行，不会有任何错误，须有日志可查；很快返回的不提示。

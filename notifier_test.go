@@ -253,28 +253,18 @@ func TestChannelToPartition_Invalid(t *testing.T) {
 	}
 }
 
-// TestNotify_ClusterHashTagConsistency 验证状态键与通知频道使用相同的 hash tag，
-// 从而在 Redis Cluster 下 hash 到同一 slot（修复 CROSSSLOT 的关键不变量）。
-func TestNotify_ClusterHashTagConsistency(t *testing.T) {
+// 频道名须能还原为分区，Topic 含冒号时也是
+func TestNotify_ChannelRoundTrip(t *testing.T) {
 	cases := []struct {
 		topic     string
 		partition uint
-		wantTag   string
 	}{
-		{"orders", 0, "{orders:0}"},
-		{"events", 7, "{events:7}"},
-		{"a:b:c", 3, "{a:b:c:3}"}, // topic 含冒号
+		{"orders", 0},
+		{"events", 7},
+		{"a:b:c", 3},
 	}
 	for _, c := range cases {
-		stateKey := notifyStateKey(c.topic, c.partition)
-		channel := notifyChannel(c.topic, c.partition)
-
-		// 两个 key 必须包含完全相同的 hash tag
-		assert.Contains(t, stateKey, c.wantTag, "stateKey 缺少正确的 hash tag")
-		assert.Contains(t, channel, c.wantTag, "channel 缺少正确的 hash tag")
-
-		// 频道能正确往返解析（topic 含冒号也不丢失）
-		parsed, err := channelToPartition(channel)
+		parsed, err := channelToPartition(notifyChannel(c.topic, c.partition))
 		require.NoError(t, err)
 		assert.Equal(t, c.topic, parsed.Topic)
 		assert.Equal(t, c.partition, parsed.Partition)

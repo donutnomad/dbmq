@@ -30,8 +30,6 @@ const (
 	idChunkSize     = 1000 // 单条 SQL 中 IN 列表的 ID 数
 	maxBatchSize    = 1000 // 单个批次的消息数。清理时每个批次在一个事务中删除，没有上限则可能超时而一直清理不掉
 	fetchChunkSize  = 100  // 单条 SQL 中查询的分区数
-	hasNewChunkSize = 1000 // HasNew 单条 SQL 中查询的分区数，单条语句最多 65535 个参数
-	recentBatches   = 200  // HasNew 在最近多少个批次中查找未编号的
 
 	// insertChunkBytes 单条 INSERT 的大致字节数。服务端的 max_allowed_packet 可能只有几 MB，超出时会断开连接
 	insertChunkBytes = 1 << 20
@@ -263,17 +261,16 @@ const (
 	rowOverhead   = 256     // 每条消息除消息体外的估计字节数。不计入的话，空消息体不受上限约束
 )
 
-func (r *mysqlRepo) FetchBatch(ctx context.Context, serverID string, requests []message.FetchRequest) (ret []*message.Message, unread map[types.PartitionInfo]bool, err error) {
+func (r *mysqlRepo) FetchBatch(ctx context.Context, serverID string, requests []message.FetchRequest) (ret []*message.Message, unread bool, err error) {
 	budget := int64(maxFetchBytes)
 	requests = slices.Clone(requests)
 	for i := range requests {
 		requests[i].Limit = min(requests[i].Limit, max(maxFetchRefs/len(requests), 1))
 	}
-	unread = make(map[types.PartitionInfo]bool)
 	for len(requests) > 0 {
 		pages, err := r.nextRefs(ctx, serverID, requests)
 		if err != nil {
-			return nil, nil, err
+			return nil, false, err
 		}
 		more := make([]bool, len(pages))
 		for i, refs := range pages {
@@ -282,12 +279,9 @@ func (r *mysqlRepo) FetchBatch(ctx context.Context, serverID string, requests []
 			}
 		}
 		taken := takeWithin(pages, budget)
-		for i, req := range requests {
-			unread[types.PartitionInfo{Topic: req.Topic, Partition: req.Partition}] = more[i] || taken[i] < len(pages[i])
-		}
 		found, err := r.findMessages(ctx, serverID, requests, lo.Map(pages, func(refs []messageRef, i int) []messageRef { return refs[:taken[i]] }))
 		if err != nil {
-			return nil, nil, err
+			return nil, false, err
 		}
 
 		// 消息可能已被清理或手工删除。若整页都不存在，继续读下一页，否则消费者会永远停在此处。
@@ -305,17 +299,22 @@ func (r *mysqlRepo) FetchBatch(ctx context.Context, serverID string, requests []
 					n++
 				}
 			}
+			left := taken[i] < len(refs) || more[i] // 还有没读的
 			switch {
-			case n > 0 || len(refs) == 0:
+			case !left:
+			case n > 0:
+				unread = true
 			case taken[i] == 0:
 				skipped = append(skipped, req)
-			case taken[i] < len(refs) || more[i]:
+			default:
 				req.AfterSeq = refs[taken[i]-1].seq
 				retry = append(retry, req)
 			}
 		}
 		if len(ret) == 0 {
 			retry = append(retry, skipped...) // 额度全部被不存在的消息占用
+		} else if len(skipped) > 0 {
+			unread = true
 		}
 		requests = retry
 	}
@@ -403,35 +402,6 @@ func takeWithin(pages [][]messageRef, budget int64) []int {
 		}
 	}
 	return taken
-}
-
-// HasNew 只在最近的批次中查找未编号的批次。
-// 按 last_seq IS NULL 走索引的话，长事务期间会逐条扫过无法 purge 的旧条目（见 AssignSeqs）。
-// 编号之前有大量其他批次写入时会漏判，由消费者在收到通知后持续检查来弥补，编号后即可正常拉取。
-func (r *mysqlRepo) HasNew(ctx context.Context, requests []message.FetchRequest) (bool, error) {
-	for chunk := range slices.Chunk(requests, hasNewChunkSize) {
-		if found, err := r.hasNew(ctx, chunk); found || err != nil {
-			return found, err
-		}
-	}
-	return false, nil
-}
-
-func (r *mysqlRepo) hasNew(ctx context.Context, requests []message.FetchRequest) (bool, error) {
-	var conditions, partitions []string
-	var args, partitionArgs []any
-	for _, req := range requests {
-		conditions = append(conditions, "EXISTS(SELECT 1 FROM mq_message_batches FORCE INDEX (`idx_consume`) WHERE `topic` = ? AND `partition` = ? AND `last_seq` > ?)")
-		args = append(args, req.Topic, req.Partition, req.AfterSeq)
-		partitions = append(partitions, "(?, ?)")
-		partitionArgs = append(partitionArgs, req.Topic, req.Partition)
-	}
-	conditions = append(conditions, "EXISTS(SELECT 1 FROM mq_message_batches FORCE INDEX (PRIMARY)"+
-		" WHERE `id` > (SELECT MAX(`id`) FROM mq_message_batches) - ? AND `last_seq` IS NULL AND (`topic`, `partition`) IN ("+strings.Join(partitions, ", ")+"))")
-	args = append(append(args, recentBatches), partitionArgs...)
-	var found bool
-	err := r.db.WithContext(ctx).Raw("SELECT "+strings.Join(conditions, " OR ")+interfaces.NoSelectLimit, args...).Scan(&found).Error
-	return found, err
 }
 
 // findMessages 按 ID 读取各分区的消息，pages、返回值与 requests 一一对应。

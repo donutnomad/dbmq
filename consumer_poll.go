@@ -62,7 +62,6 @@ func (c *Consumer) PollLoopTimeout(ctx context.Context, fn func(c *Consumer, las
 	defer timeA.Stop()
 
 	var lastMessageCount int64 = 0
-	var pollImmediately bool
 	var consecutiveFetchFailures int
 	var unsubscribed int
 	for {
@@ -89,13 +88,6 @@ func (c *Consumer) PollLoopTimeout(ctx context.Context, fn func(c *Consumer, las
 		if pollTimeout <= 0 { // Poll 不等待，没有消息时须由循环等待，否则会不停地查询数据库
 			idleDelay = idlePollInterval
 		}
-		// 自定义 Waiter 不会因已有积压而提前返回，因此这次不等待。其他情况下 Poll 有新消息就立即返回，不能把 timeout 改为 0：
-		// 那会立即重新投递正在另一个 goroutine 中处理的消息
-		if pollImmediately && c.actor.customWaiter {
-			pollTimeout = 0
-		}
-		pollImmediately = false
-
 		messages, err := c.Poll(ctx, pollTimeout)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -104,7 +96,6 @@ func (c *Consumer) PollLoopTimeout(ctx context.Context, fn func(c *Consumer, las
 
 			var rebalanceErr *ErrRebalanceInProgress
 			if errors.As(err, &rebalanceErr) { // 正在重平衡
-				pollImmediately = true
 				timeA.Reset(0)
 				continue
 			}
@@ -119,7 +110,6 @@ func (c *Consumer) PollLoopTimeout(ctx context.Context, fn func(c *Consumer, las
 					"retry-after", retryDelay,
 					"consecutive-failures", consecutiveFetchFailures,
 				)
-				pollImmediately = true
 				timeA.Reset(retryDelay)
 				continue
 			}
@@ -129,7 +119,6 @@ func (c *Consumer) PollLoopTimeout(ctx context.Context, fn func(c *Consumer, las
 			}
 
 			c.logger().Error("unexpected poll error; retrying", "consumer-id", c.ID(), "error", err)
-			pollImmediately = true
 			timeA.Reset(1 * time.Second)
 			continue
 		} else {
@@ -167,7 +156,7 @@ func (c *Consumer) PollLoop(ctx context.Context, timeout time.Duration, onMessag
 // Poll 从订阅的Topic和分区中拉取消息
 //
 // timeout 是没有新消息时的最长等待时间，调用时已有尚未投递过的消息则立即返回
-// （启用通知时，与上次返回消息至少间隔 ConsumerConfig.MinPollInterval，有积压时除外）。注意：
+// （没有积压时，与上次返回消息至少间隔 ConsumerConfig.MinPollInterval）。注意：
 //   - 未启用或收不到 Redis 通知时，等待期间到达的消息最多晚 5 秒返回
 //   - 每次都从已提交的位置开始拉取，未提交的消息会再次投递，每个分区一次最多 PollFetchLimit 条：
 //     处理完一批就应提交（自动提交模式下为 Acknowledge），攒很多批再提交会使大部分拉取都是重复的消息

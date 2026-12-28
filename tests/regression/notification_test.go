@@ -194,7 +194,7 @@ func TestNotification_RedisDownAtStartup(t *testing.T) {
 	require.NoError(t, err)
 	forward(t, proxy, addr)
 	recovered := false
-	for range 5 { // 等待重连，并等过重置合并状态的冷却时间
+	for range 5 { // 等待重连
 		if recovered = wokenByNotification(t, c, p, topic); recovered {
 			break
 		}
@@ -293,7 +293,7 @@ func TestNotification_FrozenConnection(t *testing.T) {
 	freeze()
 	time.Sleep(8 * time.Second)
 	recovered := false
-	for range 3 { // 合并状态可能仍为“已通知”，须等一次重置
+	for range 3 {
 		recovered = recovered || wokenByNotification(t, c, p, topic)
 	}
 	require.True(t, recovered, "连接失效后通知未恢复")
@@ -319,7 +319,7 @@ func TestNotification_RedisDownWhileIdle(t *testing.T) {
 		ms, _ := c.Poll(bg, time.Minute)
 		received <- len(ms)
 	}()
-	time.Sleep(22 * time.Second) // 订阅生效后会主动检查 20 秒
+	time.Sleep(11 * time.Second) // 订阅生效后，检查的间隔从 10 毫秒加倍到 5 秒
 	require.NoError(t, proxy.Close())
 	freeze()
 	time.Sleep(7 * time.Second) // 等待消费者发现连接失效
@@ -332,7 +332,7 @@ func TestNotification_RedisDownWhileIdle(t *testing.T) {
 	}
 }
 
-// Redis 账号没有订阅权限时收不到通知，但能重置合并状态：须定期检查，而不是一直等满 timeout。
+// Redis 账号没有订阅权限时收不到通知：须定期检查，而不是一直等满 timeout。
 func TestNotification_SubscribeDenied(t *testing.T) {
 	t.Parallel()
 	addr := os.Getenv(envRedisAddr)
@@ -377,14 +377,20 @@ func TestProducer_Flush(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, p.Flush(bg), "尚未发送时立即返回")
 
+	sub := direct.PSubscribe(bg, "mq_notify:*"+topic+"*")
+	defer sub.Close()
+	_, err = sub.Receive(bg)
+	require.NoError(t, err)
 	send(t, p, topic, 20)
 	require.NoError(t, p.Flush(bg))
-	notified, err := direct.Keys(bg, "*"+topic+"*").Result()
-	require.NoError(t, err)
-	assert.Len(t, notified, 20, "返回时各分区的通知都须已发出")
+	notified := make(map[string]bool)
+	for len(notified) < 20 {
+		m, err := sub.ReceiveTimeout(bg, time.Second)
+		require.NoError(t, err, "返回时各分区的通知都须已发出")
+		notified[m.(*redis.Message).Channel] = true
+	}
 
 	freeze()
-	require.NoError(t, direct.Del(bg, notified...).Err())
 	send(t, p, topic, 1)
 	ctx, cancel := context.WithTimeout(bg, 500*time.Millisecond)
 	defer cancel()
@@ -535,6 +541,8 @@ func TestPoll_SpacingBacklogAndSparse(t *testing.T) {
 	require.Equal(t, n, received)
 	require.Less(t, time.Since(start), 20*time.Second, "共 40 次投递，积压时不应间隔")
 
+	_, err := c.Poll(bg, 500*time.Millisecond) // 收下之前的通知
+	require.NoError(t, err)
 	time.Sleep(2 * time.Second)
 	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: true})
 	require.NoError(t, err)

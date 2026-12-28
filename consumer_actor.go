@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -46,7 +45,6 @@ type ConsumerActor struct {
 	assignment      []types.PartitionInfo
 	consumedSeqs    map[types.PartitionInfo]int64
 	offsetsToCommit map[types.PartitionInfo]int64 // 已确认而未写入数据库的位置
-	revokedWarned   map[types.PartitionInfo]uint  // 上次提示忽略该分区的确认时的代际，见 acceptOffset
 	committedSeqs   map[types.PartitionInfo]int64 // 已知写入数据库的位置；自动提交模式下，consumedSeqs 在写入之前就已前进
 	startSeqs       map[types.PartitionInfo]int64 // 消费组登记各分区时的位置，登记随故障切换丢失时据此恢复
 	serverID        string                        // 读取进度时所在的数据库实例，见 progressLost
@@ -63,24 +61,12 @@ type ConsumerActor struct {
 	clock         Clock
 	notifier      Notifier
 	waiter        Waiter // 等待接口，封装通知或超时等待逻辑
-	customWaiter  bool   // waiter 由 WithWaiter 注入
 
-	// 各分区的投递情况（含未提交），是否仍有效见 uncommitted，仅由持有 pollPermit 的 goroutine 访问
-	delivered map[types.PartitionInfo]deliveredState
-	// 上次拉取到新消息以来，等待前用于重试的累计时间，访问约束同上。
-	// 没有 Coordinator 在编号时重试总是扑空，累计达到 maxNotifiedFetchRetry 后改为每 unnumberedRecheck 检查一次
-	retried time.Duration
-	// 上次投递的时间，以及各分区上次拉取时是否还有没读完的消息，见 spaceOut，访问约束同上
-	deliveredAt time.Time
-	unread      map[types.PartitionInfo]bool
-	// 使用自定义 Waiter 时，因调用方 ctx 到期而提前结束的 Poll 已等待的时间，计入下一次 Poll，访问约束同上
-	waited time.Duration
-	// 此时间之前不再重置通知合并状态，见 resetMerge，访问约束同上
-	resetAfter time.Time
-	// 上次重置成功以来，等待重置的累计时间，访问约束同上
-	resetWaited time.Duration
-	// 此时间之前每 unnumberedRecheck 检查一次新消息，见 expectWatch，访问约束同上
-	expectUntil time.Time
+	// 以下字段仅由持有 pollPermit 的 goroutine 访问
+	delivered map[types.PartitionInfo]deliveredState // 各分区最近一次投递的情况（含未提交），是否仍有效见 uncommitted
+	backlog   bool                                   // 上次拉取时是否还有没读完的消息
+	spacedAt  time.Time                              // 上次投递，或上次因通知而拉取的时间，见 spaceOut
+	recheck   time.Duration                          // 取不到消息时，多久后再检查一次，见 Poll
 
 	// 生命周期
 	stopCh          chan struct{}
@@ -96,9 +82,8 @@ type ConsumerActor struct {
 	commitCount     atomic.Int64  // 已开始的写入次数，在读取待提交的位置之前递增
 	commitLast      int64         // 最近完成的是第几次写入，仅由持有 commitPermit 的 goroutine 访问
 	commitErr       error         // 它的结果，访问约束同上
-	rebalanceMu     sync.Mutex
-	rebalanceCh     chan struct{}
-	progressCh      chan struct{} // 消费位置前进时关闭并重建，由 rebalanceMu 保护
+	rebalanced      broadcast     // 开始重新均衡
+	progressed      broadcast     // 消费位置前进
 
 	// 回调准入：deliveryMu 仅保护以下字段，不在 onMessage 执行期间持有，
 	// 因此回调内同步调用 Close/Stop 不会自锁（见 waitDeliveriesIdle 的重入处理）。
@@ -113,7 +98,31 @@ type deliveredState struct {
 	maxSeq int64 // 其中最大的 seq
 	epoch  int64 // 投递时的 ConsumerActor.epoch
 	at     time.Time
-	again  bool // 是重新投递，见 spaceOut
+}
+
+// broadcast 唤醒当前的所有等待者，零值即可使用
+type broadcast struct {
+	mu sync.Mutex
+	ch chan struct{}
+}
+
+// wait 返回的 channel 在下一次 signal 时关闭。须在读取状态之前调用，否则会错过其间的变化
+func (b *broadcast) wait() <-chan struct{} {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ch == nil {
+		b.ch = make(chan struct{})
+	}
+	return b.ch
+}
+
+func (b *broadcast) signal() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ch != nil {
+		close(b.ch)
+		b.ch = nil
+	}
 }
 
 // ConsumerActorOption 定义 ConsumerActor 的可选配置函数
@@ -156,8 +165,7 @@ func WithNotifier(notifier Notifier) ConsumerActorOption {
 	}
 }
 
-// WithWaiter 设置自定义的等待器实现
-// 何时结束等待完全由它决定：Poll 不会因已有积压而跳过等待，除非同时启用了通知
+// WithWaiter 设置自定义的等待器实现，Poll 在没有消息时用它等待
 func WithWaiter(waiter Waiter) ConsumerActorOption {
 	return func(a *ConsumerActor) {
 		a.waiter = waiter
@@ -186,9 +194,8 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 		offsetsToCommit: make(map[types.PartitionInfo]int64),
 		epoch:           1,
 		validEpoch:      make(map[types.PartitionInfo]int64),
-		unread:          make(map[types.PartitionInfo]bool),
-		revokedWarned:   make(map[types.PartitionInfo]uint),
 		delivered:       make(map[types.PartitionInfo]deliveredState),
+		recheck:         idleRecheck,
 		committedSeqs:   make(map[types.PartitionInfo]int64),
 		topics:          config.Topics,
 		clock:           NewRealClock(),
@@ -198,8 +205,6 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 		lifecycleCancel: lifecycleCancel,
 		pollPermit:      pollPermit,
 		commitPermit:    commitPermit,
-		rebalanceCh:     make(chan struct{}),
-		progressCh:      make(chan struct{}),
 	}
 
 	// 如果配置了数据库，创建默认 repo
@@ -221,7 +226,6 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 	}
 
 	// 设置默认 waiter：如果有 notifier 则用 notifier，否则用 NoopWaiter
-	actor.customWaiter = actor.waiter != nil
 	if actor.waiter == nil {
 		if actor.notifier != nil {
 			actor.waiter = actor.notifier
@@ -550,13 +554,6 @@ func (a *ConsumerActor) pollSnapshot(ctx context.Context) (PollSnapshotResult, e
 	return sendCmd(a, cmd, cmd.ResultChan())
 }
 
-// currentRebalanceCh 返回当前代际的 rebalance 广播 channel。
-func (a *ConsumerActor) currentRebalanceCh() <-chan struct{} {
-	a.rebalanceMu.Lock()
-	defer a.rebalanceMu.Unlock()
-	return a.rebalanceCh
-}
-
 // lifecycleDone 返回 actor 生命周期结束信号。
 func (a *ConsumerActor) lifecycleDone() <-chan struct{} {
 	return a.lifecycleCtx.Done()
@@ -704,28 +701,6 @@ func (a *ConsumerActor) releasePoll() {
 	a.pollPermit <- struct{}{}
 }
 
-// signalRebalance 唤醒当前所有等待中的 Poll，并为下一代创建新 channel。
-func (a *ConsumerActor) signalRebalance() {
-	a.rebalanceMu.Lock()
-	close(a.rebalanceCh)
-	a.rebalanceCh = make(chan struct{})
-	a.rebalanceMu.Unlock()
-}
-
-// signalProgress 唤醒等待中的 Poll：未提交的消息提交后，其后的新消息可以立即投递
-func (a *ConsumerActor) signalProgress() {
-	a.rebalanceMu.Lock()
-	close(a.progressCh)
-	a.progressCh = make(chan struct{})
-	a.rebalanceMu.Unlock()
-}
-
-func (a *ConsumerActor) currentProgressCh() <-chan struct{} {
-	a.rebalanceMu.Lock()
-	defer a.rebalanceMu.Unlock()
-	return a.progressCh
-}
-
 // uncommitted 返回分区最近一次投递的情况；其中的消息都已提交，或已作废时 ok 为 false。
 // 重新均衡后不能使保留的分区全部作废：可能有消息正在另一个 goroutine 中处理
 func (a *ConsumerActor) uncommitted(snap PollSnapshotResult, p types.PartitionInfo) (d deliveredState, ok bool) {
@@ -733,47 +708,36 @@ func (a *ConsumerActor) uncommitted(snap PollSnapshotResult, p types.PartitionIn
 	return d, ok && d.maxSeq > snap.Offsets[p] && d.epoch >= snap.ValidEpoch[p]
 }
 
-// redeliverIn 返回再等多久就应重投未提交的消息；没有未提交的消息时 ok 为 false。
-func (a *ConsumerActor) redeliverIn(snap PollSnapshotResult, timeout time.Duration) (left time.Duration, ok bool) {
+// redeliverIn 返回再等多久就应重投未提交的消息，没有时返回 timeout。须跨多次 Poll 计算：期间可能因其他分区的消息而返回
+func (a *ConsumerActor) redeliverIn(snap PollSnapshotResult, timeout time.Duration) time.Duration {
+	left := timeout
 	for _, p := range snap.Assignment {
-		if d, uncommitted := a.uncommitted(snap, p); uncommitted {
-			if l := timeout - time.Since(d.at); !ok || l < left {
-				left, ok = l, true
-			}
+		if d, ok := a.uncommitted(snap, p); ok {
+			left = min(left, time.Until(d.at.Add(timeout)))
 		}
 	}
-	return left, ok
+	return max(left, 0)
 }
 
 // recordDelivery 记录即将返回给使用方的消息
-func (a *ConsumerActor) recordDelivery(snap PollSnapshotResult, messages []ConsumerMessage) {
+func (a *ConsumerActor) recordDelivery(messages []ConsumerMessage) {
+	if len(messages) == 0 {
+		return
+	}
 	now := time.Now()
-	if len(messages) > 0 {
-		a.deliveredAt = now
-	}
-	last := make(map[types.PartitionInfo]ConsumerMessage)
-	for _, m := range messages {
-		if p := m.PartitionInfo(); m.Seq > last[p].Seq {
-			last[p] = m
-		}
-	}
-	for p, m := range last {
-		s := deliveredState{maxSeq: m.Seq, epoch: m.epoch, at: now}
-		_, s.again = a.uncommitted(snap, p)
-		a.delivered[p] = s
+	a.spacedAt, a.recheck = now, idleRecheck
+	for _, m := range messages { // 同一分区的按 seq 升序
+		a.delivered[m.PartitionInfo()] = deliveredState{maxSeq: m.Seq, epoch: m.epoch, at: now}
 	}
 }
 
-// fetchMessages 在调用者 goroutine 中按快照批量拉取消息，fresh 表示其中有尚未投递过的消息。
+// fetchMessages 在调用者 goroutine 中按快照批量拉取消息。
 //
 // 每个分区总是从已提交的位置开始拉取，因此会再次投递未提交的消息。不能只投递其后的新消息：
 // 使用方处理失败后不提交、继续 Poll，若随后提交了更新的消息，失败的消息就会被越过。
-// 有未提交消息的分区，距上次投递不足 redeliverAfter 时整个跳过，避免新消息频繁到达时反复重投。
+// 有未提交消息的分区，距上次投递不足 redeliverAfter 时整个跳过，否则每到一条新消息，未提交的都会重投一次。
 // 不要跳过上一次 Poll 刚返回的分区：处理慢时，失败的消息要多等一整批才能重试。
-func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResult, redeliverAfter time.Duration) (messages []ConsumerMessage, fresh bool, err error) {
-	fetchCtx, cancel := context.WithTimeout(ctx, a.config.GetPollFetchTimeout())
-	defer cancel()
-
+func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResult, redeliverAfter time.Duration) ([]ConsumerMessage, error) {
 	requests := make([]message.FetchRequest, 0, len(snap.Assignment))
 	for _, p := range snap.Assignment {
 		if d, ok := a.uncommitted(snap, p); ok && time.Since(d.at) < redeliverAfter {
@@ -786,24 +750,28 @@ func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResu
 			Limit:     a.config.GetPollFetchLimit(),
 		})
 	}
+	a.backlog = false
+	if len(requests) == 0 {
+		return []ConsumerMessage{}, nil
+	}
 
-	allMessages, unread, err := a.messageRepo.FetchBatch(fetchCtx, snap.ServerID, requests)
+	fetchCtx, cancel := context.WithTimeout(ctx, a.config.GetPollFetchTimeout())
+	defer cancel()
+	found, unread, err := a.messageRepo.FetchBatch(fetchCtx, snap.ServerID, requests)
 	if err != nil {
 		if errors.Is(err, message.ErrServerChanged) {
 			a.reload(snap.GenerationID, snap.Epoch)
 		}
 		if parentErr := ctx.Err(); parentErr != nil {
-			return nil, false, parentErr
+			return nil, parentErr
 		}
-		return nil, false, &ErrFailedFetchMessage{err}
+		return nil, &ErrFailedFetchMessage{err}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	maps.DeleteFunc(a.unread, func(p types.PartitionInfo, _ bool) bool { return !slices.Contains(snap.Assignment, p) })
-	maps.Copy(a.unread, unread) // 没有请求的分区保持不变：它们有未提交的消息，提交后仍须立即读取其余的
-
-	if len(allMessages) == 0 { // 未提交的消息已被删除，重新计时，避免反复拉取
+	a.backlog = unread
+	if len(found) == 0 { // 未提交的消息已被删除，重新计时，避免反复拉取
 		for _, r := range requests {
 			p := types.PartitionInfo{Topic: r.Topic, Partition: r.Partition}
 			if d, ok := a.uncommitted(snap, p); ok {
@@ -812,212 +780,35 @@ func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResu
 			}
 		}
 	}
-	for _, m := range allMessages {
-		d, ok := a.uncommitted(snap, types.PartitionInfo{Topic: m.Topic, Partition: m.Partition})
-		fresh = fresh || !ok || m.Seq > d.maxSeq
-	}
-	if fresh {
-		a.retried = 0
-		a.expectUntil = time.Time{}
-	}
-	messages = new(ConsumerMessages).FromDomainMessages(allMessages)
+	messages := new(ConsumerMessages).FromDomainMessages(found)
 	for i := range messages {
 		messages[i].epoch = snap.Epoch
 	}
-	return messages, fresh, nil
-}
-
-// mergedNotifier 由会合并通知的 Notifier 实现
-type mergedNotifier interface {
-	// ResetMerge 重置分区的通知合并状态，使下一条消息重新触发通知
-	ResetMerge(ctx context.Context, partitions []types.PartitionInfo) error
+	return messages, nil
 }
 
 const (
-	idleRecheck        = 5 * time.Second // 空闲等待期间检查新消息的间隔，见 Poll
-	resetMergeTimeout  = time.Second     // 等待重置完成的时间上限
-	resetMergeCooldown = 5 * time.Second // 重置失败后暂停重置的时间
+	idleRecheck     = 5 * time.Second       // 空闲时检查新消息的间隔，见 Poll
+	notifiedRecheck = 10 * time.Millisecond // 收到通知而取不到消息时，首次重试的间隔
 )
 
-// resetMerge 重置通知合并状态，返回是否成功。
-//
-// Redis 不可用时不能拖慢消费：go-redis 默认不理会 ctx 的期限，因此在独立的 goroutine 中执行；
-// 失败后一段时间内不再尝试，期间到达的新消息最迟在这段时间结束后被发现。
-//
-// 调用者的 ctx 恰好在此时到期或取消，不算失败，否则之后的通知会被合并掉。但须累计等待的时间：
-// Redis 挂起而调用者的 ctx 总是先到期时，每次 Poll 都停在这里，未提交的消息一直不会重新投递
-func (a *ConsumerActor) resetMerge(ctx context.Context, n mergedNotifier, partitions []types.PartitionInfo) bool {
-	start := time.Now()
-	if start.Before(a.resetAfter) {
-		return false
-	}
-	resetCtx, cancel := context.WithTimeout(ctx, resetMergeTimeout)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- n.ResetMerge(resetCtx, partitions) }()
-	var err error
-	select {
-	case err = <-done:
-	case <-resetCtx.Done():
-		err = resetCtx.Err()
-	}
-	if err == nil {
-		a.resetWaited = 0
-		return true
-	}
-	a.resetWaited += time.Since(start)
-	// go-redis 可能以 ctx 的期限作为连接的读写期限，此时会比 ctx 略早报错
-	deadline, limited := ctx.Deadline()
-	if expired := ctx.Err() != nil || limited && !time.Now().Before(deadline); expired && a.resetWaited < resetMergeTimeout {
-		return false
-	}
-	a.resetWaited, a.resetAfter = 0, time.Now().Add(resetMergeCooldown)
-	a.logger().Warn("重置通知合并状态失败，新消息可能延迟数秒才被发现", "error", err, "consumer-id", a.id)
-	return false
-}
-
-// prepareWait 返回是否已有可以立即投递的新消息；没有时重置通知合并状态，为空闲等待做准备。
-// checked 表示刚刚拉取过而没有新消息，重置之前不必再检查。
-//
-// 重置后必须再检查一次：重置前到达的消息由检查发现，重置后到达的消息会触发新的通知。
-// 有积压时不访问 Redis，消费速度不受其影响。
-// 有未提交消息的分区不参与：它们的新消息要等提交后或等满 timeout 才投递，不需要唤醒。
-func (a *ConsumerActor) prepareWait(ctx context.Context, snap PollSnapshotResult, checked bool) (bool, error) {
-	n, merged := a.notifier.(mergedNotifier)
-	if a.customWaiter && !merged {
-		return false, nil
-	}
-	if !checked || !merged {
-		pending, err := a.hasUndelivered(ctx, snap)
-		if err != nil || pending || !merged {
-			return pending, err
-		}
-	}
-	settled := lo.Reject(snap.Assignment, func(p types.PartitionInfo, _ int) bool {
-		_, ok := a.uncommitted(snap, p)
-		return ok
-	})
-	if len(settled) == 0 {
-		return false, nil
-	}
-	if !a.resetMerge(ctx, n, settled) {
-		return false, ctx.Err()
-	}
-	return a.hasUndelivered(ctx, snap)
-}
-
-// hasUndelivered 是否有可以立即投递的新消息。
-//
-// 有未提交消息的分区不算。拉取总是从已提交的位置开始，若其新消息也使 Poll 立即返回，
-// 则每到一条新消息，全部未提交的消息都会重投一次：提交越慢重投越多，重投又拖慢处理。
-func (a *ConsumerActor) hasUndelivered(ctx context.Context, snap PollSnapshotResult) (bool, error) {
-	requests := make([]message.FetchRequest, 0, len(snap.Assignment))
-	for _, p := range snap.Assignment {
-		if _, ok := a.uncommitted(snap, p); !ok {
-			requests = append(requests, message.FetchRequest{Topic: p.Topic, Partition: p.Partition, AfterSeq: snap.Offsets[p]})
-		}
-	}
-	if len(requests) == 0 {
-		return false, nil
-	}
-	checkCtx, cancel := context.WithTimeout(ctx, a.config.GetPollFetchTimeout())
-	defer cancel()
-	pending, err := a.messageRepo.HasNew(checkCtx, requests)
-	if err != nil {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		return false, &ErrFailedFetchMessage{err}
-	}
-	return pending, nil
-}
-
-// fetchNotified 拉取已知存在的新消息，fresh 含义同 fetchMessages。
-// 消息提交后可能尚未编号（见 message.Repo.AssignSeqs），因此在 retryFor 内短暂重试，避免扑空后又等待一个完整的 timeout。
-func (a *ConsumerActor) fetchNotified(ctx context.Context, snap PollSnapshotResult, rebalanceCh <-chan struct{}, redeliverAfter, retryFor time.Duration) (messages []ConsumerMessage, fresh bool, err error) {
-	for _, delay := range notifiedFetchRetryDelays {
-		messages, fresh, err = a.fetchMessages(ctx, snap, redeliverAfter)
-		if err != nil || fresh || delay > retryFor {
-			return messages, fresh, err
-		}
-		retryFor -= delay
-		select {
-		case <-time.After(delay):
-		case <-rebalanceCh:
-			return messages, false, nil
-		case <-ctx.Done():
-			return nil, false, ctx.Err()
-		}
-	}
-	return a.fetchMessages(ctx, snap, redeliverAfter)
-}
-
-// notifiedFetchRetryDelays 被通知唤醒但未拉取到消息时的重试间隔。编号大多在 20ms（Leader 的 SequenceInterval）内完成
-var notifiedFetchRetryDelays = []time.Duration{
-	10 * time.Millisecond, 10 * time.Millisecond, 20 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond,
-}
-
-// maxNotifiedFetchRetry 重试时间上限，不小于上述间隔之和
-const maxNotifiedFetchRetry = 500 * time.Millisecond
-
-// unnumberedRecheck 重试后新消息仍未编号时，再次检查的间隔。
-// 编号因 Leader 切换、磁盘卡顿等推迟时不会再有通知，只靠 idleRecheck 会使延迟远大于编号的耗时
-const unnumberedRecheck = time.Second
-
-// expectWatch 得知有新消息后，未取到之前持续检查的时长。
-// 通知只有一次，且早于编号；而 message.Repo.HasNew 只查最近的批次，编号之前若有大量其他批次写入，就查不到它了
-const expectWatch = 20 * time.Second
-
-// uncommittedWatch 收到事务中的消息的通知后，检查其是否已提交的时长。更晚提交的消息每 idleRecheck 检查一次
-const uncommittedWatch = 5 * time.Second
-
-// spaceOut 使两次投递至少间隔 MinPollInterval，把期间到达的消息合并为一次拉取，并返回是否多半已有新消息，即等待过或有积压。
+// spaceOut 使两次投递至少间隔 MinPollInterval，把期间到达的消息合并为一次拉取。
 //
 // 启用通知时，每条消息都会唤醒订阅它的每个消费组，每次唤醒需要数条查询：每秒只有几十条消息、但消费组较多时，
-// 数据库的 CPU 几乎全部用于此。有积压时不等待，等待期间因提交而可以读取积压的也立即返回。
-// 间隔包括使用方的处理时间，消息较少或处理较慢时也不增加延迟。它不超过 timeout，须从上次投递算起：ctx 总是先到期时，每次 Poll 重新计时会一直等到间隔结束。
-// 未启用通知时，Poll 等满 timeout 才检查一次，不需要限制
-func (a *ConsumerActor) spaceOut(ctx context.Context, timeout time.Duration) (bool, error) {
-	if timeout <= 0 || a.customWaiter {
-		return false, nil
+// 数据库的 CPU 几乎全部用于此。有积压时不等待。
+// 间隔包括使用方的处理时间，消息较少或处理较慢时也不增加延迟
+func (a *ConsumerActor) spaceOut(ctx context.Context, timeout time.Duration) error {
+	wait := time.Until(a.spacedAt.Add(min(a.config.GetMinPollInterval(), timeout)))
+	if a.backlog || wait <= 0 {
+		return ctx.Err()
 	}
-	unread := lo.Filter(lo.Keys(a.unread), func(p types.PartitionInfo, _ int) bool { return a.unread[p] })
-	wait := time.Until(a.deliveredAt.Add(min(a.config.GetMinPollInterval(), timeout)))
-	if a.notifier == nil || wait <= 0 {
-		return lo.SomeBy(unread, func(p types.PartitionInfo) bool { return !a.delivered[p].again }), nil
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	for {
-		var progressCh <-chan struct{}
-		if len(unread) > 0 {
-			progressCh = a.currentProgressCh() // 须在快照之前
-			snap, err := a.pollSnapshot(ctx)
-			if ctx.Err() != nil {
-				return false, ctx.Err()
-			}
-			// 其他错误由之后的 Poll 报告
-			if err == nil && lo.SomeBy(unread, func(p types.PartitionInfo) bool {
-				d, uncommitted := a.uncommitted(snap, p)
-				return !uncommitted || !d.again && time.Since(d.at) < backlogHold
-			}) {
-				return true, nil
-			}
-		}
-		select {
-		case <-timer.C:
-			return true, nil
-		case <-progressCh:
-		case <-ctx.Done():
-			return false, ctx.Err()
-		}
+	select {
+	case <-time.After(wait):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
-
-// backlogHold 有积压的分区在投递之后多久以内，即使尚未提交，也不使 spaceOut 等待：多半很快就会提交。
-// 更久的（在另一个 goroutine 中处理很慢）与重新投递的（可能一直失败），提交之前读不到其余的积压，
-// 若也不等待，间隔对其他分区就一直不起作用
-const backlogHold = time.Second
 
 // pauseBeforeError 在 Poll 返回错误之前稍等，否则使用方的 Poll 循环会空转。start 与 timeout 为 Poll 的开始时间与参数
 func (a *ConsumerActor) pauseBeforeError(ctx context.Context, start time.Time, timeout time.Duration) {
@@ -1030,35 +821,34 @@ func (a *ConsumerActor) pauseBeforeError(ctx context.Context, start time.Time, t
 // pollErrorDelay 见 pauseBeforeError
 const pollErrorDelay = 100 * time.Millisecond
 
-// waitForNotification 等待通知、超时、rebalance 广播，或 settled 返回 true。
-// settled 在消费位置前进时调用，可为 nil。
-func (a *ConsumerActor) waitForNotification(ctx context.Context, timeout time.Duration, rebalanceCh, progressCh <-chan struct{}, settled func() (bool, error)) error {
+// wait 等待到 timeout、收到通知、重新均衡，或有分区此前投递的消息已全部提交：其后的新消息可以投递了。
+// snap 之前捕获的 rebalanced、progressed 使其后的变化不会错过。notified 表示提前收到了通知
+func (a *ConsumerActor) wait(ctx context.Context, timeout time.Duration, snap PollSnapshotResult, rebalanced, progressed <-chan struct{}) (notified bool, err error) {
 	waitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// 等待期间只调用一次 Wait：取消后重新等待可能丢失刚到达的通知
-	wake := a.waiter.Wait(waitCtx, timeout)
+	start := time.Now()
+	wake := a.waiter.Wait(waitCtx, timeout) // 只调用一次：取消后重新等待可能丢失刚到达的通知
 	for {
 		select {
 		case <-wake:
-			if ctx.Err() != nil {
-				return ctx.Err()
+			return time.Since(start) < timeout, ctx.Err()
+		case <-rebalanced:
+			return false, nil
+		case <-progressed:
+			progressed = a.progressed.wait()
+			now, err := a.pollSnapshot(ctx)
+			if err != nil || lo.SomeBy(snap.Assignment, func(p types.PartitionInfo) bool {
+				_, before := a.uncommitted(snap, p)
+				_, after := a.uncommitted(now, p)
+				return before && !after
+			}) {
+				return false, err
 			}
-			select {
-			case <-a.stopCh:
-				return context.Canceled
-			default:
-				return nil
-			}
-		case <-rebalanceCh:
-			return nil
-		case <-progressCh:
-			progressCh = a.currentProgressCh()
-			if done, err := settled(); err != nil || done {
-				return err
-			}
+		case <-ctx.Done():
+			return false, ctx.Err()
 		case <-a.stopCh:
-			return context.Canceled
+			return false, context.Canceled
 		}
 	}
 }
@@ -1079,7 +869,7 @@ func (a *ConsumerActor) doRebalance(ctx context.Context, newGeneration uint, new
 	if err := a.stateMachine.Transition(StateRebalancing); err != nil {
 		return fmt.Errorf("state transition failed: %s -> %s: %w", prevState, StateRebalancing, err)
 	}
-	a.signalRebalance()
+	a.rebalanced.signal()
 
 	oldPartitions := a.assignment
 
@@ -1348,7 +1138,7 @@ func (a *ConsumerActor) handleCommitted(c PendingCommit) struct{} {
 			delete(a.offsetsToCommit, p)
 		}
 	}
-	a.signalProgress()
+	a.progressed.signal()
 	return struct{}{}
 }
 
@@ -1356,10 +1146,7 @@ func (a *ConsumerActor) handleCommitted(c PendingCommit) struct{} {
 func (a *ConsumerActor) acceptOffset(partition types.PartitionInfo, seq int64) bool {
 	// 分区已被撤销：新 owner 可能已提交更新的进度，迟到的确认不能再提交
 	if !slices.Contains(a.assignment, partition) {
-		if warned, ok := a.revokedWarned[partition]; !ok || warned != a.generationID { // 逐条确认一批消息时只提示一次
-			a.revokedWarned[partition] = a.generationID
-			a.logger().Warn("忽略未分配分区的消息确认", "topic", partition.Topic, "partition", partition.Partition, "consumer-id", a.id)
-		}
+		a.logger().Debug("忽略未分配分区的消息确认", "topic", partition.Topic, "partition", partition.Partition, "consumer-id", a.id)
 		return false
 	}
 	// 乱序确认：更大的 seq 已提交，不能回退
@@ -1388,7 +1175,7 @@ func (a *ConsumerActor) handleUpdateOffsets(offsets acked) struct{} {
 		a.logger().Warn("忽略已作废的消息确认，它们将重新投递", "consumer-id", a.id)
 	}
 	if a.config.EnableAutoCommit {
-		a.signalProgress()
+		a.progressed.signal()
 	}
 	return struct{}{}
 }
@@ -1401,67 +1188,36 @@ func (a *ConsumerActor) handleUpdateOffsets(offsets acked) struct{} {
 // 否则心跳命令会排队等待长达整个 Poll timeout，导致消费者被协调器误判死亡。
 // 每个 ConsumerActor 同时执行一个 Poll；并发调用会等待当前 Poll 完成。
 // 会返回的错误见 Consumer.Poll
-func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messages []ConsumerMessage, err error) {
+func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) ([]ConsumerMessage, error) {
 	if ctx != nil && a.inUserTx(ctx) { // 在事务中会一直读取它的快照，看不到等待期间到达的消息
 		ctx = detachedContext{ctx}
 	}
-	pollCtx, releaseLifecycle := a.contextWithLifecycle(ctx)
+	ctx, releaseLifecycle := a.contextWithLifecycle(ctx)
 	defer releaseLifecycle()
-	if err := a.acquirePoll(pollCtx); err != nil {
+	if err := a.acquirePoll(ctx); err != nil {
 		return nil, err
 	}
 	defer a.releasePoll()
 
-	if err := pollCtx.Err(); err != nil {
+	start := time.Now()
+	deadline := start.Add(timeout)
+	if err := a.spaceOut(ctx, timeout); err != nil {
 		return nil, err
-	}
-
-	pollStart := time.Now()
-	likely, err := a.spaceOut(pollCtx, timeout)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { // 无法连接数据库时会立即失败
-		if errors.As(err, new(*ErrFailedFetchMessage)) {
-			a.pauseBeforeError(pollCtx, pollStart, timeout)
-		}
-	}()
-	deadline := pollStart.Add(timeout)
-	if a.customWaiter && a.notifier == nil {
-		// 只在等待结束后拉取，不检查有没有新消息。若 ctx 的期限不大于 timeout，需跨多次 Poll 累计，否则永远不会拉取
-		deadline = deadline.Add(-min(a.waited, timeout))
-		defer func() {
-			if err == nil {
-				a.waited = 0
-			} else if pollCtx.Err() != nil {
-				a.waited += time.Since(pollStart)
-			}
-		}()
 	}
 	var generation uint
 	serverChanged := false
-	// 拉取时发现数据库已切换的，重新读取进度后再试一次。连接被分发到多个实例时会再次遇到，此时返回错误，以免一直循环
-	refetch := func(err error) bool {
-		again := !serverChanged && errors.Is(err, message.ErrServerChanged)
-		serverChanged = serverChanged || again
-		return again
-	}
 	for first := true; ; first = false {
-		// 在快照前捕获 channel，覆盖信号发生在 channel 读取与快照之间的竞态。
-		rebalanceCh, progressCh := a.currentRebalanceCh(), a.currentProgressCh()
-
-		// 每轮重新快照：等待期间提交会推进 offsets；同代际 assignment 自愈（见 handleHeartbeat）仅比较 generation 查不出
-		expired := !first && (a.customWaiter && a.notifier == nil || time.Until(deadline) <= 0)
-		snap, err := a.pollSnapshot(pollCtx)
+		rebalanced, progressed := a.rebalanced.wait(), a.progressed.wait()
+		snap, err := a.pollSnapshot(ctx)
 		if err != nil {
 			return nil, err
 		}
 		if err := checkPollable(snap.State, a.config.GroupID); err != nil {
-			if !first || !errors.As(err, new(*ErrRebalanceInProgress)) {
-				return nil, err
+			if first && errors.As(err, new(*ErrRebalanceInProgress)) {
+				a.pauseBeforeError(ctx, start, timeout)
+				return nil, cmp.Or(ctx.Err(), err)
 			}
-			a.pauseBeforeError(pollCtx, pollStart, timeout)
-			return nil, cmp.Or(pollCtx.Err(), err)
+			return nil, err
 		}
 		if first {
 			generation = snap.GenerationID
@@ -1472,121 +1228,45 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) (messag
 			select {
 			case <-time.After(time.Until(deadline)):
 				return nil, nil
-			case <-rebalanceCh:
+			case <-rebalanced:
 				continue
-			case <-pollCtx.Done():
-				return nil, pollCtx.Err()
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
 		}
 
-		// 已等满 timeout：拉取全部分区，未提交的消息会再次投递。
-		// 快照通过后到 FetchBatch 之间存在极小窗口可能拉到刚被撤销分区的消息，
-		// 与旧实现（fetch 后排队的 rebalance 同样在应用处理消息前执行）暴露等价，
-		// at-least-once 语义下可接受
-		if expired {
-			messages, _, err := a.fetchMessages(pollCtx, snap, 0)
-			if refetch(err) {
-				continue
-			}
-			if err == nil {
-				a.recordDelivery(snap, messages)
-			}
-			return messages, err
+		// 快照通过后到 FetchBatch 之间存在极小窗口可能拉到刚被撤销分区的消息，at-least-once 语义下可接受
+		messages, err := a.fetchMessages(ctx, snap, timeout)
+		if errors.Is(err, message.ErrServerChanged) && !serverChanged {
+			serverChanged = true // 重新读取进度后再试一次。连接被分发到多个实例时会再次遇到，此时返回错误，以免一直循环
+			continue
 		}
-
-		// 直接拉取，省去一次检查
-		fetched := likely
-		if fetched {
-			likely = false
-			messages, fresh, err := a.fetchMessages(pollCtx, snap, timeout)
-			if refetch(err) {
-				continue
+		if err != nil {
+			if errors.As(err, new(*ErrFailedFetchMessage)) { // 无法连接数据库时会立即失败
+				a.pauseBeforeError(ctx, start, timeout)
 			}
-			if err != nil {
-				return nil, err
-			}
-			if fresh {
-				a.recordDelivery(snap, messages)
-				return messages, nil
-			}
-		}
-
-		// 已有可以立即投递的新消息时不等待，直接返回
-		maxWait := time.Duration(math.MaxInt64)
-		if timeout > 0 {
-			pending, err := a.prepareWait(pollCtx, snap, fetched)
-			if err != nil {
-				return nil, err
-			}
-			if pending {
-				fetchStart := time.Now()
-				messages, fresh, err := a.fetchNotified(pollCtx, snap, rebalanceCh, timeout, min(time.Until(deadline), maxNotifiedFetchRetry-a.retried))
-				if refetch(err) {
-					continue
-				}
-				if err != nil {
-					return nil, err
-				}
-				if fresh {
-					a.recordDelivery(snap, messages)
-					return messages, nil
-				}
-				a.retried += time.Since(fetchStart)
-				a.expectUntil = time.Now().Add(expectWatch)
-			} else if n, ok := a.notifier.(interface{ UncommittedNotifiedAt() time.Time }); ok {
-				// 消息在使用方的事务中写入，提交时不会再有通知，因此按递增的间隔检查一段时间
-				if since := time.Since(n.UncommittedNotifiedAt()); since < uncommittedWatch {
-					maxWait = max(since, 10*time.Millisecond)
-				}
-			}
-			if time.Now().Before(a.expectUntil) {
-				maxWait = min(maxWait, unnumberedRecheck)
-			}
-			// 不能只依赖通知：订阅正常时也可能收不到。例如 Redis Cluster 中另一个主节点故障而发布失败；
-			// 主从切换后、旧主降级前，订阅仍在旧主上；重置失败后，通知一直被生产者合并掉
-			if !a.customWaiter || a.notifier != nil {
-				maxWait = min(maxWait, idleRecheck)
-				// 未提交的消息累计等满 timeout 才重投。须跨多次 Poll 累计：期间可能因其他分区的消息而返回；
-				// 若 ctx 的期限不大于 timeout，单次 Poll 永远等不满
-				if left, ok := a.redeliverIn(snap, timeout); ok && left <= 0 {
-					messages, _, err := a.fetchMessages(pollCtx, snap, timeout)
-					if refetch(err) {
-						continue
-					}
-					if err != nil {
-						return nil, err
-					}
-					if len(messages) > 0 {
-						a.recordDelivery(snap, messages)
-						return messages, nil
-					}
-				} else if ok {
-					maxWait = min(maxWait, left)
-				}
-			}
-		}
-
-		// 在调用者 goroutine 中等待（a.waiter 构造后不可变、a.stopCh 仅 close，线程安全）。
-		// 未提交的消息全部提交后，该分区的新消息可以立即投递，因此提前结束等待
-		if a.customWaiter && a.notifier == nil {
-			progressCh = nil
-		}
-		wait := min(max(0, time.Until(deadline)), maxWait)
-		waitStart := time.Now()
-		if err := a.waitForNotification(pollCtx, wait, rebalanceCh, progressCh, func() (bool, error) {
-			now, err := a.pollSnapshot(pollCtx)
-			return lo.SomeBy(snap.Assignment, func(p types.PartitionInfo) bool {
-				_, before := a.uncommitted(snap, p)
-				_, after := a.uncommitted(now, p)
-				return before && !after
-			}), err
-		}); err != nil {
 			return nil, err
 		}
-		if a.notifier != nil && time.Since(waitStart) < wait {
-			// 收到通知说明有新消息，重新计算重试额度
-			a.retried = 0
-			a.expectUntil = time.Now().Add(expectWatch)
+		left := time.Until(deadline)
+		if len(messages) > 0 || left <= 0 {
+			a.recordDelivery(messages)
+			return messages, nil
+		}
+
+		// 不能只依赖通知，订阅正常时也可能收不到，因此至少每 idleRecheck 检查一次。
+		// 收到通知也可能还取不到消息：尚未编号，或者在使用方的事务中写入而尚未提交。因此从 notifiedRecheck 起逐次加倍地重试
+		wait := min(left, a.recheck, a.redeliverIn(snap, timeout))
+		a.recheck = min(2*a.recheck, idleRecheck)
+		notified, err := a.wait(ctx, wait, snap, rebalanced, progressed)
+		if err != nil {
+			return nil, err
+		}
+		if notified {
+			a.recheck = notifiedRecheck
+			if err := a.spaceOut(ctx, timeout); err != nil {
+				return nil, err
+			}
+			a.spacedAt = time.Now()
 		}
 	}
 }

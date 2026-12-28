@@ -614,10 +614,10 @@ func TestNotification_NoMissedWakeupNoSpin(t *testing.T) {
 	waitReady(t, c)
 	time.Sleep(time.Second) // 等待订阅生效
 
-	// 不带通知的生产者：等价于通知全部被合并，只能靠等待前的检查发现
-	silent := newProducer(t, db)
+	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: true})
+	require.NoError(t, err)
 	for range 3 {
-		sent := send(t, silent, topic, 1)[0]
+		sent := send(t, p, topic, 1)[0]
 		start := time.Now()
 		ms, err := c.Poll(bg, 6*time.Second)
 		require.NoError(t, err)
@@ -627,7 +627,7 @@ func TestNotification_NoMissedWakeupNoSpin(t *testing.T) {
 		require.NoError(t, c.CommitMessage(bg, ms[0]))
 	}
 
-	send(t, silent, topic, 1)
+	send(t, p, topic, 1)
 	ms, err := c.Poll(bg, 6*time.Second)
 	require.NoError(t, err)
 	require.Len(t, ms, 1)
@@ -671,15 +671,6 @@ func TestPoll_DrainsBacklogWithoutNotification(t *testing.T) {
 	assert.Equal(t, want, got)
 	t.Logf("首批到第 5 批耗时 %s", end.Sub(start))
 	assert.Less(t, end.Sub(start), timeout, "有积压时仍在等待 timeout")
-
-	// 等待前刚提交、可能尚未编号的消息同样应立即拉取
-	fresh := send(t, newProducer(t, db), "t", 1)[0]
-	begin := time.Now()
-	ms, err := c.Poll(bg, 6*time.Second)
-	require.NoError(t, err)
-	require.Len(t, ms, 1)
-	assert.Equal(t, fresh, ms[0].ID)
-	assert.Less(t, time.Since(begin), 2*time.Second)
 }
 
 // 等待前的检查不得使 Poll 空转：已投递未提交的消息、因此占满单次拉取上限的积压，以及没有 Coordinator 时一直未编号的消息。

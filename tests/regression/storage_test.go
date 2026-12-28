@@ -203,37 +203,35 @@ func TestFetch_Unread(t *testing.T) {
 	db := newDB(t)
 	repo := messagerepo.New(db)
 	createTopic(t, db, "t", 3, nil)
-	send(t, newProducer(t, db), "t", 9) // 轮询，每个分区 3 条
-	assignAll(t, db)
-	unread := func(limits ...int) (got int, ret []bool) {
-		ms, unread, err := repo.FetchBatch(bg, "", lo.Map(limits, func(n, i int) message.FetchRequest {
-			return message.FetchRequest{Topic: "t", Partition: uint(i), Limit: n}
-		}))
-		require.NoError(t, err)
-		require.Len(t, unread, len(limits))
-		return len(ms), lo.Times(len(limits), func(i int) bool { return unread[types.PartitionInfo{Topic: "t", Partition: uint(i)}] })
-	}
-	n, got := unread(2, 3, math.MaxInt)
-	assert.Equal(t, 8, n)
-	assert.Equal(t, []bool{true, false, false}, got)
-
-	// 因总字节数的上限而没有读完
 	createTopic(t, db, "big", 1, nil)
-	_, err := newProducer(t, db).SendBatch(bg, lo.Times(3, func(int) dbmq.ProducerMessage {
-		return dbmq.ProducerMessage{Topic: "big", Value: []byte(`"` + strings.Repeat("x", 5<<20) + `"`)}
+	p := newProducer(t, db)
+	send(t, p, "t", 9) // 轮询，每个分区 3 条
+	_, err := p.SendBatch(bg, lo.Times(3, func(int) dbmq.ProducerMessage {
+		return dbmq.ProducerMessage{Topic: "big", Value: []byte(`"` + strings.Repeat("x", 400<<10) + `"`)}
 	})...)
 	require.NoError(t, err)
 	assignAll(t, db)
-	ms, more, err := repo.FetchBatch(bg, "", []message.FetchRequest{{Topic: "big", Limit: 100}})
+	check := func(want int, unread bool, topic string, limits ...int) {
+		t.Helper()
+		ms, got, err := repo.FetchBatch(bg, "", lo.Map(limits, func(n, i int) message.FetchRequest {
+			return message.FetchRequest{Topic: topic, Partition: uint(i), Limit: n}
+		}))
+		require.NoError(t, err)
+		assert.Len(t, ms, want)
+		assert.Equal(t, unread, got)
+	}
+	check(8, true, "t", 2, 3, math.MaxInt)
+	check(9, false, "t", 3, 3, math.MaxInt)
+	check(3, false, "big", 3)
+	check(2, true, "big", 2)
+	send(t, p, "big", 1)
+	_, err = p.Send(bg, dbmq.ProducerMessage{Topic: "big", Value: []byte(`"` + strings.Repeat("x", 5<<20) + `"`)})
 	require.NoError(t, err)
-	assert.Less(t, len(ms), 3)
-	assert.True(t, more[types.PartitionInfo{Topic: "big"}])
+	assignAll(t, db)
+	check(3, true, "big", 100) // 因总字节数的上限而没有读完
 
-	// 消息已被删除，只剩批次
 	require.NoError(t, db.Exec("DELETE FROM mq_messages WHERE topic = 't'").Error)
-	n, got = unread(1, 2, 3)
-	assert.Zero(t, n)
-	assert.Equal(t, []bool{false, false, false}, got)
+	check(0, false, "t", 1, 2, 3) // 消息已被删除，只剩批次
 }
 
 // 一轮清理可能持续很久，期间上线的消费组尚未消费的消息，到期后不得被这一轮清理。
@@ -295,12 +293,7 @@ func TestFetch_TopicRenamed(t *testing.T) {
 		for _, producer := range []string{"orders", "Orders"} {
 			require.NoError(t, repo.CreateBatch(bg, []*message.Message{{Topic: producer, Partition: 1, Body: []byte("1")}}))
 			written++
-			for range 2 { // 编号之前、之后
-				found, err := repo.HasNew(bg, requests(name))
-				require.NoError(t, err)
-				require.True(t, found)
-				assignAll(t, db)
-			}
+			assignAll(t, db)
 			ms := fetch(name)
 			require.Len(t, ms, written, "请求 %s，写入 %s", name, producer)
 			require.Equal(t, name, ms[0].Topic)

@@ -37,30 +37,10 @@ const (
 	// contextKeyLogEnabled 用于在 context 中标记是否启用日志
 	contextKeyLogEnabled contextKey = "dbmq.log_enabled"
 
-	// producerNotifyScript 实现"智能通知合并"逻辑的Lua脚本
-	// 只有当分区的通知状态键不存在时才返回需要发送通知，避免惊群效应
-	//
-	// 脚本只负责原子的"去重"判断，且只访问单个 key（KEYS[1]），规避 Redis Cluster 的 CROSSSLOT 限制。
-	// PUBLISH 由 Go 侧在脚本返回 1 后调用；Cluster 会将其广播到所有节点。
-	//
-	// KEYS[1]: 状态键 (例如: "mq_notify_state:{topic:partition}")
-	// ARGV[1]: 状态键的过期时间（毫秒）
-	//
-	// 返回值: 1表示获得通知权（需要 PUBLISH），0表示通知被合并（已有其他通知在处理中）
-	producerNotifyScript = `
-if redis.call("SET", KEYS[1], "notified", "NX", "PX", ARGV[1]) then
-  return 1
-else
-  return 0
-end
-`
 	maxKeyLength = 255 // 与 message_key 列一致。非严格 sql_mode 下，数据库会截断过长的 Key 而不报错
 
-	defaultNotificationStateTTL = 60 * time.Second // 默认通知状态TTL
-)
-
-var (
-	notifyScript = redis.NewScript(producerNotifyScript) // 预编译的Lua脚本
+	// notifyInterval 每个分区两次通知的最小间隔。间隔内的发送只在结束时再通知一次
+	notifyInterval = 10 * time.Millisecond
 )
 
 // WithLogEnabled 返回一个启用日志记录的 context
@@ -88,13 +68,7 @@ type Producer struct {
 	roundRobinCounters sync.Map              // 轮询分区计数器，map[string]*atomic.Uint32，用于线程安全的分区轮询
 	topicRepo          topic.Repo            // Topic 仓储
 	messageRepo        message.Repo          // 消息仓储
-	notifying          sync.Map              // notifyTarget -> *atomic.Int64，请求发送通知的次数，0 表示没有在发送
-}
-
-// notifyTarget 通知的对象。uncommitted 表示消息在使用方的事务中写入，尚未提交
-type notifyTarget struct {
-	types.PartitionInfo
-	uncommitted bool
+	notifying          sync.Map              // types.PartitionInfo -> *atomic.Int64，请求发送通知的次数，0 表示没有在发送
 }
 
 type cachedTopicMetadata struct {
@@ -223,10 +197,7 @@ func (p *Producer) SendBatch(ctx context.Context, messages ...ProducerMessage) (
 		}
 	}
 
-	inTx := interfaces.InTransaction(p.config.DB.WithContext(ctx))
-	p.sendBatchNotifications(context.Background(), lo.Map(domainMessages, func(m *message.Message, _ int) notifyTarget {
-		return notifyTarget{PartitionInfo: m.PartitionInfo(), uncommitted: inTx}
-	}))
+	p.sendNotifications(lo.Map(domainMessages, func(m *message.Message, _ int) types.PartitionInfo { return m.PartitionInfo() }))
 
 	span.SetStatus(codes.Ok, "")
 
@@ -286,22 +257,26 @@ func (p *Producer) routeMessages(ctx context.Context, messages []ProducerMessage
 	return domainMessages, nil
 }
 
-// sendBatchNotifications 批量发送通知，去重相同的topic-partition组合。
+// sendNotifications 在后台通知这些分区有新消息。
 // 每个分区同时只有一个 goroutine 在发送，避免 Redis 响应缓慢或挂起时随消息数量堆积
-func (p *Producer) sendBatchNotifications(ctx context.Context, targets []notifyTarget) {
+func (p *Producer) sendNotifications(partitions []types.PartitionInfo) {
 	if p.redis == nil || !p.config.NotificationEnabled {
 		return
 	}
-	for _, target := range lo.Uniq(targets) {
-		v, _ := p.notifying.LoadOrStore(target, new(atomic.Int64))
+	for _, partition := range lo.Uniq(partitions) {
+		v, _ := p.notifying.LoadOrStore(partition, new(atomic.Int64))
 		requested := v.(*atomic.Int64)
 		if requested.Add(1) > 1 {
 			continue // 正在发送，完成后会再发送一次
 		}
 		go func() {
+			channel := notifyChannel(partition.Topic, partition.Partition)
 			for {
 				n := requested.Load()
-				p.sendNotification(ctx, target)
+				if err := p.redis.Publish(context.Background(), channel, "new_message").Err(); err != nil {
+					p.notifyFailed(channel, err)
+				}
+				time.Sleep(notifyInterval)
 				if requested.CompareAndSwap(n, 0) {
 					return
 				}
@@ -344,48 +319,6 @@ func (p *Producer) notifyFailed(channel string, err error) {
 		return
 	}
 	p.logger().Warn("Redis 通知发送失败，空闲的消费者最多晚 5 秒收到新消息", "channel", channel, "error", err)
-}
-
-// sendNotification 发送智能通知到Redis
-// 使用Lua脚本确保原子性，实现"智能通知合并"逻辑
-func (p *Producer) sendNotification(ctx context.Context, target notifyTarget) {
-	// 构造Redis键名。状态键使用 hash tag {topic:partition}，
-	// 与通知频道 hash 到同一 slot，保证 Redis Cluster 下行为可控。
-	stateKey := notifyStateKey(target.Topic, target.Partition)  // 状态键，用于防止重复通知
-	channelKey := notifyChannel(target.Topic, target.Partition) // 通知频道
-
-	if target.uncommitted {
-		// 不参与合并：消费者此时查不到消息，会以为通知已处理完并继续等待；收到该内容后则会反复检查一段时间
-		if err := p.redis.Publish(ctx, channelKey, notifyUncommitted).Err(); err != nil {
-			p.notifyFailed(channelKey, err)
-		}
-		return
-	}
-
-	// 执行Lua脚本：仅做原子去重判断，只访问单个 key，规避 CROSSSLOT 限制
-	res, err := notifyScript.Run(ctx, p.redis, []string{stateKey}, max(1, p.config.GetNotificationStateTTL().Milliseconds())).Result()
-	if err != nil {
-		// 记录错误但不影响消息发送操作
-		// 通知失败不应该影响消息的可靠性
-		p.notifyFailed(channelKey, err)
-		return
-	}
-
-	// 脚本返回 1 表示获得通知权，由客户端正确路由 PUBLISH（集群下也能广播到订阅节点）
-	if val, ok := res.(int64); ok && val == 1 {
-		if err := p.redis.Publish(ctx, channelKey, notifyCommitted).Err(); err != nil {
-			// PUBLISH 失败时主动删除状态键，避免 TTL 内后续生产者被"合并"掉，
-			// 导致该分区实时通知在 TTL 窗口内静默丢失（正确性仍由 MySQL 轮询兜底）。
-			if delErr := p.redis.Del(ctx, stateKey).Err(); delErr != nil {
-				p.logger().Debug("[生产者通知] 回滚通知状态键失败", "stateKey", stateKey, "error", delErr)
-			}
-			p.notifyFailed(channelKey, err)
-			return
-		}
-		p.logger().Debug("📢 [生产者通知] 成功发送通知到", "channel", channelKey)
-	} else {
-		p.logger().Debug("🔄 [生产者通知] 通知被合并（已有通知在处理中）", "channel", channelKey)
-	}
 }
 
 // getTopicMetadata 获取Topic元数据，带内存缓存优化

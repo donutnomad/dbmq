@@ -26,25 +26,20 @@ import (
 )
 
 // 单个消费者持有上万个分区时，查询新消息的语句不得超过 65535 个参数的上限。
-func TestHasNew_ManyPartitions(t *testing.T) {
+func TestFetch_ManyPartitions(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	createTopic(t, db, "t", 14000, nil)
 	repo := messagerepo.New(db)
 	requests := lo.Times(14000, func(i int) message.FetchRequest {
-		return message.FetchRequest{Topic: "t", Partition: uint(i), Limit: 1}
+		return message.FetchRequest{Topic: "t", Partition: uint(i), Limit: 100}
 	})
-	found, err := repo.HasNew(bg, requests)
-	require.NoError(t, err)
-	assert.False(t, found)
-	require.NoError(t, repo.CreateBatch(bg, []*message.Message{{Topic: "t", Partition: 13999, Body: []byte("1")}}))
-	for _, numbered := range []bool{false, true} {
-		if numbered {
-			assignAll(t, db)
-		}
-		found, err = repo.HasNew(bg, requests)
+	for want := range 2 {
+		ms, _, err := repo.FetchBatch(bg, "", requests)
 		require.NoError(t, err)
-		assert.True(t, found, "已编号：%v", numbered)
+		require.Len(t, ms, want)
+		require.NoError(t, repo.CreateBatch(bg, []*message.Message{{Topic: "t", Partition: 13999, Body: []byte("1")}}))
+		assignAll(t, db)
 	}
 }
 

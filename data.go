@@ -47,7 +47,7 @@ type CreateTopicsResult struct {
 // 包含数据库连接、Redis连接和通知相关配置
 type ProducerConfig struct {
 	NotificationEnabled  bool          // 启用Redis实时通知优化. 这是一个"即发即忘"的操作，失败不影响消息发送
-	NotificationStateTTL time.Duration // 设置Redis中通知状态键的过期时间, 默认60秒, 精度为毫秒
+	NotificationStateTTL time.Duration // Deprecated: 不再使用。通知不再需要在 Redis 中保存状态
 	TopicMetadataTTL     time.Duration // Topic 元数据缓存存活时间，默认30秒
 	// DB 数据库连接，用于消息持久化。可以传入已开启的事务，使消息与业务数据一起提交；
 	// 也可以传入按 ctx 返回事务的 DB（写法见 example_test.go 的 txDB），不必为每个事务新建 Producer。
@@ -64,13 +64,6 @@ type ProducerConfig struct {
 	// 频道名只含 Topic 与分区：多套部署共用一个 Redis（包括只是 db 编号不同）且 Topic 同名时，会互相唤醒对方的消费者，
 	// 不影响收发，但会增加数据库的负载，应使用不同的 Redis 或 Topic 名称
 	Redis redis.UniversalClient
-}
-
-func (c ProducerConfig) GetNotificationStateTTL() time.Duration {
-	if c.NotificationStateTTL <= 0 {
-		return defaultNotificationStateTTL
-	}
-	return c.NotificationStateTTL
 }
 
 func (c ProducerConfig) GetTopicMetadataTTL() time.Duration {
@@ -141,7 +134,7 @@ type ConsumerConfig struct {
 	PollFetchLimit            int             // 每次Poll操作从单个分区最多拉取的消息数，一次拉取的总字节数另有上限（见 message.Repo.FetchBatch）
 	PollFetchTimeout          time.Duration   // Poll操作中数据库查询的超时时间，默认5秒；须足以传输最大的单条消息
 	ConsumeStrategy           ConsumeStrategy // 消费策略，决定消费者首次注册时从哪里开始消费
-	// 启用通知且没有积压时，两次投递的最小间隔，默认 50ms，负数表示不限制。每次投递都需要数条查询，消费组较多而每秒只有几十条消息时，
+	// 没有积压时，两次投递的最小间隔，默认 50ms，负数表示不限制。每次投递都需要数条查询，消费组较多而每秒只有几十条消息时，
 	// 它决定了数据库的负载。消息持续到达时，延迟最多增加这么多；两条消息的间隔比它长时没有影响。
 	// 不超过 Poll 的 timeout：需要更长的间隔时，timeout 也须相应加长
 	MinPollInterval time.Duration

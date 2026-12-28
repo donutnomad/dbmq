@@ -64,8 +64,6 @@ type RedisNotifier struct {
 	waitCh   chan struct{} // 用于 Wait() 的 channel
 	done     chan struct{}
 	closed   atomic.Bool
-
-	uncommittedAt atomic.Int64 // 最近一次收到 notifyUncommitted 的时间（Unix 纳秒）
 }
 
 const (
@@ -212,9 +210,6 @@ func (n *RedisNotifier) receive(channels []string, changed <-chan struct{}) erro
 			if err != nil {
 				continue // 忽略无法解析的消息
 			}
-			if m.Payload == notifyUncommitted {
-				n.uncommittedAt.Store(time.Now().UnixNano())
-			}
 			select {
 			case n.notifyCh <- NotifyMessage{Partition: partition}:
 			default:
@@ -232,29 +227,9 @@ func (n *RedisNotifier) wake() {
 	}
 }
 
-// ResetMerge 删除生产者侧的通知去重键，使下一条消息重新发布通知
-func (n *RedisNotifier) ResetMerge(ctx context.Context, partitions []types.PartitionInfo) error {
-	if len(partitions) == 0 {
-		return nil
-	}
-	// 逐键 DEL：集群下各键位于不同 slot
-	_, err := n.redis.Pipelined(ctx, func(pipe redis.Pipeliner) error {
-		for _, p := range partitions {
-			pipe.Del(ctx, notifyStateKey(p.Topic, p.Partition))
-		}
-		return nil
-	})
-	return err
-}
-
 // NotifyCh 返回通知 channel
 func (n *RedisNotifier) NotifyCh() <-chan NotifyMessage {
 	return n.notifyCh
-}
-
-// UncommittedNotifiedAt 返回最近一次收到“消息已写入但事务尚未提交”通知的时间
-func (n *RedisNotifier) UncommittedNotifiedAt() time.Time {
-	return time.Unix(0, n.uncommittedAt.Load())
 }
 
 // Close 关闭 notifier
@@ -310,26 +285,9 @@ func (n *RedisNotifier) Wait(ctx context.Context, timeout time.Duration) <-chan 
 	return ch
 }
 
-// 通知的内容
-const (
-	notifyCommitted   = "new_message"
-	notifyUncommitted = "uncommitted" // 在使用方的事务中写入，提交后才可见
-)
-
-// notifyKeySlot 构造用于 Redis Cluster hash tag 的内容，使同一 topic/partition
-// 的状态键与通知频道 hash 到同一个 slot。go-redis 仅取 {} 内的内容计算 slot。
-func notifyKeySlot(topic string, partition uint) string {
-	return fmt.Sprintf("{%s:%d}", topic, partition)
-}
-
-// notifyStateKey 构造通知去重状态键（生产者侧 Lua 脚本使用）
-func notifyStateKey(topic string, partition uint) string {
-	return "mq_notify_state:" + notifyKeySlot(topic, partition)
-}
-
 // notifyChannel 构造 Pub/Sub 通知频道名（生产者发布与消费者订阅共用，保证两端一致）
 func notifyChannel(topic string, partition uint) string {
-	return "mq_notify:" + notifyKeySlot(topic, partition)
+	return fmt.Sprintf("mq_notify:{%s:%d}", topic, partition)
 }
 
 // partitionToChannels 将分区列表转换为 Redis channel 名称列表
