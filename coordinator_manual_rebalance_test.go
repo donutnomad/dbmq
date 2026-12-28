@@ -76,7 +76,8 @@ func testCanRebalance(ctx context.Context, snapshots *snapshotInfo, repo *mockMa
 }
 
 type rebalanceHeartbeatRepo struct {
-	active []*heartbeat.Heartbeat
+	active   []*heartbeat.Heartbeat
+	serverID string
 }
 
 func (m *rebalanceHeartbeatRepo) Get(_ context.Context, _, _ string) (*heartbeat.Heartbeat, error) {
@@ -99,7 +100,7 @@ func (m *rebalanceHeartbeatRepo) Delete(_ context.Context, _, _ string) error {
 	return nil
 }
 
-func (m *rebalanceHeartbeatRepo) ServerID(context.Context) (string, error) { return "", nil }
+func (m *rebalanceHeartbeatRepo) ServerID(context.Context) (string, error) { return m.serverID, nil }
 
 func (m *rebalanceHeartbeatRepo) FindActive(_ context.Context, _ string, _ time.Duration) ([]*heartbeat.Heartbeat, error) {
 	return m.active, nil
@@ -151,12 +152,16 @@ func (m *rebalanceTopicRepo) FindByNames(_ context.Context, topicNames []string)
 type rebalanceGroupRepo struct {
 	generation uint
 	increments int
+	serverID   string
 	// heartbeats 可选：模拟真实 IncrementAndUpdateAssignments 会把所有心跳行写到新 generation
 	heartbeats []*heartbeat.Heartbeat
 }
 
 func (m *rebalanceGroupRepo) GetGeneration(_ context.Context, groupID string) (*consumergroup.Generation, error) {
-	return &consumergroup.Generation{GroupID: groupID, GenerationID: m.generation}, nil
+	if m.generation == 0 {
+		return nil, nil
+	}
+	return &consumergroup.Generation{GroupID: groupID, GenerationID: m.generation, ServerID: m.serverID}, nil
 }
 
 func (m *rebalanceGroupRepo) IncrementGenerationID(_ context.Context, _ string) (uint, error) {
@@ -409,6 +414,36 @@ func TestCoordinatorTask_TryRebalance_StableSnapshotSkipsGenerationIncrement(t *
 	}
 	if groupRepo.increments != 1 {
 		t.Fatalf("稳定状态不应该再次递增 generation，实际: %d", groupRepo.increments)
+	}
+}
+
+// 代际与快照相同，但数据库已切换：丢失的那次重新均衡由另一个实例执行。首次分配时还没有代际，同样要记住所在的实例
+func TestCoordinatorTask_TryRebalance_ServerChanged(t *testing.T) {
+	consumers := makeTestConsumersWithTopics([]string{"t"}, "consumer-a")
+	groupRepo := &rebalanceGroupRepo{heartbeats: consumers, serverID: "a"}
+	heartbeatRepo := &rebalanceHeartbeatRepo{active: consumers, serverID: "a"}
+	task := &coordinatorTask{
+		cfg:              &CoordinatorConfig{HeartbeatTimeout: 30 * time.Second, RebalanceTimeout: time.Second},
+		rebalancingLocks: newGroupLocks(),
+		snapshotInfo:     newSnapshotInfo(),
+		repos: repos{
+			topicRepo:            &rebalanceTopicRepo{topics: []*topic.Topic{{Name: "t", PartitionCount: 1}}},
+			heartbeatRepo:        heartbeatRepo,
+			groupRepo:            groupRepo,
+			manualAssignmentRepo: &mockManualAssignmentRepo{},
+		},
+	}
+	for i, step := range []struct {
+		serverID   string
+		increments int
+	}{{"a", 1}, {"b", 2}, {"b", 2}, {"a", 3}, {"a", 3}} {
+		groupRepo.serverID, heartbeatRepo.serverID = step.serverID, step.serverID
+		if err := task.tryRebalance(context.Background(), "g"); err != nil {
+			t.Fatal(err)
+		}
+		if groupRepo.increments != step.increments {
+			t.Fatalf("第 %d 步应重新均衡 %d 次，实际 %d 次", i+1, step.increments, groupRepo.increments)
+		}
 	}
 }
 

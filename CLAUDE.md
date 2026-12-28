@@ -2,6 +2,10 @@
 
 这个文件为在此代码库中工作的Claude Code (claude.ai/code)提供指导。
 
+**先遵守 `AGENTS.md` 中的硬性约束**：只保证至少一次投递，重复投递不是 BUG，禁止为防止重复执行增加代码。
+
+@AGENTS.md
+
 ## 开发命令
 
 ### 构建和测试
@@ -207,8 +211,8 @@ internal/query/
   - 提交与回滚受 ctx 限制，否则连接静默时 Leader 会一直挂起，却仍在续约，没有实例接管
 - 能写成单条语句的优先写成单条
 - ctx 到期只是断开客户端的连接，语句仍在数据库中等待，`SetMaxOpenConns` 限制不住。数据库的写入被挂起时（全局读锁、binlog 磁盘写满、半同步等不到从库应答），每次重试都会多留下一条，几十个空闲的消费者不到一分钟就会占满 `max_connections`，其他应用无法连接，半同步的从库也连不回主库。因此：
-  - 后台定期重写同一行的（心跳、选主）使用 `interfaces.WriteGate`：上次失败后，先用不等待的查询确认该行没有被锁住。**不要改为等待原来那条语句返回**：主机断电时它不会返回，切换后很久才能恢复心跳
-  - 后台重复执行的其他写入（编号、事务之外提交进度）用 `interfaces.LockWaitHint` 使等待不超过 ctx 的期限：`lock_wait_timeout` 默认长达一年。行锁的等待由 `innodb_lock_wait_timeout` 限制，它不能用优化器提示设置
+  - 后台定期重写同一行的（心跳、选主）使用 `interfaces.WriteGate`：上次失败后，先用不等待的查询确认该行没有被锁住。**不要改为等待原来那条语句返回**：主机断电时它不会返回，切换后很久才能恢复心跳。时限将到而仍被锁住时须断开所用的连接：写入挂起往往是主库出了故障，切换时已有的连接不一定会断开（如修改 DNS），否则会一直留在旧主库上。查询自身失败时下一次直接写入，**不能一直只查询**：数据库过载、每条语句都要排队数秒时，查询总是超时，心跳再也不会更新，在线的消费者会被判为离线
+  - 后台重复执行的写入（编号、事务之外提交进度、心跳）用 `interfaces.LockWaitHint` 使等待不超过 ctx 的期限：`lock_wait_timeout` 默认长达一年。行锁的等待由 `innodb_lock_wait_timeout` 限制，它不能用优化器提示设置
 - 在使用方的事务中发送时没有上述保护，使用方可自行缩短会话的 `wait_timeout`。对消息表执行 DDL 前，先确认 `information_schema.INNODB_TRX` 中没有长时间未结束的事务，并设置较短的 `lock_wait_timeout`
 
 **消息表与批次表索引**
@@ -434,7 +438,7 @@ Producer使用Redis Lua脚本实现"从静默到活跃"的一次性通知，避�
 - 消费者正在接收大批消息时主机断电，该语句会占用消息表约 1 分钟（`net_write_timeout`），期间执行 DDL 会使收发排队；可在 DSN 中加 `net_write_timeout=15` 缩短
 - 每次心跳都会把消费者的整行（含订阅与分配的 JSON）写入 binlog，订阅的 Topic 很多时空闲也会产生大量日志：50 个消费者各订阅 200 个 Topic 约 25GB/天，100 个各订阅 1000 个约 250GB/天。可调大 `HeartbeatInterval`（须明显小于协调器的 `HeartbeatTimeout`），或设置 `binlog_row_image=MINIMAL`（约减半，需确认下游的 binlog 订阅程序支持）
 - 需要调优`innodb_buffer_pool_size`等参数
-- `max_connections` 须留有余量：写入被挂起时，超时的语句仍占用连接，每个消费者约多占 2 个，每个协调器约 6 个，使用方自己的发送与业务语句另计。不要把半同步的 `rpl_semi_sync_source_timeout` 设得很长（默认 10 秒），否则从库停机期间写入一直挂起
+- `max_connections` 须留有余量：写入被挂起时，超时的语句仍占用连接，每个消费者约多占 2 个，每个协调器约 6 个，使用方自己的发送与业务语句另计。不要把半同步的 `rpl_semi_sync_source_timeout` 设得很长（默认 10 秒），否则从库停机期间写入一直挂起；`rpl_semi_sync_source_wait_point` 保持默认的 AFTER_SYNC：AFTER_COMMIT 在等待应答之前就释放行锁，`WriteGate` 无法得知上一条语句尚未结束
 - 建议启用慢查询日志监控。不要开启 `log_queries_not_using_indexes`：提交进度的语句含派生表，会被算作未使用索引，每次提交都会写一条慢日志
 
 ### Redis配置（可选）

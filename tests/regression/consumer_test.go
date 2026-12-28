@@ -338,7 +338,7 @@ func TestClose_DuringHeartbeat(t *testing.T) {
 						if err != nil {
 							return
 						}
-						if bytes.Contains(buf[:n], []byte("INSERT INTO mq_consumer_heartbeats")) && armed.CompareAndSwap(true, false) {
+						if bytes.Contains(buf[:n], []byte("INTO mq_consumer_heartbeats")) && armed.CompareAndSwap(true, false) {
 							close(sent)
 							time.Sleep(300 * time.Millisecond)
 						}
@@ -1044,6 +1044,11 @@ func TestProgress_CommitAdvanced(t *testing.T) {
 
 	// 一起提交的投递中，较早的已由其中最后一次投递处理过
 	assert.Equal(t, []uint{0}, commit(map[types.PartitionInfo]consumerprogress.Offset{at(0): with(offset(100, 90, 4), consumerprogress.Delivery{ID: 5, Base: 80})}, true))
+
+	// 等待行锁期间代际已增加，分区却没有移走，同一次投递中较晚的一批已用新的代际提交
+	require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress SET generation_id = 8").Error)
+	assert.Empty(t, commit(map[types.PartitionInfo]consumerprogress.Offset{at(0): offset(95, 90, 4), at(1): offset(110, 100, 4)}, true))
+	check(100, 110)
 }
 
 func offset(seq, base, delivery int64) consumerprogress.Offset {

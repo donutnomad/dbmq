@@ -2,6 +2,8 @@ package interfaces
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"math"
@@ -27,15 +29,19 @@ const writeGateRetry = 500 * time.Millisecond // 再次确认的间隔，即写�
 
 // Do 执行 write，它写入 table 中符合 where 的一行。db 不能在事务中
 func (g *WriteGate) Do(ctx context.Context, db DB, table, where string, args []any, write func() error) error {
-	for g.failed.Load() {
+	for blocked := false; g.failed.Load(); blocked = true {
 		// lock_wait_timeout 针对全局读锁与 DDL，NOWAIT 对它们不起作用
-		var found []int
-		err := db.WithContext(ctx).Raw("SELECT /*+ SET_VAR(lock_wait_timeout=1) */ 1 FROM "+table+" WHERE "+where+" FOR UPDATE NOWAIT", args...).Scan(&found).Error
-		var mysqlErr *mysql.MySQLError
-		if locked := errors.As(err, &mysqlErr) && (mysqlErr.Number == 3572 || mysqlErr.Number == 1205); !locked {
-			if err != nil {
-				return err
+		locked, err := rowLocked(ctx, db, "SELECT /*+ SET_VAR(lock_wait_timeout=1) */ 1 FROM "+table+" WHERE "+where+" FOR UPDATE NOWAIT", args)
+		if err != nil {
+			// 查询自身失败（如数据库过载，每条语句都要排队数秒），不能说明写入被挂起。下一次须直接写入：语句发出后，
+			// 超时了也多半会执行，而一直只查询，心跳就再也不会更新。已得知行被锁住的除外，否则又会越积越多。
+			// ctx 不足 1 秒时，等待全局读锁也是如此，因此 write 须自带 LockWaitHint
+			if !blocked {
+				g.failed.Store(false)
 			}
+			return err
+		}
+		if !locked {
 			break
 		}
 		select {
@@ -47,6 +53,33 @@ func (g *WriteGate) Do(ctx context.Context, db DB, table, where string, args []a
 	err := write()
 	g.failed.Store(err != nil)
 	return err
+}
+
+// rowLocked 执行 query，返回要锁住的行是否已被锁住。ctx 将到期而仍被锁住时，断开所用的连接：写入挂起往往是主库出了故障，
+// 而切换主库时已有的连接不一定会断开（如修改 DNS），查询又都能立即返回，不断开就会一直留在旧主库上
+func rowLocked(ctx context.Context, db DB, query string, args []any) (bool, error) {
+	pool, err := db.DB()
+	if err != nil {
+		return false, err
+	}
+	conn, err := pool.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = conn.Close() }()
+	var found int
+	err = conn.QueryRowContext(ctx, query, args...).Scan(&found)
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && (mysqlErr.Number == 3572 || mysqlErr.Number == 1205) {
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= writeGateRetry {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+		return true, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return false, err
 }
 
 // LockWaitHint 返回优化器提示，使语句等待全局读锁与 DDL 的时间不超过 ctx 的期限。否则期限已到、连接已断开，它仍在数据库中等待，

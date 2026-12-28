@@ -112,13 +112,12 @@ func (t *coordinatorTask) tryRebalance(parentCtx context.Context, groupID string
 	var serverID string
 	if generation != nil {
 		currentGenerationID, serverID = generation.GenerationID, generation.ServerID
+	} else if serverID, err = t.heartbeatRepo.ServerID(ctx); err != nil {
+		return fmt.Errorf("[LEADER] failed to get server id: %w", err)
 	}
 
 	snapshot := t.snapshotInfo.get(groupID)
-	if snapshot != nil && snapshot.serverID == "" { // 首次分配之前，数据库中还没有代际
-		snapshot.serverID = serverID
-	}
-	if snapshot != nil && serverID != "" && snapshot.serverID != serverID {
+	if snapshot != nil && snapshot.serverID != serverID {
 		// 异步复制的故障切换可能丢失了更新的代际，而消费者已用它在新主库上写入进度，此后的提交都会被当作旧代际忽略。
 		// 现有的代际恰与快照相同时无从察觉：丢失的那次重新均衡由另一个实例执行，之后本实例又成为 Leader
 		log.Info("[LEADER] 数据库实例已变化，强制触发 rebalance", "group_id", groupID)

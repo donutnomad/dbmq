@@ -2619,6 +2619,36 @@ func TestConsumer_Poll_SpacingLimitedByTimeout(t *testing.T) {
 	}
 }
 
+// 通知早于编号，且只有一次：编号推迟时须持续检查，不能等到 idleRecheck
+func TestConsumer_Poll_NumberingDelayed(t *testing.T) {
+	c, mocks, last := newSpacedActor(t, -1)
+	last[types.PartitionInfo{Topic: "t"}] = 1
+	fetch := mocks.message.fetchBatchFn
+	var numbered atomic.Bool
+	mocks.message.fetchBatchFn = func(ctx context.Context, requests []message.FetchRequest) ([]*message.Message, error) {
+		if !numbered.Load() {
+			return nil, nil
+		}
+		return fetch(ctx, requests)
+	}
+	var numbering sync.WaitGroup
+	defer numbering.Wait()
+	numbering.Go(func() {
+		time.Sleep(100 * time.Millisecond)
+		c.actor.notifier.(*FakeNotifier).Notify(types.PartitionInfo{Topic: "t"})
+		time.Sleep(3 * time.Second)
+		mocks.message.mu.Lock()
+		defer mocks.message.mu.Unlock()
+		mocks.message.hasNew = true
+		numbered.Store(true)
+	})
+	start := time.Now()
+	ms, err := c.Poll(t.Context(), time.Minute)
+	require.NoError(t, err)
+	require.Len(t, ms, 1)
+	assert.Less(t, time.Since(start), 3*time.Second+unnumberedRecheck+500*time.Millisecond)
+}
+
 // 有积压的分区在另一个 goroutine 中处理很久而未提交时，其他分区的间隔同样须生效，不能等到它重新投递
 func TestConsumer_Poll_SlowBacklogSpacedOut(t *testing.T) {
 	const interval = 300 * time.Millisecond

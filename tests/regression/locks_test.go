@@ -3,9 +3,12 @@
 package regression
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -16,11 +19,15 @@ import (
 	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
 	"github.com/donutnomad/dbmq/internal/repo/consumergrouprepo"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
+	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/types"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 type txKey struct{}
@@ -310,6 +317,97 @@ func TestBlockedWrites_DoNotPileUp(t *testing.T) {
 			require.NoError(t, c.CommitMessages(bg, pollBatch(t, c, 3)...))
 		})
 	}
+}
+
+// 写入挂起往往是主库出了故障，而切换主库时已有的连接不一定会断开（如修改 DNS）：仍被锁住时须更换连接，否则会一直留在旧主库上
+func TestBlockedWrites_ChangeConnection(t *testing.T) {
+	t.Parallel()
+	for _, reason := range []string{"行锁", "表锁"} {
+		t.Run(reason, func(t *testing.T) {
+			t.Parallel()
+			db := newDB(t)
+			var name string
+			require.NoError(t, db.Raw("SELECT DATABASE()").Scan(&name).Error)
+			one := openDB(t, name)
+			t.Cleanup(func() { closeDB(one) })
+			pool, err := one.DB()
+			require.NoError(t, err)
+			pool.SetMaxOpenConns(1)
+			connection := func() (id int64) {
+				require.NoError(t, one.Raw("SELECT CONNECTION_ID()").Scan(&id).Error)
+				return id
+			}
+			heartbeats := heartbeatrepo.New(one)
+			require.NoError(t, heartbeats.Upsert(bg, "g", "c", []string{"t"}))
+			unlock := lockTables(t, db, reason, "mq_consumer_heartbeats")
+			defer unlock()
+			for range 3 {
+				before := connection()
+				ctx, cancel := context.WithTimeout(bg, 1200*time.Millisecond)
+				require.Error(t, heartbeats.Upsert(ctx, "g", "c", []string{"t"}))
+				cancel()
+				assert.NotEqual(t, before, connection())
+			}
+			unlock()
+			require.NoError(t, heartbeats.Upsert(bg, "g", "c", []string{"t"}))
+		})
+	}
+}
+
+// slowConn 发出的语句中含有 text 的，排队 delay 后才由数据库执行，不受客户端断开连接的影响
+type slowConn struct {
+	net.Conn
+	text  []byte
+	delay time.Duration
+}
+
+func (c *slowConn) Write(b []byte) (int, error) {
+	if !bytes.Contains(b, c.text) {
+		return c.Conn.Write(b)
+	}
+	query := bytes.Clone(b)
+	time.AfterFunc(c.delay, func() { _, _ = c.Conn.Write(query) })
+	return len(b), nil
+}
+
+func (c *slowConn) Close() error {
+	time.AfterFunc(2*c.delay, func() { _ = c.Conn.Close() })
+	return c.Conn.SetReadDeadline(time.Now())
+}
+
+// 数据库过载，每条语句都要排队，超时之后才执行：心跳须照常更新，不能因上一次超时就一直只检查行有没有被锁住，否则在线的消费者会被判为离线。
+func TestBlockedWrites_Overloaded(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	cfg, err := mysqldriver.ParseDSN(os.Getenv(envMySQLDSN))
+	require.NoError(t, err)
+	cfg.DBName, cfg.ParseTime, cfg.InterpolateParams = dbName(t, db), true, true
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := new(net.Dialer).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &slowConn{Conn: conn, text: []byte("mq_consumer_heartbeats"), delay: 600 * time.Millisecond}, nil
+	}
+	connector, err := mysqldriver.NewConnector(cfg)
+	require.NoError(t, err)
+	pool := sql.OpenDB(connector)
+	defer pool.Close()
+	slow, err := gorm.Open(mysql.New(mysql.Config{Conn: pool}), &gorm.Config{Logger: logger.Discard})
+	require.NoError(t, err)
+
+	heartbeats := heartbeatrepo.New(slow)
+	updated := make(map[string]bool)
+	for range 6 {
+		ctx, cancel := context.WithTimeout(bg, 300*time.Millisecond)
+		require.Error(t, heartbeats.Upsert(ctx, "g", "c", []string{"t"}))
+		cancel()
+		time.Sleep(500 * time.Millisecond)
+		var last string
+		require.NoError(t, db.Raw("SELECT CAST(last_heartbeat AS CHAR) FROM mq_consumer_heartbeats").Scan(&last).Error)
+		updated[last] = true
+	}
+	assert.GreaterOrEqual(t, len(updated), 3)
 }
 
 // 等待全局读锁或 DDL 时，ctx 到期后语句不得继续留在数据库中等待：lock_wait_timeout 默认长达一年

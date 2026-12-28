@@ -69,7 +69,7 @@ func (r *mysqlRepo) Upsert(ctx context.Context, groupID, consumerID string, subs
 }
 
 func (r *mysqlRepo) upsert(ctx context.Context, groupID, consumerID string, subscribedTopics []string, generation string) error {
-	sql := "INSERT INTO " + HeartbeatPO{}.TableName() + ` (group_id, consumer_id, generation_id, subscribed_topics, assigned_partitions, offline, last_heartbeat, offline_at)
+	sql := " INTO " + HeartbeatPO{}.TableName() + ` (group_id, consumer_id, generation_id, subscribed_topics, assigned_partitions, offline, last_heartbeat, offline_at)
 	VALUES (?, ?, 0, ?, ?, FALSE, NOW(3), NULL)
 	ON DUPLICATE KEY UPDATE
 		subscribed_topics = VALUES(subscribed_topics),
@@ -78,7 +78,7 @@ func (r *mysqlRepo) upsert(ctx context.Context, groupID, consumerID string, subs
 		offline_at = NULL,
 		generation_id = ` + generation + "\n"
 	err := r.beats.Do(ctx, r.db, HeartbeatPO{}.TableName(), "`group_id` = ? AND `consumer_id` = ?", []any{groupID, consumerID}, func() error {
-		return r.db.WithContext(ctx).Exec(sql,
+		return r.db.WithContext(ctx).Exec("INSERT"+interfaces.LockWaitHint(ctx)+sql,
 			groupID,
 			consumerID,
 			datatypes.NewJSONSlice(subscribedTopics),
