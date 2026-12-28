@@ -316,6 +316,11 @@ func registerAt(ctx context.Context, repo consumerprogress.Repo, group string, g
 
 // fetchFrom 拉取一个分区的消息
 func fetchFrom(ctx context.Context, repo message.Repo, topic string, partition uint, afterSeq int64, limit int) ([]*message.Message, error) {
-	ms, _, err := repo.FetchBatch(ctx, "", nil, []message.FetchRequest{{Topic: topic, Partition: partition, AfterSeq: afterSeq, Limit: limit}})
+	ms, _, err := repo.FetchBatch(ctx, "", []message.FetchRequest{{Topic: topic, Partition: partition, AfterSeq: afterSeq, Limit: limit}})
 	return ms, err
+}
+
+func serverUUID(t *testing.T, db *gorm.DB) (id string) {
+	require.NoError(t, db.Raw("SELECT @@server_uuid").Scan(&id).Error)
+	return id
 }

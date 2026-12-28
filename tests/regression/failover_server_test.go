@@ -334,16 +334,15 @@ func TestFetch_ServerChanged(t *testing.T) {
 	p := newPrimary(t, db)
 	repo := messagerepo.New(p.db)
 	requests := []message.FetchRequest{{Topic: "empty", Limit: 10}, {Topic: "t", Limit: 10}}
-	assigned := []types.PartitionInfo{{Topic: "empty"}, {Topic: "t"}}
 
-	ms, _, err := repo.FetchBatch(bg, "server-0", assigned, requests)
+	ms, _, err := repo.FetchBatch(bg, "server-0", requests)
 	require.NoError(t, err)
 	require.Len(t, ms, 5)
 	for _, m := range ms {
 		assert.Equal(t, "t", m.Topic)
 		assert.NotEmpty(t, m.Body)
 	}
-	ms, _, err = repo.FetchBatch(bg, "server-0", assigned, requests[:1])
+	ms, _, err = repo.FetchBatch(bg, "server-0", requests[:1])
 	require.NoError(t, err)
 	assert.Empty(t, ms)
 
@@ -353,14 +352,14 @@ func TestFetch_ServerChanged(t *testing.T) {
 			p.failover()
 		}
 	}))
-	_, _, err = repo.FetchBatch(bg, "server-0", assigned, requests)
+	_, _, err = repo.FetchBatch(bg, "server-0", requests)
 	assert.ErrorIs(t, err, message.ErrServerChanged)
 	assert.Equal(t, 2, statements)
-	_, _, err = repo.FetchBatch(bg, "server-0", assigned, requests)
+	_, _, err = repo.FetchBatch(bg, "server-0", requests)
 	assert.ErrorIs(t, err, message.ErrServerChanged)
-	_, _, err = repo.FetchBatch(bg, "server-0", assigned, requests[:1])
+	_, _, err = repo.FetchBatch(bg, "server-0", requests[:1])
 	assert.ErrorIs(t, err, message.ErrServerChanged)
-	ms, _, err = repo.FetchBatch(bg, "server-1", assigned, requests)
+	ms, _, err = repo.FetchBatch(bg, "server-1", requests)
 	require.NoError(t, err)
 	assert.Len(t, ms, 5)
 }

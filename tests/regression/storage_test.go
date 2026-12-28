@@ -66,7 +66,7 @@ func TestTruncate_MessagesOnly(t *testing.T) {
 	send(t, p, "b", 30)
 	assignAll(t, db)
 
-	got, _, err := repo.FetchBatch(bg, "", nil, []message.FetchRequest{{Topic: "a", Limit: 100}, {Topic: "b", Limit: 100}, {Topic: "b", Partition: 1, Limit: 100}})
+	got, _, err := repo.FetchBatch(bg, "", []message.FetchRequest{{Topic: "a", Limit: 100}, {Topic: "b", Limit: 100}, {Topic: "b", Partition: 1, Limit: 100}})
 	require.NoError(t, err)
 	assert.Len(t, got, 30)
 	for _, m := range got {
@@ -207,7 +207,7 @@ func TestFetch_Unread(t *testing.T) {
 	send(t, newProducer(t, db), "t", 9) // 轮询，每个分区 3 条
 	assignAll(t, db)
 	unread := func(limits ...int) (got int, ret []bool) {
-		ms, unread, err := repo.FetchBatch(bg, "", nil, lo.Map(limits, func(n, i int) message.FetchRequest {
+		ms, unread, err := repo.FetchBatch(bg, "", lo.Map(limits, func(n, i int) message.FetchRequest {
 			return message.FetchRequest{Topic: "t", Partition: uint(i), Limit: n}
 		}))
 		require.NoError(t, err)
@@ -225,7 +225,7 @@ func TestFetch_Unread(t *testing.T) {
 	})...)
 	require.NoError(t, err)
 	assignAll(t, db)
-	ms, more, err := repo.FetchBatch(bg, "", nil, []message.FetchRequest{{Topic: "big", Limit: 100}})
+	ms, more, err := repo.FetchBatch(bg, "", []message.FetchRequest{{Topic: "big", Limit: 100}})
 	require.NoError(t, err)
 	assert.Less(t, len(ms), 3)
 	assert.True(t, more[types.PartitionInfo{Topic: "big"}])
@@ -250,7 +250,7 @@ func TestFetch_RecoversAfterFailures(t *testing.T) {
 		return message.FetchRequest{Topic: "t", Partition: uint(i), Limit: 500}
 	})
 	fetch := func(ctx context.Context) int {
-		got, _, err := repo.FetchBatch(ctx, "", nil, requests)
+		got, _, err := repo.FetchBatch(ctx, "", requests)
 		require.Equal(t, ctx.Err() != nil, err != nil, err)
 		return len(got)
 	}
@@ -316,4 +316,43 @@ func TestCleanup_GroupJoinsMidway(t *testing.T) {
 	assert.Zero(t, messagesIn(t, db, "a", 0))
 	assert.EqualValues(t, 1, messagesIn(t, db, "b", 0))
 	assert.Len(t, pollBatch(t, c, 1), 1)
+}
+
+// 数据库按不区分大小写匹配 Topic。批次中的名称与请求的不同时不能漏掉：Topic 删除后可以用不同的大小写重建，
+// 之后生产者缓存的元数据过期之前，仍以旧名称写入。
+func TestFetch_TopicRenamed(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	server := serverUUID(t, db)
+	createTopic(t, db, "orders", 2, nil)
+	createTopic(t, db, "x", 1, nil)
+	repo := messagerepo.New(db)
+	requests := func(name string) []message.FetchRequest {
+		return []message.FetchRequest{{Topic: name, Limit: 10}, {Topic: name, Partition: 1, Limit: 10}, {Topic: "x", Limit: 10}}
+	}
+	fetch := func(name string) []*message.Message {
+		t.Helper()
+		ms, _, err := repo.FetchBatch(bg, server, requests(name))
+		require.NoError(t, err)
+		return ms
+	}
+	require.Empty(t, fetch("orders"))
+	written := 0
+	for _, name := range []string{"Orders", "ORDERS", "orders"} {
+		require.NoError(t, db.Exec("UPDATE mq_topics SET topic_name = ? WHERE topic_name = ?", name, name).Error)
+		require.Len(t, fetch(name), written)
+		for _, producer := range []string{"orders", "Orders"} {
+			require.NoError(t, repo.CreateBatch(bg, []*message.Message{{Topic: producer, Partition: 1, Body: []byte("1")}}))
+			written++
+			for range 2 { // 编号之前、之后
+				found, err := repo.HasNew(bg, requests(name))
+				require.NoError(t, err)
+				require.True(t, found)
+				assignAll(t, db)
+			}
+			ms := fetch(name)
+			require.Len(t, ms, written, "请求 %s，写入 %s", name, producer)
+			require.Equal(t, name, ms[0].Topic)
+		}
+	}
 }

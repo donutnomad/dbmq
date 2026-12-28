@@ -787,7 +787,7 @@ func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResu
 		})
 	}
 
-	allMessages, unread, err := a.messageRepo.FetchBatch(fetchCtx, snap.ServerID, snap.Assignment, requests)
+	allMessages, unread, err := a.messageRepo.FetchBatch(fetchCtx, snap.ServerID, requests)
 	if err != nil {
 		if errors.Is(err, message.ErrServerChanged) {
 			a.reload(snap.GenerationID, snap.Epoch)

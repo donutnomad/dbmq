@@ -75,7 +75,7 @@ func TestSession_Accepted(t *testing.T) {
 		require.NoError(t, err, params)
 		require.Equal(t, 1, n)
 		for range 2 {
-			_, _, err := repo.FetchBatch(bg, server, partitionsIn(requests), requests)
+			_, _, err := repo.FetchBatch(bg, server, requests)
 			require.NoError(t, err, params)
 		}
 	}
