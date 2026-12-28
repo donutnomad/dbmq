@@ -432,10 +432,11 @@ func TestProducer_HostLostThenDDL(t *testing.T) {
 	assert.EqualValues(t, 1, messagesIn(t, db, "t", 0), "未提交的消息应已回滚")
 }
 
-// openTransactions 返回当前库中未结束的事务数
+// openTransactions 返回当前库中未结束的事务数。不能查 INNODB_TRX：它有缓存，100 毫秒内有人读过就不刷新，多个用例同时查询时一直是旧的
 func openTransactions(t *testing.T, db *gorm.DB) (n int64) {
 	t.Helper()
-	require.NoError(t, db.Raw("SELECT COUNT(*) FROM information_schema.INNODB_TRX t JOIN information_schema.PROCESSLIST p ON p.ID = t.trx_mysql_thread_id WHERE p.DB = DATABASE()").Scan(&n).Error)
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM performance_schema.events_transactions_current e JOIN performance_schema.threads h USING (THREAD_ID)"+
+		" WHERE e.STATE = 'ACTIVE' AND e.AUTOCOMMIT = 'NO' AND h.PROCESSLIST_DB = DATABASE()").Scan(&n).Error)
 	return n
 }
 

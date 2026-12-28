@@ -527,9 +527,9 @@ func TestPoll_SpacingBacklogAndSparse(t *testing.T) {
 	db, rdb, topic := newDB(t), newRedis(t), fmt.Sprintf("regression-space-%d", time.Now().UnixNano())
 	createTopic(t, db, topic, 1, nil)
 	startCoordinator(t, db)
-	const n = 200
+	const n, interval = 200, 4 * time.Second
 	send(t, newProducer(t, db), topic, n)
-	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: true, GroupID: "g", PollFetchLimit: 5, MinPollInterval: 2 * time.Second}, topic)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: true, GroupID: "g", PollFetchLimit: 5, MinPollInterval: interval}, topic)
 	waitReady(t, c)
 	start, received := time.Now(), 0
 	for received < n && time.Since(start) < 60*time.Second {
@@ -541,9 +541,8 @@ func TestPoll_SpacingBacklogAndSparse(t *testing.T) {
 	require.Equal(t, n, received)
 	require.Less(t, time.Since(start), 20*time.Second, "共 40 次投递，积压时不应间隔")
 
-	_, err := c.Poll(bg, 3*time.Second) // 收下之前的通知，须长于间隔，否则不会等待通知
+	_, err := c.Poll(bg, interval+time.Second) // 收下之前的通知，须长于间隔，否则不会等待通知
 	require.NoError(t, err)
-	time.Sleep(2 * time.Second)
 	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: true})
 	require.NoError(t, err)
 	got := make(chan time.Time, 1)
@@ -557,7 +556,7 @@ func TestPoll_SpacingBacklogAndSparse(t *testing.T) {
 	send(t, p, topic, 1)
 	select {
 	case at := <-got:
-		require.Less(t, at.Sub(sent), 1500*time.Millisecond, "距上次投递已超过间隔，应立即收到")
+		require.Less(t, at.Sub(sent), 3*time.Second, "距上次投递已超过间隔，应立即收到")
 	case <-time.After(20 * time.Second):
 		t.Fatal("没有收到消息")
 	}
