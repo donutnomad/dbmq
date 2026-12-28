@@ -516,7 +516,7 @@ func TestCalculateAssignments_NewTopicWhileMembersChange(t *testing.T) {
 	})
 }
 
-// 订阅、手动规则与原持有者任意组合时：每个有人订阅的分区恰好分给一个合格的成员，且移动任何一个分区都不能更均衡。
+// 订阅、手动规则与原持有者任意组合时：每个有人订阅的分区恰好分给一个合格的成员，各 Topic 平均分给其订阅者，且在此前提下移动任何一个分区都不能使总数更均衡。
 func TestCalculateAssignments_Random(t *testing.T) {
 	pick := func(n int) bool { return rand.IntN(n) == 0 }
 	for range 5000 {
@@ -557,16 +557,6 @@ func TestCalculateAssignments_Random(t *testing.T) {
 		if again := calculateAssignments(consumers, partitions, manual); !reflect.DeepEqual(got, again) {
 			t.Fatalf("结果不确定：%v 与 %v", got, again)
 		}
-		if sameTopics && len(manual) == 0 {
-			for i := range 6 {
-				held := lo.Map(consumers, func(c *heartbeat.Heartbeat, _ int) int {
-					return lo.CountBy(got[c.ConsumerID], func(p types.PartitionInfo) bool { return p.Topic == fmt.Sprintf("topic-%d", i) })
-				})
-				if lo.Max(held)-lo.Min(held) > 1 {
-					t.Fatalf("topic-%d 的分区不够分散：%v", i, got)
-				}
-			}
-		}
 		owner := make(map[types.PartitionInfo]string)
 		pinned := make(map[string]bool)
 		for id, assigned := range got {
@@ -580,7 +570,8 @@ func TestCalculateAssignments_Random(t *testing.T) {
 		}
 		for _, p := range partitions {
 			candidates := eligible(p, true)
-			if len(candidates) == 0 {
+			manually := len(candidates) > 0 // 按规则分配的，各分区的候选者可能不同，只比较总数
+			if !manually {
 				candidates = lo.Filter(eligible(p, false), func(id string, _ int) bool { return !pinned[id] })
 			}
 			if len(candidates) == 0 {
@@ -593,7 +584,11 @@ func TestCalculateAssignments_Random(t *testing.T) {
 				t.Fatalf("%v 分给了 %q，合格的成员 %v", p, owner[p], candidates)
 			}
 			for _, id := range candidates {
-				if len(got[owner[p]])-len(got[id]) > 1 {
+				held := func(id string) int {
+					return lo.CountBy(got[id], func(q types.PartitionInfo) bool { return q.Topic == p.Topic })
+				}
+				diff := held(owner[p]) - held(id)
+				if !manually && diff > 1 || (manually || diff == 1) && len(got[owner[p]])-len(got[id]) > 1 {
 					t.Fatalf("把 %v 从 %s 移到 %s 会更均衡：%v", p, owner[p], id, got)
 				}
 			}

@@ -25,9 +25,7 @@ func getAllPartitionsForConsumers(ctx context.Context, topicRepo topic.Repo, con
 	// 收集Topic
 	var topicNames []string
 	for _, consumer := range consumers {
-		for _, topicName := range consumer.SubscribedTopics {
-			topicNames = append(topicNames, topicName)
-		}
+		topicNames = append(topicNames, consumer.SubscribedTopics...)
 	}
 	topicNames = lo.Uniq(topicNames)
 
@@ -233,129 +231,65 @@ type partitionShare struct {
 	held       [][]types.PartitionInfo // 分给各候选者的分区，由 balance 填写
 }
 
-// balance 把各组分区分给其候选者，使移动任何一个分区都不能更均衡。
+// balance 把每组分区平均分给其候选者，相差不超过一个，再在此前提下使各候选者的总数尽量相等。
 //
 // 分区尽量留在当前的持有者：每移动一个分区，原持有者正在处理的消息都会重复投递。若每次都重新分配，
-// 一个成员加入或退出会使大部分分区易主，某个成员反复重启时，整个消费组都在重复消费。
-// 其次使同组的分区尽量分散：集中在少数消费者上时，扩容不能加快该 Topic 的消费
+// 一个成员加入或退出会使大部分分区易主，某个成员反复重启时，整个消费组都在重复消费
 func balance(shares []partitionShare, ownerOf func(types.PartitionInfo) string) {
-	load := make(map[string]int)
+	load := make(map[string]int) // 各候选者的总数
+	give := func(share *partitionShare, to int, p types.PartitionInfo) {
+		share.held[to] = append(share.held[to], p)
+		load[share.candidates[to]]++
+	}
+	// extremes 返回持有该组分区最少与最多的候选者，相同时比较总数
+	extremes := func(share *partitionShare) (least, most int) {
+		compare := func(a, b int) int {
+			return cmp.Or(cmp.Compare(len(share.held[a]), len(share.held[b])), cmp.Compare(load[share.candidates[a]], load[share.candidates[b]]))
+		}
+		for i := range share.candidates {
+			if compare(i, least) < 0 {
+				least = i
+			}
+			if compare(i, most) > 0 {
+				most = i
+			}
+		}
+		return least, most
+	}
+
 	unowned := make([][]types.PartitionInfo, len(shares))
 	for s := range shares {
 		share := &shares[s]
 		share.held = make([][]types.PartitionInfo, len(share.candidates))
 		for _, p := range share.partitions {
 			if i := slices.Index(share.candidates, ownerOf(p)); i >= 0 {
-				share.held[i] = append(share.held[i], p)
-				load[share.candidates[i]]++
+				give(share, i, p)
 			} else {
 				unowned[s] = append(unowned[s], p)
 			}
 		}
 	}
-
-	// lightest、heaviest 返回分区数最少的候选者，以及持有该组分区的候选者中分区数最多的；相同时比较持有该组分区的数量
-	compare := func(share *partitionShare, a, b int) int {
-		return cmp.Or(cmp.Compare(load[share.candidates[a]], load[share.candidates[b]]), cmp.Compare(len(share.held[a]), len(share.held[b])))
-	}
-	lightest := func(share *partitionShare) int {
-		found := 0
-		for i := range share.candidates {
-			if compare(share, i, found) < 0 {
-				found = i
-			}
-		}
-		return found
-	}
-	heaviest := func(share *partitionShare) int {
-		found := -1
-		for i := range share.candidates {
-			if len(share.held[i]) > 0 && (found < 0 || compare(share, i, found) > 0) {
-				found = i
-			}
-		}
-		return found
-	}
-
 	for s := range shares {
-		share := &shares[s]
 		for _, p := range unowned[s] {
-			to := lightest(share)
-			share.held[to] = append(share.held[to], p)
-			load[share.candidates[to]]++
+			least, _ := extremes(&shares[s])
+			give(&shares[s], least, p)
 		}
 	}
-
-	give := func(share *partitionShare, from, to int) {
-		last := len(share.held[from]) - 1
-		share.held[to] = append(share.held[to], share.held[from][last])
-		share.held[from] = share.held[from][:last]
-		load[share.candidates[from]]--
-		load[share.candidates[to]]++
-	}
-
-	// 每组每轮最多移动一个，使移出的分区分散在各组；spread 为 true 时只做能使该组更分散的移动。
-	// 没有移动的组不再检查，直到其余各组也不能移动，否则一个 Topic 的分区特别多时，每移动一个都要检查全部 Topic
-	move := func(spread bool) (moved bool) {
-		for active := lo.Range(len(shares)); len(active) > 0; {
-			active = slices.DeleteFunc(active, func(s int) bool {
-				share := &shares[s]
-				from, to := heaviest(share), lightest(share)
-				if from < 0 || load[share.candidates[from]]-load[share.candidates[to]] < 2 || spread && len(share.held[from]) <= len(share.held[to]) {
-					return true
-				}
-				give(share, from, to)
-				moved = true
-				return false
-			})
-		}
-		return moved
-	}
-
-	// 总数均衡后，某组的分区仍可能集中在少数候选者上，例如增加 Topic 的同时扩容，新 Topic 会全部分给新成员，
-	// 原有 Topic 的积压并不能更快消费完。此时与另一组成对交换：各候选者的总数不变，两组都不会更集中
-	index := make([]map[string]int, len(shares))
-	for s := range shares {
-		index[s] = make(map[string]int, len(shares[s].candidates))
-		for i, id := range shares[s].candidates {
-			index[s][id] = i
-		}
-	}
-	swapOne := func(s int) bool {
-		share := &shares[s]
-		most, least := 0, 0
-		for i := range share.candidates {
-			if len(share.held[i]) > len(share.held[most]) {
-				most = i
-			}
-			if len(share.held[i]) < len(share.held[least]) {
-				least = i
-			}
-		}
-		if len(share.held[most])-len(share.held[least]) < 2 {
-			return false
-		}
-		for t := range shares {
-			from, ok := index[t][share.candidates[least]]
-			to, both := index[t][share.candidates[most]]
-			if t != s && ok && both && len(shares[t].held[from]) > len(shares[t].held[to]) {
-				give(share, most, least)
-				give(&shares[t], from, to)
-				return true
-			}
-		}
-		return false
-	}
-	swap := func() (swapped bool) {
+	// 必定结束：每次移动使该组内持有数的平方和变小，或者不改变它而使总数的平方和变小
+	for moved := true; moved; {
+		moved = false
 		for s := range shares {
-			for swapOne(s) {
-				swapped = true
+			for share := &shares[s]; ; moved = true {
+				to, from := extremes(share)
+				held := share.held[from]
+				diff := len(held) - len(share.held[to])
+				if diff == 0 || diff == 1 && load[share.candidates[from]]-load[share.candidates[to]] < 2 {
+					break
+				}
+				share.held[from] = held[:len(held)-1]
+				load[share.candidates[from]]--
+				give(share, to, held[len(held)-1])
 			}
 		}
-		return swapped
-	}
-
-	// 必定结束：移动使各候选者总数的平方和变小；交换不改变总数，使各组内持有数的平方和变小
-	for move(true) || move(false) || swap() {
 	}
 }

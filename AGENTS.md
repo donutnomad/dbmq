@@ -125,7 +125,7 @@ cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 ## 重新均衡
 
 - `generation_id` 每次均衡时递增，且不小于当时的 Unix 秒数，否则删除消费组或故障切换后代际变小，之后的提交会被忽略
-- 分配时先让分区留在当前的持有者，再逐个移动到均衡（`balance`），**不要每次重新分配**
+- 每个 Topic 的分区平均分给其订阅者，再使各成员的总数尽量相等；分配时先让分区留在当前的持有者，再逐个移动（`balance`），**不要每次重新分配**
 - 以相同的 ClientID 重启时用 `heartbeat.Repo.Register`，分区已被收回的只重置一次代际，否则读到空就退出的定时任务会一直认为没有消息
 - 消费者首次就绪约需 4～13 秒：等协调器检查（`RebalanceInterval`）与下一次心跳
 - 心跳的写入与判断都用数据库时间，**不要与 `time.Now()` 直接比较**，需要时先用 `heartbeatrepo.ClockOffset` 校正
