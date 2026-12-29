@@ -75,9 +75,9 @@ func TestRelay_NeverSkipsNorReorders(t *testing.T) {
 				wg.Go(func() {
 					for time.Now().Before(deadline) {
 						err := writerDB.Transaction(func(tx *gorm.DB) error {
-							p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: tx})
+							var err error
 							for i := 0; i < perTx && err == nil; i++ {
-								_, err = p.Send(bg, dbmq.ProducerMessage{Topic: "t", Key: strconv.Itoa(w), Value: fmt.Appendf(nil, "%d", sent[w]+i)})
+								err = dbmq.Send(bg, tx, dbmq.ProducerMessage{Topic: "t", Key: strconv.Itoa(w), Value: fmt.Appendf(nil, "%d", sent[w]+i)})
 								time.Sleep(rand.N(3 * time.Millisecond))
 							}
 							return err

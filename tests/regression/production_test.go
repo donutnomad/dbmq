@@ -552,12 +552,7 @@ func TestUserGormPlugins(t *testing.T) {
 type hookOrder struct{ ID int64 }
 
 func (*hookOrder) AfterCreate(tx *gorm.DB) error {
-	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: tx})
-	if err != nil {
-		return err
-	}
-	_, err = p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
-	return err
+	return dbmq.Send(bg, tx, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
 }
 
 // 在 gorm 钩子中用钩子的 tx 发送，消息须与业务数据一起提交，业务语句不得重复执行。

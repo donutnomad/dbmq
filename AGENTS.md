@@ -74,7 +74,7 @@ cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 
 | 位置 | 职责 |
 |---|---|
-| `producer.go` | 把消息写入收件箱 `mq_inbox`，可在使用方的事务中 |
+| `producer.go` | `dbmq.Send(ctx, tx, …)` 把消息写入收件箱 `mq_inbox`，可在使用方的事务中 |
 | `consumer*.go` | 消费者。`ConsumerActor` 的状态只在主循环中修改；拉取与提交在调用者 goroutine 中访问数据库 |
 | `coordinator*.go` | 把收件箱中的消息转发到消息表并通知消费者（每个实例都运行）；分区分配，收件箱、消息与心跳的清理（只在 Leader 上运行） |
 | `dbmqserver`、`dbmqclient` | 使消费者经由 gRPC 消费，不访问数据库。协议见 `internal/rpc/dbmq.proto` |

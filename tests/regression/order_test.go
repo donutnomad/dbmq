@@ -86,11 +86,7 @@ func TestAdmin_DeleteTopicWhileSending(t *testing.T) {
 				senders.Go(func() {
 					for ctx.Err() == nil { // Topic 不存在时会报错
 						_ = session.Transaction(func(tx *gorm.DB) error {
-							p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: tx})
-							if err == nil {
-								_, err = p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
-							}
-							return err
+							return dbmq.Send(bg, tx, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
 						})
 					}
 				})

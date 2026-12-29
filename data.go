@@ -45,14 +45,8 @@ type CreateTopicsResult struct {
 
 // ProducerConfig 生产者配置结构
 type ProducerConfig struct {
-	// DB 数据库连接。可以传入已开启的事务，使消息与业务数据一起提交；
-	// 也可以传入按 ctx 返回事务的 DB（写法见 example_test.go 的 txDB），不必为每个事务新建 Producer。
-	// 此时若主机在提交前断电，该事务及其锁会保留到会话的 wait_timeout（默认 8 小时），期间对收件箱执行 DDL 会使所有发送排队，
-	// 须限制 DDL 的 lock_wait_timeout，也可缩短这些会话的 wait_timeout。
-	// 发送后不要只回滚到保存点（如 gorm 的嵌套事务返回错误）而继续执行该事务：REPEATABLE READ 下，MySQL 会锁住收件箱的末尾，
-	// 使所有生产者的发送停顿，直到该事务结束。无法避免时，该事务应使用 READ COMMITTED
-	// 事务中有语句报错时须回滚该事务，不能忽略后继续发送：死锁已使 MySQL 回滚整个事务，其后的消息会各自立即写入。
-	// DSN 的 readTimeout 与连接池的 SetConnMaxIdleTime 见 ConsumerConfig.DB
+	// DB 数据库连接。在业务事务中发送时直接使用函数 Send，不必为每个事务新建 Producer；
+	// 也可以传入按 ctx 返回事务的 DB。DSN 的 readTimeout 与连接池的 SetConnMaxIdleTime 见 ConsumerConfig.DB
 	DB repo.DB
 }
 

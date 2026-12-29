@@ -42,36 +42,16 @@ func ExampleConsumer_CommitMessages() {
 	log.Println(err)
 }
 
-type (
-	txKey  struct{}
-	gormDB = gorm.DB // 避免嵌入的字段名 DB 与方法 DB() 冲突
-)
-
-// txDB 使用 ctx 中的事务，没有时使用连接池
-type txDB struct{ *gormDB }
-
-func (d txDB) WithContext(ctx context.Context) *gorm.DB {
-	if tx, ok := ctx.Value(txKey{}).(*gorm.DB); ok {
-		return tx.WithContext(ctx)
-	}
-	return d.gormDB.WithContext(ctx)
-}
-
 // 消息与业务数据在同一个事务中写入，要么都生效，要么都不生效
-func ExampleProducer_Send_transaction() {
+func ExampleSend() {
 	var db *gorm.DB // 使用方的数据库连接
 	ctx := context.Background()
 
-	producer, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: txDB{db}})
-	if err != nil {
-		log.Fatal(err)
-	}
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Exec("INSERT INTO orders (id) VALUES (?)", 1).Error; err != nil {
 			return err
 		}
-		_, err := producer.Send(context.WithValue(ctx, txKey{}, tx), dbmq.ProducerMessage{Topic: "orders", Key: "1", Value: []byte(`{"id":1}`)})
-		return err
+		return dbmq.Send(ctx, tx, dbmq.ProducerMessage{Topic: "orders", Key: "1", Value: []byte(`{"id":1}`)})
 	})
 	log.Println(err)
 }
