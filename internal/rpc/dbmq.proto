@@ -1,0 +1,133 @@
+syntax = "proto3";
+
+// dbmqserver 与 dbmqclient 之间的协议。所有调用都可以安全地重试。
+// 与消费者直接连接数据库时的仓储接口一一对应，语义见 internal/domain 中各 Repo 的说明
+package dbmq.v1;
+
+option go_package = "github.com/donutnomad/dbmq/internal/rpc";
+
+service Broker {
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  rpc Leave(LeaveRequest) returns (LeaveResponse);
+  rpc GetProgress(GetProgressRequest) returns (GetProgressResponse);
+  // 登记尚无进度的分区的起始位置
+  rpc RegisterProgress(RegisterProgressRequest) returns (RegisterProgressResponse);
+  // 数据库实例已变化或进度已回退时返回 ABORTED，消费者须重新读取进度
+  rpc Commit(CommitRequest) returns (CommitResponse);
+  rpc GetLatestSeqs(GetLatestSeqsRequest) returns (GetLatestSeqsResponse);
+  // 数据库实例已变化时返回 ABORTED，消费者须重新读取进度
+  rpc Fetch(FetchRequest) returns (FetchResponse);
+  // 持续返回有新消息的分区。第一个响应为空，表示已开始监听，之前到达的消息不会通知
+  rpc Watch(WatchRequest) returns (stream WatchResponse);
+}
+
+message Partition {
+  string topic = 1;
+  uint32 partition = 2;
+}
+
+message HeartbeatRequest {
+  string group_id = 1;
+  string consumer_id = 2;
+  repeated string topics = 3;
+  bool register = 4; // 消费者启动后的首次心跳
+}
+
+message HeartbeatResponse {
+  bool found = 1; // 为 false 时其他字段为空
+  uint32 generation_id = 2;
+  repeated Partition assigned = 3;
+  string server_id = 4; // 所在的数据库实例
+}
+
+message LeaveRequest {
+  string group_id = 1;
+  string consumer_id = 2;
+}
+
+message LeaveResponse {}
+
+message GetProgressRequest {
+  string group_id = 1;
+  repeated Partition partitions = 2;
+}
+
+message Progress {
+  Partition partition = 1;
+  int64 seq = 2;       // 最后消费的位置
+  int64 start_seq = 3; // 消费组登记该分区时的位置
+}
+
+message GetProgressResponse {
+  repeated Progress progress = 1;
+  string server_id = 2;
+}
+
+message RegisterProgressRequest {
+  string group_id = 1;
+  uint32 generation_id = 2;
+  repeated Progress progress = 3;
+}
+
+message RegisterProgressResponse {}
+
+message CommitRequest {
+  message Offset {
+    Partition partition = 1;
+    int64 seq = 2;
+    int64 known = 3; // 已知写入过的位置，-1 表示未知
+  }
+  string group_id = 1;
+  uint32 generation_id = 2;
+  string server_id = 3;
+  repeated Offset offsets = 4;
+}
+
+message CommitResponse {
+  repeated Partition stale = 1; // 已有新代际的进度而没有写入的分区
+}
+
+message GetLatestSeqsRequest {
+  repeated Partition partitions = 1;
+}
+
+message GetLatestSeqsResponse {
+  message Latest {
+    Partition partition = 1;
+    int64 seq = 2;
+  }
+  repeated Latest latest = 1;
+}
+
+message FetchRequest {
+  message Position {
+    Partition partition = 1;
+    int64 after_seq = 2;
+    uint32 limit = 3;
+  }
+  string server_id = 1;
+  repeated Position positions = 2;
+}
+
+message Message {
+  int64 id = 1;
+  int64 seq = 2;
+  Partition partition = 3;
+  string key = 4;
+  map<string, string> headers = 5;
+  bytes body = 6;
+  int64 created_at_us = 7; // Unix 微秒
+}
+
+message FetchResponse {
+  repeated Message messages = 1;
+  bool unread = 2; // 还有没读完的
+}
+
+message WatchRequest {
+  repeated Partition partitions = 1;
+}
+
+message WatchResponse {
+  repeated Partition partitions = 1;
+}

@@ -181,26 +181,7 @@ func (m *rebalanceGroupRepo) Delete(_ context.Context, _ string) error {
 	return nil
 }
 
-type rebalanceProgressRepo struct{}
-
-func (rebalanceProgressRepo) GetCommittedOffsets(context.Context, string, []types.PartitionInfo) ([]*consumerprogress.Progress, string, error) {
-	return nil, "", nil
-}
-func (rebalanceProgressRepo) Commit(context.Context, string, uint, string, map[types.PartitionInfo]consumerprogress.Offset) ([]types.PartitionInfo, error) {
-	return nil, nil
-}
-func (rebalanceProgressRepo) BatchCommitOffsetsWithWatermark(context.Context, string, uint, map[types.PartitionInfo]consumerprogress.ProgressWithWatermark) error {
-	return nil
-}
-func (rebalanceProgressRepo) GetLowWatermarks(context.Context, []*topic.Topic) (map[types.PartitionInfo]int64, string, error) {
-	return nil, "", nil
-}
-func (rebalanceProgressRepo) DeleteByGroup(context.Context, string) error {
-	return nil
-}
-func (rebalanceProgressRepo) DeleteByGroupTopicPartition(context.Context, string, string, uint) error {
-	return nil
-}
+type rebalanceProgressRepo struct{ consumerprogress.Repo }
 
 type rebalanceMessageRepo struct{}
 

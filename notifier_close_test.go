@@ -30,7 +30,7 @@ func TestRedisNotifier_Unreachable(t *testing.T) {
 	assert.Less(t, time.Since(start), 100*time.Millisecond)
 	assert.False(t, n.IsHealthy())
 	assert.Error(t, n.Close())
-	assert.Less(t, time.Since(start), notifierCloseTimeout+time.Second)
+	assert.Less(t, time.Since(start), 2*time.Second)
 	require.NoError(t, n.Close())
 	assert.Error(t, n.Subscribe([]types.PartitionInfo{{Topic: "t", Partition: 0}}))
 	require.NoError(t, NewRedisNotifier(nil).Close(), "从未订阅也能关闭")

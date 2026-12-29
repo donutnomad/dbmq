@@ -17,6 +17,17 @@ type Offset struct {
 	Known int64 // 已知写入过的位置，数据库中的小于它说明已经回退；-1 表示未知
 }
 
+// GroupCommit 一个消费组的一次提交
+type GroupCommit struct {
+	GroupID      string
+	GenerationID uint
+	Offsets      map[types.PartitionInfo]Offset
+
+	// 由 Repo.CommitGroups 填写，同 Repo.Commit 的返回值
+	Stale []types.PartitionInfo
+	Err   error
+}
+
 // Repo 消费进度仓储接口
 type Repo interface {
 	// GetCommittedOffsets 获取已提交的消费进度，以及读取时所在的数据库实例。partitions 为空时不查询，serverID 为空
@@ -26,6 +37,8 @@ type Repo interface {
 	// 所在的数据库实例不是 serverID，或数据库中的位置小于已知写入过的位置时返回 ErrLost：此时写入会越过处理结果已丢失的消息。
 	// 其他分区可能已经写入
 	Commit(ctx context.Context, groupID string, generationID uint, serverID string, offsets map[types.PartitionInfo]Offset) (stale []types.PartitionInfo, err error)
+	// CommitGroups 同 Commit，把多个消费组的提交合并写入
+	CommitGroups(ctx context.Context, serverID string, commits []*GroupCommit)
 	// BatchCommitOffsetsWithWatermark 登记尚无进度的分区的起始位置，已有进度的分区保持不变
 	BatchCommitOffsetsWithWatermark(ctx context.Context, groupID string, generationID uint, progressWithWatermarks map[types.PartitionInfo]ProgressWithWatermark) error
 	// GetLowWatermarks 返回各分区的消费低水位线，即在线且订阅了该 Topic 的消费组中最低的消费位置；

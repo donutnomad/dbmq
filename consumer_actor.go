@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
-	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
 	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/pkg/utils"
@@ -55,9 +54,9 @@ type ConsumerActor struct {
 	topics          []string
 
 	// 依赖（接口）
-	heartbeatRepo heartbeat.Repo
-	progressRepo  consumerprogress.Repo
-	messageRepo   message.Repo
+	heartbeatRepo consumerHeartbeatRepo
+	progressRepo  consumerProgressRepo
+	messageRepo   consumerMessageRepo
 	clock         Clock
 	notifier      Notifier
 
@@ -100,21 +99,21 @@ type deliveredState struct {
 type ConsumerActorOption func(*ConsumerActor)
 
 // WithHeartbeatRepo 设置自定义的心跳仓储实现
-func WithHeartbeatRepo(repo heartbeat.Repo) ConsumerActorOption {
+func WithHeartbeatRepo(repo consumerHeartbeatRepo) ConsumerActorOption {
 	return func(a *ConsumerActor) {
 		a.heartbeatRepo = repo
 	}
 }
 
 // WithProgressRepo 设置自定义的消费进度仓储实现
-func WithProgressRepo(repo consumerprogress.Repo) ConsumerActorOption {
+func WithProgressRepo(repo consumerProgressRepo) ConsumerActorOption {
 	return func(a *ConsumerActor) {
 		a.progressRepo = repo
 	}
 }
 
 // WithMessageRepo 设置自定义的消息仓储实现
-func WithMessageRepo(repo message.Repo) ConsumerActorOption {
+func WithMessageRepo(repo consumerMessageRepo) ConsumerActorOption {
 	return func(a *ConsumerActor) {
 		a.messageRepo = repo
 	}

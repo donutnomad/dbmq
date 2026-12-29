@@ -89,30 +89,68 @@ func (r *mysqlRepo) read(ctx context.Context, groupID string, partitions []types
 }
 
 func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uint, serverID string, offsets map[types.PartitionInfo]consumerprogress.Offset) (stale []types.PartitionInfo, err error) {
+	c := &consumerprogress.GroupCommit{GroupID: groupID, GenerationID: generationID, Offsets: offsets}
+	r.CommitGroups(ctx, serverID, []*consumerprogress.GroupCommit{c})
+	return c.Stale, c.Err
+}
+
+func (r *mysqlRepo) CommitGroups(ctx context.Context, serverID string, commits []*consumerprogress.GroupCommit) {
+	accepted, err := r.write(ctx, serverID, commits)
+	for _, c := range commits {
+		if c.Stale, c.Err = nil, err; err == nil && !accepted {
+			c.Stale, c.Err = r.verify(ctx, serverID, c)
+		}
+	}
+}
+
+// write 写入各消费组的进度。accepted 为 false 时可能有没有生效的，须逐个核对
+func (r *mysqlRepo) write(ctx context.Context, serverID string, commits []*consumerprogress.GroupCommit) (accepted bool, err error) {
+	type row struct {
+		types.PartitionInfo
+		commit *consumerprogress.GroupCommit
+	}
+	var rows []row
+	for _, c := range commits {
+		for p := range c.Offsets {
+			rows = append(rows, row{p, c})
+		}
+	}
+	slices.SortFunc(rows, func(a, b row) int { // 固定加锁顺序，避免并发写入互相死锁
+		return cmp.Or(cmp.Compare(a.commit.GroupID, b.commit.GroupID), cmp.Compare(a.Topic, b.Topic), cmp.Compare(a.Partition, b.Partition))
+	})
+
 	// 进度只进不退；旧代际的写入与已知进度已回退的不生效。赋值按顺序生效，generation_id 参与其他列的判断，须最后更新
-	const accepted = "`generation_id` <= `new_generation` AND `last_consumed_seq` >= `known`"
-	for chunk := range slices.Chunk(sortedPartitions(offsets), commitChunkSize) {
+	const valid = "`generation_id` <= `new_generation` AND `last_consumed_seq` >= `known`"
+	accepted = true
+	for chunk := range slices.Chunk(rows, commitChunkSize) {
 		selects := make([]string, len(chunk))
 		args := make([]any, 0, len(chunk)*6+1)
-		for i, p := range chunk {
+		for i, row := range chunk {
+			offset := row.commit.Offsets[row.PartitionInfo]
 			selects[i] = "SELECT ? AS `group_id`, ? AS `topic`, ? AS `partition`, ? AS `new_seq`, ? AS `known`, ? AS `new_generation`"
-			args = append(args, groupID, p.Topic, p.Partition, offsets[p].Seq, offsets[p].Known, generationID)
+			args = append(args, row.commit.GroupID, row.Topic, row.Partition, offset.Seq, offset.Known, row.commit.GenerationID)
 		}
 		// 单条语句自动提交，锁不跨越网络往返：否则中途主机断电会使进度行一直被锁住，接手的消费者无法提交
 		result := r.db.WithContext(ctx).Exec("INSERT"+interfaces.LockWaitHint(ctx)+" INTO "+ProgressPO{}.TableName()+
 			" (`group_id`, `topic`, `partition`, `last_consumed_seq`, `generation_id`, `updated_at`)"+
 			" SELECT `group_id`, `topic`, `partition`, `new_seq`, `new_generation`, NOW(3) FROM ("+strings.Join(selects, " UNION ALL ")+") AS v"+
 			" WHERE ? IN ('', @@server_uuid)"+
-			" ON DUPLICATE KEY UPDATE `last_consumed_seq` = IF("+accepted+", GREATEST(`last_consumed_seq`, `new_seq`), `last_consumed_seq`),"+
-			" `updated_at` = IF("+accepted+", NOW(3), `updated_at`), `generation_id` = IF("+accepted+", `new_generation`, `generation_id`)",
+			" ON DUPLICATE KEY UPDATE `last_consumed_seq` = IF("+valid+", GREATEST(`last_consumed_seq`, `new_seq`), `last_consumed_seq`),"+
+			" `updated_at` = IF("+valid+", NOW(3), `updated_at`), `generation_id` = IF("+valid+", `new_generation`, `generation_id`)",
 			append(args, serverID)...)
 		if result.Error != nil {
-			return nil, result.Error
+			return false, result.Error
 		}
-		if result.RowsAffected == int64(2*len(chunk)) { // 每个更新的行计为 2，新增的为 1，没有改变的为 0 或 1（clientFoundRows）
-			continue
-		}
-		rows, id, err := r.read(ctx, groupID, chunk)
+		// 每个更新的行计为 2，新增的为 1，没有改变的为 0 或 1（clientFoundRows）
+		accepted = accepted && result.RowsAffected == int64(2*len(chunk))
+	}
+	return accepted, nil
+}
+
+// verify 读取进度，核对 c 是否已经生效
+func (r *mysqlRepo) verify(ctx context.Context, serverID string, c *consumerprogress.GroupCommit) (stale []types.PartitionInfo, err error) {
+	for chunk := range slices.Chunk(sortedPartitions(c.Offsets), commitChunkSize) {
+		rows, id, err := r.read(ctx, c.GroupID, chunk)
 		if err != nil {
 			return nil, err
 		}
@@ -122,10 +160,10 @@ func (r *mysqlRepo) Commit(ctx context.Context, groupID string, generationID uin
 		progress := lo.KeyBy(rows, (*consumerprogress.Progress).PartitionInfo)
 		for _, p := range chunk {
 			// 读不到的：Topic 已用只差重音、尾部空格的名称重建，而消费者尚未得知
-			if c := progress[p]; c == nil || c.GenerationID > generationID {
+			if current := progress[p]; current == nil || current.GenerationID > c.GenerationID {
 				stale = append(stale, p)
-			} else if c.LastConsumedSeq < offsets[p].Seq {
-				return nil, fmt.Errorf("%w: progress of %s-%d went back to %d", consumerprogress.ErrLost, p.Topic, p.Partition, c.LastConsumedSeq)
+			} else if current.LastConsumedSeq < c.Offsets[p].Seq {
+				return nil, fmt.Errorf("%w: progress of %s-%d went back to %d", consumerprogress.ErrLost, p.Topic, p.Partition, current.LastConsumedSeq)
 			}
 		}
 	}
@@ -194,7 +232,7 @@ func FillPartitions(db *gorm.DB, topicName string, partitionCount uint) error {
 	return nil
 }
 
-// sortedPartitions 固定加锁顺序，避免并发写入互相死锁
+// sortedPartitions 固定加锁顺序，同 write
 func sortedPartitions[V any](m map[types.PartitionInfo]V) []types.PartitionInfo {
 	return slices.SortedFunc(maps.Keys(m), func(a, b types.PartitionInfo) int {
 		return cmp.Or(cmp.Compare(a.Topic, b.Topic), cmp.Compare(a.Partition, b.Partition))

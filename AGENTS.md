@@ -58,6 +58,7 @@ DBMQ_TEST_MYSQL_DSN='user:pass@tcp(host:3306)/' DBMQ_TEST_REDIS_ADDR='host:6379'
 # 部分用例有时间上限，机器或数据库繁忙（写入停顿 1 秒以上）时会误报，须空闲时重跑确认
 # 另设 DBMQ_TEST_REDIS_CLUSTER_ADDRS='host:7000,host:7001' 可运行 Redis Cluster 用例
 
+(cd internal/rpc && go generate ./...)   # 修改 dbmq.proto 后重新生成，须先安装 protoc、protoc-gen-go@v1.36.11 与 protoc-gen-go-grpc@v1.6.2
 cd dbmqapi && go tool gogen ./...        # 修改 dbmqapi/*.go 的 @GET/@POST 注解或接口签名后重新生成
 cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 ./build-single-html.sh                   # 修改前端后重新构建内嵌页面并提交
@@ -76,6 +77,7 @@ cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 | `producer.go` | 把消息写入收件箱 `mq_inbox`，可在使用方的事务中 |
 | `consumer*.go` | 消费者。`ConsumerActor` 的状态只在主循环中修改；拉取与提交在调用者 goroutine 中访问数据库 |
 | `coordinator*.go` | 把收件箱中的消息转发到消息表并通知消费者（每个实例都运行）；分区分配，收件箱、消息与心跳的清理（只在 Leader 上运行） |
+| `dbmqserver`、`dbmqclient` | 使消费者经由 gRPC 消费，不访问数据库。协议见 `internal/rpc/dbmq.proto` |
 | `internal/domain`、`internal/repo` | 单表读写：接口在 domain，实现在 repo，返回领域实体 |
 | `internal/query` | 跨表与统计查询，只读，直接返回 DTO |
 | `internal/interfaces` | 数据库连接的封装 |
@@ -119,6 +121,16 @@ cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 - 各分区的位置用 `UNION ALL` 合并查询，**不要改回逐分区查询**：分区多、网络延迟高时会一直超时
 - 没有积压时，两次投递至少间隔 `MinPollInterval`，否则每条消息都会唤醒所有消费组。分区特别多、数据库负担高时可以调大
 - 分区首次分配时登记起始位置，已有进度时不得改变，并以数据库中的为准，否则 latest 策略会跳过消息
+
+## 经由 dbmqserver 消费
+
+- 目的是减少数据库的负担：每条消息只读取一次，放在内存中供所有消费组使用（`messagerepo.Recent`）；各消费组的提交合并写入（`committer`）。100 个消费组、每秒 50 条消息时，每秒的语句由约 1800 条降为 500 条
+- 消费者仍是 `ConsumerActor`，只是把仓储与通知换成 gRPC 实现。server 不保存消费者的状态，可以运行多个。**不要在 server 中另外实现分区分配、重新投递等逻辑**
+- 发送不经过 server：消息须与业务数据在同一个事务中写入收件箱
+- `Recent` 按批次的 ID 读取新批次：它在持有计数行的锁期间分配，顺序就是提交的顺序。每次都核对上次读到的最后一个批次是否还在，否则清空内存重新开始：主库切换或断电丢失最近的事务后，新批次的 ID 可能更小，不核对会漏掉它们
+- 每个分区的 `floor` 之后的消息都在内存中，从更早的位置拉取时查询数据库。超过 2 秒没有读到最新的消息时也直接查询，不能当作没有新消息
+- 客户端只使用其中一个 server（`pick_first`），**不要改为轮流使用**：各 server 读到新消息的时刻略有先后，收到通知后可能拉取不到，要多等一次空闲检查
+- 客户端须设置重连间隔的上限与接收消息的大小：gRPC 默认最长等 2 分钟才重连，默认拒收大于 4MB 的响应
 
 ## 主库故障切换
 
@@ -180,6 +192,14 @@ cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 - `HeartbeatTimeout` 须明显大于所有消费者的 `HeartbeatInterval`（默认 30 秒与 3 秒），否则成员反复被判为离线，消费停摆
 - `InitDB` 创建默认锁表；`LockTable` 使用其他表名时，先调用 `AdminClient.InitLeaderLock`
 - `NodeAddr` 会附加随机后缀，**不要去掉**：两个实例标识相同时都会成为 Leader
+
+## dbmqserver
+
+- 消费组较多时使用：`cmd/dbmq-server` 可独立运行，也可以在自己的程序中使用 `dbmqserver` 包。自带协调器，不需要另外部署；至少运行两个
+- 消费者用 `dbmqclient.New` 与 `Client.NewConsumer` 代替 `dbmq.NewConsumer`，其余代码不变。可以逐个服务切换，与直接连接数据库的消费者可同时存在；后者启用了 Redis 通知的，`Config.Coordinator.Redis` 也须设置
+- server 正常停止时，消费者立即改用其他的；server 所在主机断电时约需 15 秒，因此 `HeartbeatTimeout` 不要小于默认值
+- 消费者不连接数据库，在业务事务中提交进度时不会报错：须先提交业务事务，再提交进度
+- 不加密时令牌以明文传输，经过不可信的网络时须设置 TLS
 
 ## 监控
 

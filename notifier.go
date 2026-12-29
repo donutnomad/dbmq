@@ -11,155 +11,41 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/donutnomad/dbmq/internal/notify"
 	"github.com/donutnomad/dbmq/internal/types"
-	"github.com/donutnomad/dbmq/logger"
 	"github.com/redis/go-redis/v9"
 	"github.com/samber/lo"
 )
 
 // RedisNotifier 基于 Redis PubSub 的 Notifier 实现
+type RedisNotifier = notify.Notifier
+
+// pubsubIdle 空闲多久后探测连接；探测后同样时间内仍无应答，则认为连接已失效
+const pubsubIdle = 3 * time.Second
+
+// NewRedisNotifier 创建一个新的 RedisNotifier。
 //
 // 使用普通的 PUBLISH/SUBSCRIBE，Redis Cluster 会把消息广播到所有节点，因此无论订阅在哪个节点都能收到。
 // 不使用 SPUBLISH/SSUBSCRIBE：一个消费者的多个分区位于不同 slot，而一条连接只能订阅同一节点上的分片频道；
 // 且需先探测 Redis 版本，探测失败时发布端与订阅端可能选用不同的命令，通知从此失效。
-//
-// 所有网络操作都在后台 goroutine 中进行：Subscribe 由消费者的主循环调用，Redis 不通时不能阻塞它，否则会耽误心跳。
-// 订阅生效前后到达的通知可能丢失，因此每次生效都会唤醒一次等待者，由其重新检查。
-type RedisNotifier struct {
-	redis   redis.UniversalClient
-	healthy atomic.Bool
-
-	mu       sync.Mutex
-	channels map[string]struct{} // 要订阅的频道
-	changed  chan struct{}       // channels 变化时关闭并重建
-	exited   chan struct{}       // 后台 goroutine 退出后关闭；未启动时为 nil
-
-	notifyCh chan types.PartitionInfo
-	done     chan struct{}
-	closed   atomic.Bool
-}
-
-const (
-	// pubsubIdle 空闲多久后探测连接；探测后同样时间内仍无应答，则认为连接已失效
-	pubsubIdle = 3 * time.Second
-	// pubsubRetry 订阅失败或连接断开后的重连间隔
-	pubsubRetry = 500 * time.Millisecond
-	// notifierCloseTimeout Close 等待后台 goroutine 退出的时间上限。Redis 不通时，go-redis 可能长时间不返回
-	notifierCloseTimeout = time.Second
-)
-
-// NewRedisNotifier 创建一个新的 RedisNotifier
 func NewRedisNotifier(client redis.UniversalClient) *RedisNotifier {
-	return &RedisNotifier{
-		redis:    client,
-		channels: make(map[string]struct{}),
-		changed:  make(chan struct{}),
-		notifyCh: make(chan types.PartitionInfo, 100),
-		done:     make(chan struct{}),
-	}
+	return notify.New(func(ctx context.Context, partitions []types.PartitionInfo, ready func(), notify func(types.PartitionInfo)) error {
+		return receiveRedis(ctx, client, partitionToChannels(partitions), ready, notify)
+	})
 }
 
-// Subscribe 订阅指定分区的通知，在后台生效
-func (n *RedisNotifier) Subscribe(partitions []types.PartitionInfo) error {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-
-	if n.closed.Load() {
-		return fmt.Errorf("notifier is closed")
-	}
-	before := len(n.channels)
-	for _, c := range partitionToChannels(partitions) {
-		n.channels[c] = struct{}{}
-	}
-	n.channelsChanged(before)
-	if n.exited == nil && len(n.channels) > 0 {
-		n.exited = make(chan struct{})
-		go n.run()
-	}
-	return nil
-}
-
-// Unsubscribe 取消订阅指定分区的通知，在后台生效
-func (n *RedisNotifier) Unsubscribe(partitions []types.PartitionInfo) error {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-
-	before := len(n.channels)
-	for _, c := range partitionToChannels(partitions) {
-		delete(n.channels, c)
-	}
-	n.channelsChanged(before)
-	return nil
-}
-
-// channelsChanged 频道数量与之前不同时唤醒后台 goroutine，调用时须持有 mu
-func (n *RedisNotifier) channelsChanged(before int) {
-	if len(n.channels) != before {
-		close(n.changed)
-		n.changed = make(chan struct{})
-	}
-}
-
-// run 按 channels 维持订阅，直到 Close
-func (n *RedisNotifier) run() {
-	defer close(n.exited)
-	defer close(n.notifyCh)
-	logged := false
-	for {
-		n.mu.Lock()
-		channels, changed := lo.Keys(n.channels), n.changed
-		n.mu.Unlock()
-
-		var retry <-chan time.Time
-		if len(channels) > 0 {
-			err := n.receive(channels, changed)
-			if n.healthy.Swap(false) {
-				n.wake() // 此后收不到通知，等待者须改为定期检查
-				logged = false
-			}
-			if err != nil && !logged { // 每次失效只记录一次
-				logger.GetLogger().Warn("Redis 通知订阅失效，恢复之前新消息可能延迟数秒才被发现", "component", "notifier", "error", err)
-				logged = true
-			}
-			retry = time.After(pubsubRetry)
-		}
-		select {
-		case <-n.done:
-			return
-		case <-changed:
-		case <-retry:
-		}
-	}
-}
-
-// receive 订阅频道并接收通知，直到连接失效、频道变化或 Close。
-// 不使用 go-redis 的 PubSub.Channel：它只在 PING 写入失败时重连，对端断电或挂起而连接未断开时会一直收不到通知。
-// 仅在连接失效时返回错误。
-func (n *RedisNotifier) receive(channels []string, changed <-chan struct{}) error {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	pubsub := n.redis.Subscribe(ctx, channels...)
-	stop := make(chan struct{})
-	go func() {
-		select {
-		case <-n.done:
-		case <-changed:
-		case <-stop:
-		}
-		cancel()
-		_ = pubsub.Close() // 使阻塞中的 Receive 返回
-	}()
-	defer close(stop)
+// receiveRedis 不使用 go-redis 的 PubSub.Channel：它只在 PING 写入失败时重连，对端断电或挂起而连接未断开时会一直收不到通知
+func receiveRedis(ctx context.Context, client redis.UniversalClient, channels []string, ready func(), notify func(types.PartitionInfo)) error {
+	pubsub := client.Subscribe(ctx, channels...)
+	defer pubsub.Close()
+	defer context.AfterFunc(ctx, func() { _ = pubsub.Close() })() // 使阻塞中的 Receive 返回
 
 	confirmed, pinged := 0, false
 	for {
 		msg, err := pubsub.ReceiveTimeout(ctx, pubsubIdle)
 		if err != nil {
 			var netErr net.Error
-			if ctx.Err() != nil {
-				return nil
-			}
-			if pinged || !errors.As(err, &netErr) || !netErr.Timeout() || pubsub.Ping(ctx) != nil {
+			if ctx.Err() != nil || pinged || !errors.As(err, &netErr) || !netErr.Timeout() || pubsub.Ping(ctx) != nil {
 				return err
 			}
 			pinged = true
@@ -169,8 +55,7 @@ func (n *RedisNotifier) receive(channels []string, changed <-chan struct{}) erro
 		switch m := msg.(type) {
 		case *redis.Subscription:
 			if confirmed++; confirmed == len(channels) {
-				n.healthy.Store(true)
-				n.wake()
+				ready()
 			}
 		case *redis.Pong:
 			// Redis 按顺序应答，此时还未确认说明没有订阅：写 SUBSCRIBE 时连接恰好被重置，go-redis 会重连但不再订阅
@@ -178,56 +63,11 @@ func (n *RedisNotifier) receive(channels []string, changed <-chan struct{}) erro
 				return errors.New("subscription was lost while reconnecting")
 			}
 		case *redis.Message:
-			partition, err := channelToPartition(m.Channel)
-			if err != nil {
-				continue // 忽略无法解析的消息
-			}
-			select {
-			case n.notifyCh <- partition:
-			default:
-				// channel 已满，丢弃消息
+			if partition, err := channelToPartition(m.Channel); err == nil { // 忽略无法解析的消息
+				notify(partition)
 			}
 		}
 	}
-}
-
-func (n *RedisNotifier) wake() {
-	select {
-	case n.notifyCh <- types.PartitionInfo{}:
-	default:
-	}
-}
-
-// NotifyCh 返回通知 channel
-func (n *RedisNotifier) NotifyCh() <-chan types.PartitionInfo {
-	return n.notifyCh
-}
-
-// Close 关闭 notifier
-func (n *RedisNotifier) Close() error {
-	if !n.closed.CompareAndSwap(false, true) {
-		return nil // 已经关闭
-	}
-	close(n.done)
-
-	n.mu.Lock()
-	exited := n.exited
-	n.mu.Unlock()
-	if exited == nil {
-		close(n.notifyCh)
-		return nil
-	}
-	select {
-	case <-exited:
-		return nil
-	case <-time.After(notifierCloseTimeout):
-		return errors.New("redis is not responding, the subscription will be closed in the background")
-	}
-}
-
-// IsHealthy 返回连接是否健康
-func (n *RedisNotifier) IsHealthy() bool {
-	return n.healthy.Load() && !n.closed.Load()
 }
 
 // notifyChannel 构造 Pub/Sub 通知频道名（协调器发布与消费者订阅共用，保证两端一致）

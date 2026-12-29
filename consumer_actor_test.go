@@ -134,7 +134,7 @@ func (m *mockHeartbeatRepo) getUpsertCallCount() int {
 
 // ========== Mock Progress Repo Implementation ==========
 
-// mockProgressRepo implements consumerprogress.Repo for testing
+// mockProgressRepo implements consumerProgressRepo for testing
 type mockProgressRepo struct {
 	mu sync.Mutex
 
@@ -308,9 +308,9 @@ func newMockConsumerRepos() *mockConsumerRepos {
 
 // Compile-time check that mocks implement interfaces
 var (
-	_ heartbeat.Repo        = (*mockHeartbeatRepo)(nil)
-	_ consumerprogress.Repo = (*mockProgressRepo)(nil)
-	_ message.Repo          = (*mockMessageRepo)(nil)
+	_ heartbeat.Repo       = (*mockHeartbeatRepo)(nil)
+	_ consumerProgressRepo = (*mockProgressRepo)(nil)
+	_ message.Repo         = (*mockMessageRepo)(nil)
 )
 
 // ========== Test Cases ==========

@@ -8,9 +8,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
-	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
-	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/logger"
 	"github.com/samber/lo"
@@ -34,7 +31,7 @@ type ConsumerOption func(*ConsumerActor)
 
 // WithConsumerRepos 设置自定义的数据访问层实现
 // 主要用于单元测试时注入 mock 实现
-func WithConsumerRepos(heartbeatRepo heartbeat.Repo, progressRepo consumerprogress.Repo, messageRepo message.Repo) ConsumerOption {
+func WithConsumerRepos(heartbeatRepo consumerHeartbeatRepo, progressRepo consumerProgressRepo, messageRepo consumerMessageRepo) ConsumerOption {
 	return func(a *ConsumerActor) {
 		a.heartbeatRepo = heartbeatRepo
 		a.progressRepo = progressRepo
