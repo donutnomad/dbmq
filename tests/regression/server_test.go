@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"math/big"
 	mathrand "math/rand/v2"
 	"net"
@@ -344,6 +345,78 @@ func TestServer_LastBatchesLost(t *testing.T) {
 	require.NoError(t, db.Exec("ALTER TABLE mq_message_batches AUTO_INCREMENT = 1").Error)
 	sent = append(sent, send(t, p, "t", 5)...)
 	require.Eventually(t, func() bool { return len(received.missing(sent)) == 0 }, 20*time.Second, 50*time.Millisecond)
+}
+
+// 数据库的带宽较低时，出现积压后仍能读完，之后的新消息照常通知，不会一直重复读取同一页。
+func TestServer_SlowDatabaseNetwork(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 4, nil)
+	slow := openWith(t, db, func(cfg *mysqldriver.Config) { cfg.Addr = throttle(t, cfg.Addr, 1<<20) })
+	recent := messagerepo.NewRecent(interfaces.Plain(slow))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); recent.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	watcher := recent.Watch([]types.PartitionInfo{{Topic: "last"}})
+	defer watcher.Close()
+	<-watcher.C() // 已开始读取
+	watcher.Take()
+
+	p := newProducer(t, db)
+	for range 10 {
+		_, err := p.SendBatch(context.Background(), lo.Times(50, func(int) dbmq.ProducerMessage {
+			return dbmq.ProducerMessage{Topic: "t", Value: []byte(`"` + strings.Repeat("x", 20<<10) + `"`)}
+		})...)
+		require.NoError(t, err)
+	}
+	createTopic(t, db, "last", 1, nil)
+	send(t, p, "last", 1)
+	relayAll(t, db)
+	select {
+	case <-watcher.C():
+	case <-time.After(30 * time.Second): // 10MB 约需 10 秒
+		t.Fatal("一直没有读到最后的消息")
+	}
+}
+
+// throttle 转发到 addr，各连接合计每秒最多返回 rate 字节
+func throttle(t *testing.T, addr string, rate int) string {
+	proxy, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = proxy.Close() })
+	var mu sync.Mutex
+	go func() {
+		for {
+			client, err := proxy.Accept()
+			if err != nil {
+				return
+			}
+			server, err := net.Dial("tcp", addr)
+			if err != nil {
+				_ = client.Close()
+				continue
+			}
+			go func() { _, _ = io.Copy(server, client); _ = server.Close() }()
+			go func() {
+				defer func() { _ = client.Close() }()
+				for buf := make([]byte, 16<<10); ; {
+					n, err := server.Read(buf)
+					if err != nil {
+						return
+					}
+					mu.Lock()
+					time.Sleep(time.Duration(n) * time.Second / time.Duration(rate))
+					mu.Unlock()
+					if _, err := client.Write(buf[:n]); err != nil {
+						_ = server.Close()
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return proxy.Addr().String()
 }
 
 // 大于 gRPC 默认上限（4MB）与内存中单次读取上限的消息也能消费，不影响其他消息。

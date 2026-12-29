@@ -21,7 +21,7 @@ const (
 	recentTimeout  = 5 * time.Second       // 单次读取的时限
 	recentBackoff  = time.Second           // 读取失败后的重试间隔
 	recentBatches  = 100                   // 一次读取的批次数
-	recentMaxLoad  = 8 << 20               // 一次读取的消息体总字节数
+	recentMaxLoad  = 2 << 20               // 一次读取的消息体总字节数。须能在时限内传输完，否则一直重复读取同一页；更大的批次不读取
 
 	recentMaxAge   = 10 * time.Second // 消息在内存中保留的时间。已删除的 Topic 的消息在此期间仍可能被读到，因此不宜太长
 	recentMaxBytes = 64 << 20         // 内存中的消息的总字节数
@@ -120,7 +120,7 @@ func (r *Recent) load(ctx context.Context) (more bool, err error) {
 	var batches []BatchPO
 	size := int64(0)
 	for _, row := range rows {
-		if n := loadSize(row.BatchPO); n <= recentMaxLoad { // 更大的不读取，消费者拉取时查询数据库
+		if n := loadSize(row.BatchPO); n <= recentMaxLoad { // 其余的由消费者拉取时查询数据库
 			if size += n; size > recentMaxLoad {
 				more = true
 				break
