@@ -2,6 +2,7 @@ package dbmq
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
+	"github.com/donutnomad/dbmq/internal/repo/inboxrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
 	"github.com/samber/lo"
@@ -189,11 +191,15 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 	for previous := int64(math.MaxInt64); ; {
 		var deleted int64
 		for _, topicName := range topicNames {
+			pending, err := inboxrepo.DeleteTopic(ac.db.WithContext(ctx), topicName)
+			if err != nil {
+				return fmt.Errorf("failed to delete inbox messages for topic %s: %w", topicName, err)
+			}
 			n, err := messagerepo.DeleteTopicMessages(ctx, ac.db, topicName)
 			if err != nil {
 				return fmt.Errorf("failed to delete messages for topic %s: %w", topicName, err)
 			}
-			deleted += n
+			deleted += pending + n
 		}
 		if deleted < 1000 || deleted >= previous {
 			break
@@ -214,7 +220,10 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 			return fmt.Errorf("failed to find subscribers: %w", err)
 		}
 		for _, topicName := range topicNames {
-			// 1. 删除上一步之后新写入的消息
+			// 1. 删除上一步之后新写入的消息。先删收件箱，见 inboxrepo.DeleteTopic
+			if _, err := inboxrepo.DeleteTopic(tx, topicName); err != nil {
+				return fmt.Errorf("failed to delete inbox messages for topic %s: %w", topicName, err)
+			}
 			if err := messagerepo.DeleteTopicRemainder(tx, topicName); err != nil {
 				return fmt.Errorf("failed to delete messages for topic %s: %w", topicName, err)
 			}
@@ -240,7 +249,9 @@ func (ac *AdminClient) DeleteTopics(ctx context.Context, topicNames []string) er
 	}
 	// 与正在写入的事务加锁顺序不同，可能死锁
 	db := ac.db.WithContext(ctx)
-	return interfaces.RetryDeadlock(db, func() error { return db.Transaction(deleteAll) })
+	return interfaces.RetryDeadlock(db, func() error {
+		return db.Transaction(deleteAll, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	})
 }
 
 // TopicDescription Topic描述信息

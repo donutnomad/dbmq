@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"fmt"
+
 	"github.com/donutnomad/dbmq"
 	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
@@ -84,11 +86,11 @@ func TestReadOnly_API(t *testing.T) {
 	call := newAPI(t, replica)
 
 	assert.Equal(t, http.StatusOK, call("GET", "/topics", "", nil))
-	resend := `{"messages":[{"topic":"t","messageId":1}]}`
+	resend := fmt.Sprintf(`{"messages":[{"topic":"t","messageId":%d}]}`, lastID(t, db))
 	assert.Equal(t, http.StatusInternalServerError, call("POST", "/messages/resend", resend, nil))
 	pool.readOnly.Store(false)
 	assert.Equal(t, http.StatusOK, call("POST", "/messages/resend", resend, nil))
-	assert.EqualValues(t, 2, countRows(t, db, "mq_messages"))
+	assert.EqualValues(t, 1, pendingIn(t, db))
 }
 
 // 数据库尚未就绪时，创建不得失败，由之后的操作重试
@@ -103,7 +105,7 @@ func TestReadOnly_DatabaseDown(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// 账号有 SUPER 权限时能写入只读实例：协调器在恢复可写之前不得选主和编号，否则会破坏主从一致
+// 账号有 SUPER 权限时能写入只读实例：协调器在恢复可写之前不得选主和转发，否则会破坏主从一致
 func TestReadOnly_Coordinator(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -151,7 +153,7 @@ func TestReadOnly_Coordinator(t *testing.T) {
 	}
 	send(t, newProducer(t, db), "t", 1)
 	time.Sleep(1500 * time.Millisecond)
-	assert.Len(t, seqsOf(t, db, "t", 0), 1, "已停止的不得继续编号")
+	assert.Len(t, seqsOf(t, db, "t", 0), 1, "已停止的不得继续转发")
 }
 
 // 业务事务占满连接池，并在其中新建 Producer：不得等待空闲连接，否则每次都要等到超时，期间事务一直持有锁
@@ -171,7 +173,7 @@ func TestReadOnly_PoolSaturated(t *testing.T) {
 		return err
 	}))
 	assert.Less(t, time.Since(start), 2*time.Second)
-	assert.EqualValues(t, 1, countRows(t, db, "mq_messages"))
+	assert.EqualValues(t, 1, pendingIn(t, db))
 }
 
 // demotedConnector 建立的第一个连接连着已降级为只读的旧主库，之后的连着新主库

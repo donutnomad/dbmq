@@ -26,6 +26,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/consumergrouprepo"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
+	"github.com/donutnomad/dbmq/internal/repo/inboxrepo"
 	"github.com/donutnomad/dbmq/internal/repo/manualassignmentrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
@@ -47,15 +48,9 @@ func dbName(t *testing.T, db *gorm.DB) string {
 	return name
 }
 
-// freezingProxy 转发 MySQL 流量。客户端发出包含 trigger 的内容后停止转发且不关闭连接，
-// 等价于客户端主机断电：服务器收不到断开信号。返回代理地址和冻结信号
-func freezingProxy(t *testing.T, server, trigger string) (string, <-chan struct{}) {
-	t.Helper()
-	return faultyProxy(t, server, trigger, true)
-}
-
-// faultyProxy 同 freezingProxy；all 为 false 时只有发出 trigger 的那条连接静默，其他连接与新连接正常，
-// 等价于防火墙丢弃了该会话
+// faultyProxy 转发 MySQL 流量。客户端发出包含 trigger 的内容后停止转发且不关闭连接，等价于客户端主机断电：
+// 服务器收不到断开信号。返回代理地址和停止转发的信号。
+// all 为 false 时只有发出 trigger 的那条连接静默，其他连接与新连接正常，等价于防火墙丢弃了该会话
 func faultyProxy(t *testing.T, server, trigger string, all bool) (string, <-chan struct{}) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -121,37 +116,6 @@ func faultyProxy(t *testing.T, server, trigger string, all bool) (string, <-chan
 		}
 	}()
 	return ln.Addr().String(), signal
-}
-
-// 编号途中主机断电，其他实例必须能立即继续编号，否则整个队列停止消费直到 wait_timeout（默认 8 小时）。
-func TestSequencer_HostLostWhileAssigning(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 1, nil)
-	cfg, err := mysqldriver.ParseDSN(os.Getenv(envMySQLDSN))
-	require.NoError(t, err)
-	server := cfg.Addr
-	addr, frozen := freezingProxy(t, server, "UPDATE mq_message_")
-	cfg.Addr, cfg.DBName, cfg.ParseTime = addr, dbName(t, db), true
-	lost, err := gorm.Open(mysql.Open(cfg.FormatDSN()), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	require.NoError(t, err)
-
-	send(t, newProducer(t, db), "t", 3)
-	ctx, cancel := context.WithCancel(bg)
-	defer cancel()
-	go func() { _, _ = messagerepo.New(lost).AssignSeqs(ctx, 100) }()
-	select {
-	case <-frozen:
-	case <-time.After(10 * time.Second):
-		t.Fatal("未执行到编号语句")
-	}
-	send(t, newProducer(t, db), "t", 3)
-	ctx, cancelAssign := context.WithTimeout(bg, 10*time.Second)
-	defer cancelAssign()
-	for len(seqsOf(t, db, "t", 0)) < 6 {
-		_, err := messagerepo.New(db).AssignSeqs(ctx, 100)
-		require.NoError(t, err, "健康的实例无法编号")
-	}
 }
 
 // 单条写入执行后主机随即断电，不得留下未结束的事务：遗留的行锁会保留到 wait_timeout（默认 8 小时）。
@@ -223,15 +187,12 @@ func openFaulty(t *testing.T, db *gorm.DB, trigger string, all bool) (*gorm.DB, 
 // 所有操作都须按 ctx 的期限返回，包括正在提交的事务，此后同一连接池须能继续使用。
 func TestContext_HonoredWhenConnectionSilent(t *testing.T) {
 	t.Parallel()
-	const (
-		commit         = "autocommit = 1"
-		explicitCommit = "\x03COMMIT" // 0x03 为 COM_QUERY，避免匹配到 READ UNCOMMITTED
-	)
+	const commit = "autocommit = 1"
 	for name, c := range map[string]struct {
 		trigger string
 		op      func(ctx context.Context, db *gorm.DB) error
 	}{
-		"发送": {commit, func(ctx context.Context, db *gorm.DB) error {
+		"发送": {"INTO mq_inbox", func(ctx context.Context, db *gorm.DB) error {
 			p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db})
 			if err == nil {
 				_, err = p.Send(ctx, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
@@ -242,8 +203,8 @@ func TestContext_HonoredWhenConnectionSilent(t *testing.T) {
 			_, err := consumergrouprepo.New(interfaces.Plain(db)).IncrementAndUpdateAssignments(ctx, "g", nil)
 			return err
 		}},
-		"编号": {explicitCommit, func(ctx context.Context, db *gorm.DB) error {
-			_, err := messagerepo.New(interfaces.Plain(db)).AssignSeqs(ctx, 100)
+		"转发": {commit, func(ctx context.Context, db *gorm.DB) error {
+			_, _, err := inboxrepo.New(interfaces.Plain(db)).Relay(ctx, 100)
 			return err
 		}},
 		"回滚": {"ROLLBACK", func(ctx context.Context, db *gorm.DB) error {
@@ -339,7 +300,7 @@ func TestAPI_SummaryWaitsForSlowLag(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	send(t, newProducer(t, db), "t", 3)
-	assignAll(t, db)
+	relayAll(t, db)
 	generation, err := consumergrouprepo.New(db).IncrementGenerationID(bg, "g")
 	require.NoError(t, err)
 	require.NoError(t, commitAt(bg, consumerprogressrepo.New(db), "g", generation, types.PartitionInfo{Topic: "t"}, 0))
@@ -374,49 +335,32 @@ func TestAPI_SummaryWaitsForSlowLag(t *testing.T) {
 // 只读快照中途主机断电时，遗留的快照会使整个数据库停止 purge，须很快释放。
 func TestSnapshot_HostLostReleased(t *testing.T) {
 	t.Parallel()
-	for name, c := range map[string]struct {
-		trigger string
-		op      func(ctx context.Context, db *gorm.DB) error
-	}{
-		"编号": {"FROM mq_message_sequence", func(ctx context.Context, db *gorm.DB) error {
-			_, err := messagerepo.New(interfaces.Plain(db)).AssignSeqs(ctx, 100)
-			return err
-		}},
-		"统计": {"mq_consumer_group_progress", func(ctx context.Context, db *gorm.DB) error {
-			_, err := query.NewConsumerQuery(interfaces.Plain(db)).GetStaleProgress(ctx, 5)
-			return err
-		}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			db := newDB(t)
-			createTopic(t, db, "t", 1, nil)
-			send(t, newProducer(t, db), "t", 1)
-			lost, fired := openFaulty(t, db, c.trigger, true)
-			ctx, cancel := context.WithCancel(bg)
-			defer cancel()
-			go func() { _ = c.op(ctx, lost) }()
-			select {
-			case <-fired:
-			case <-time.After(10 * time.Second):
-				t.Fatal("未执行到该语句")
-			}
-			time.Sleep(time.Second) // 等待服务器执行完该语句
-			assert.Eventually(t, func() bool { return openTransactions(t, db) == 0 }, 25*time.Second, 500*time.Millisecond, "遗留了快照")
-		})
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	send(t, newProducer(t, db), "t", 1)
+	lost, fired := openFaulty(t, db, "mq_consumer_group_progress", true)
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	go func() { _, _ = query.NewConsumerQuery(interfaces.Plain(lost)).GetStaleProgress(ctx, 5) }()
+	select {
+	case <-fired:
+	case <-time.After(10 * time.Second):
+		t.Fatal("未执行到该语句")
 	}
+	time.Sleep(time.Second) // 等待服务器执行完该语句
+	assert.Eventually(t, func() bool { return openTransactions(t, db) == 0 }, 25*time.Second, 500*time.Millisecond, "遗留了快照")
 }
 
-// 生产者发送中途主机断电后，对消息表执行 DDL 不得长时间等待：等待期间该表的所有读写都会排在它后面，收发全部停摆。
+// 生产者发送中途主机断电后，对收件箱执行 DDL 不得长时间等待：等待期间该表的所有读写都会排在它后面，发送全部停顿。
 func TestProducer_HostLostThenDDL(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
-	lost, fired := openFaulty(t, db, "INSERT INTO `mq_messages`", true)
+	lost, fired := openFaulty(t, db, "INTO mq_inbox", true)
 	p := newProducer(t, lost)
 	ctx, cancel := context.WithCancel(bg)
 	defer cancel()
-	go func() { _, _ = p.Send(ctx, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")}) }()
+	go func() { _, _ = p.SendBatch(ctx, numbered("t", 250)...) }() // 需要多条语句，因此在事务中写入
 	select {
 	case <-fired:
 	case <-time.After(10 * time.Second):
@@ -426,9 +370,9 @@ func TestProducer_HostLostThenDDL(t *testing.T) {
 
 	ddl, stop := context.WithTimeout(bg, 30*time.Second)
 	defer stop()
-	require.NoError(t, db.WithContext(ddl).Exec("ALTER TABLE mq_messages COMMENT = 'x', ALGORITHM = COPY").Error)
+	require.NoError(t, db.WithContext(ddl).Exec("ALTER TABLE mq_inbox COMMENT = 'x', ALGORITHM = COPY").Error)
 	send(t, newProducer(t, db), "t", 1)
-	assignAll(t, db)
+	relayAll(t, db)
 	assert.EqualValues(t, 1, messagesIn(t, db, "t", 0), "未提交的消息应已回滚")
 }
 
@@ -525,23 +469,17 @@ func TestProducer_UserGormConfig(t *testing.T) {
 	var (
 		wg   sync.WaitGroup
 		mu   sync.Mutex
-		want = map[int64]string{}
+		want []int64
 	)
-	for w := range 6 {
+	for range 6 {
 		wg.Go(func() {
-			for b := range 10 {
-				ms := make([]dbmq.ProducerMessage, 60)
-				for i := range ms {
-					ms[i] = dbmq.ProducerMessage{Topic: "t", Value: fmt.Appendf(nil, `"%d-%d-%d"`, w, b, i)}
-				}
-				rs, err := p.SendBatch(bg, ms...)
-				if !assert.NoError(t, err) {
+			for range 5 {
+				ms := numbered("t", 150)
+				if _, err := p.SendBatch(bg, ms...); !assert.NoError(t, err) {
 					return
 				}
 				mu.Lock()
-				for i, r := range rs {
-					want[r.Offset] = string(ms[i].Value)
-				}
+				want = append(want, producerNumbers(ms)...)
 				mu.Unlock()
 			}
 		})
@@ -550,31 +488,26 @@ func TestProducer_UserGormConfig(t *testing.T) {
 
 	// 使用方传入自己的事务
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		r, err := newProducer(t, tx).Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(`"tx"`)})
-		if err == nil {
-			want[r.Offset] = `"tx"`
-		}
-		return err
+		want = append(want, send(t, newProducer(t, tx), "t", 1)...)
+		return nil
 	}))
 	_ = db.Transaction(func(tx *gorm.DB) error {
 		_, err := newProducer(t, tx).Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(`"rolled back"`)})
 		require.NoError(t, err)
 		return fmt.Errorf("rollback")
 	})
-	assignAll(t, db)
+	relayAll(t, db)
 
-	got, total := map[int64]string{}, 0
+	var got []int64
 	for partition := range uint(2) {
 		ms, err := fetchFrom(bg, messagerepo.New(db), "t", partition, 0, 10000)
 		require.NoError(t, err)
 		for _, m := range ms {
-			got[m.ID] = string(m.Body)
-			total++
+			got = append(got, numberOf(m.Body))
 		}
 	}
-	require.Len(t, want, 3601)
-	assert.Equal(t, want, got)
-	assert.Equal(t, len(want), total, "消息重复")
+	require.Len(t, want, 4501)
+	assert.ElementsMatch(t, want, got)
 	assert.Less(t, len(db.ConnPool.(*gorm.PreparedStmtDB).Stmts.Keys()), 20, "语句缓存随发送量增长")
 	assert.Equal(t, 20, db.Config.CreateBatchSize, "不得修改使用方的配置")
 }
@@ -611,7 +544,7 @@ func TestUserGormPlugins(t *testing.T) {
 	waitReady(t, c)
 	want := send(t, newProducer(t, db), "t", 10)
 	got := pollBatch(t, c, 10)
-	assert.Equal(t, want, lo.Map(got, func(m dbmq.ConsumerMessage, _ int) int64 { return m.ID }))
+	assert.Equal(t, want, numbersOf(got))
 	c.Acknowledge(got...)
 	require.NoError(t, c.CommitSync(bg))
 }
@@ -635,14 +568,13 @@ func TestProducer_SendInGormHook(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&hookOrder{}))
 	require.NoError(t, db.Create(&hookOrder{}).Error)
 	assert.EqualValues(t, 1, countRows(t, db, "hook_orders"))
-	assert.EqualValues(t, 1, countRows(t, db, "mq_messages"))
-	assert.EqualValues(t, 1, countRows(t, db, "mq_message_batches"))
+	assert.EqualValues(t, 1, pendingIn(t, db))
 
 	rollback := errors.New("rollback")
 	require.ErrorIs(t, db.Transaction(func(tx *gorm.DB) error {
 		return cmp.Or(tx.Create(&hookOrder{}).Error, rollback)
 	}), rollback)
-	assert.EqualValues(t, 1, countRows(t, db, "mq_messages"), "须随业务事务回滚")
+	assert.EqualValues(t, 1, pendingIn(t, db), "须随业务事务回滚")
 }
 
 // 保留时间为负数表示永久保留。心跳的保留时间过短时，不得删除在线消费者的心跳，否则会清理它们尚未消费的消息。
@@ -710,7 +642,7 @@ func TestCleanup_NotBlockedByAheadClock(t *testing.T) {
 	createTopic(t, db, "t", 1, nil)
 	p, repo := newProducer(t, db), messagerepo.New(db)
 	send(t, p, "t", 300)
-	assignAll(t, db)
+	relayAll(t, db, 1) // 每条一个批次
 	backdate(t, db, 8)
 	require.NoError(t, db.Exec("UPDATE mq_message_batches SET created_at = NOW() ORDER BY id LIMIT 45").Error)
 
@@ -747,6 +679,7 @@ func TestAdmin_TopicNamesEqualInDatabase(t *testing.T) {
 		send(t, newProducer(t, db), name, 1)
 		assert.ErrorAs(t, admin.DeleteTopics(bg, []string{name}), &unknown, name)
 	}
+	relayAll(t, db)
 	var topics []string
 	require.NoError(t, db.Raw("SELECT DISTINCT BINARY topic FROM mq_messages").Scan(&topics).Error)
 	assert.ElementsMatch(t, []string{"orders ", "café", "a😀"}, topics, "须以实际的名称写入")
@@ -778,8 +711,10 @@ func TestAdmin_DeleteTopicsLarge(t *testing.T) {
 		_, err := p.SendBatch(bg, ms...)
 		require.NoError(t, err)
 	}
-	assignAll(t, db)
+	relayAll(t, db)
 	kept := send(t, p, "b", 3)
+	relayAll(t, db, 1)
+	send(t, p, "a", 3) // 尚未转发
 	admin := dbmq.NewAdminClient(db)
 	require.Error(t, admin.DeleteTopics(bg, []string{"a", "missing"}))
 	require.Len(t, seqsOf(t, db, "a", 0), 2500, "有不存在的 Topic 时不得删除任何内容")
@@ -791,6 +726,7 @@ func TestAdmin_DeleteTopicsLarge(t *testing.T) {
 		assert.Len(t, topics, len(kept), table)
 		assert.NotContains(t, topics, "a", table)
 	}
+	assert.Zero(t, pendingIn(t, db))
 }
 
 // 多个分区一次提交：新旧代际、乱序与重复提交都只进不退。
@@ -824,7 +760,7 @@ func TestStaleProgress_ReadsOnlyIndexEnds(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	send(t, newProducer(t, db), "t", 300)
-	assignAll(t, db)
+	relayAll(t, db, 1) // 每条一个批次
 	require.NoError(t, db.Exec("UPDATE mq_message_batches SET created_at = DATE_SUB(NOW(), INTERVAL 10 DAY) ORDER BY id LIMIT 200").Error)
 	seqs := seqsOf(t, db, "t", 0)
 	for g := range 40 {
@@ -854,6 +790,7 @@ func TestMessageList_StablePaging(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	send(t, newProducer(t, db), "t", 60)
+	relayAll(t, db)
 	require.NoError(t, db.Exec("UPDATE mq_messages SET created_at = NOW()").Error)
 	seen := map[int64]bool{}
 	for offset := int64(0); offset < 60; offset += 7 {
@@ -873,6 +810,7 @@ func TestMessageList_SameFromAndTo(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "t", 3, nil)
 	send(t, newProducer(t, db), "t", 300)
+	relayAll(t, db)
 	at := time.Now().Truncate(time.Second).Add(-time.Hour)
 	require.NoError(t, db.Exec("UPDATE mq_messages SET created_at = ? + INTERVAL id % 40 SECOND", at).Error)
 	x := at.Add(7 * time.Second)
@@ -936,11 +874,11 @@ func TestInitDB_Concurrent(t *testing.T) {
 	}
 	createTopic(t, db, "t", 1, nil)
 	send(t, newProducer(t, db), "t", 1)
-	assignAll(t, db)
+	relayAll(t, db)
 	assert.Len(t, seqsOf(t, db, "t", 0), 1)
 }
 
-// 生产者缓存了元数据后，Topic 被删除或以更少的分区重建，不得写入永远不会被消费的消息。
+// Topic 被删除或以更少的分区重建后，同一个 Producer 须立即按新的情况发送：不得写入永远不会被消费的消息。
 func TestProducer_TopicDeletedOrRecreated(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -949,27 +887,21 @@ func TestProducer_TopicDeletedOrRecreated(t *testing.T) {
 	createTopic(t, db, "other", 1, nil)
 	p := newProducer(t, db)
 	send(t, p, "t", 8)
-	send(t, p, "other", 1)
-	count := func(topic string) (n int64) {
-		require.NoError(t, db.Model(&messagerepo.MessagePO{}).Where("topic = ?", topic).Count(&n).Error)
-		return n
-	}
+	relayAll(t, db)
+	send(t, p, "t", 8) // 尚未转发
 
 	require.NoError(t, admin.DeleteTopics(bg, []string{"t"}))
 	_, err := p.SendBatch(bg, dbmq.ProducerMessage{Topic: "other", Value: []byte("1")}, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
 	var unknown *dbmq.ErrUnknownTopicOrPartition
 	require.ErrorAs(t, err, &unknown)
 	assert.Equal(t, "t", unknown.Topic)
-	assert.Zero(t, count("t"))
-	assert.EqualValues(t, 1, count("other"), "整批须回滚")
+	assert.Zero(t, pendingIn(t, db), "整批须回滚")
+	assert.Zero(t, countRows(t, db, "mq_messages"))
 
-	createTopic(t, db, "t", 8, nil)
-	send(t, p, "t", 8)
-	require.NoError(t, admin.DeleteTopics(bg, []string{"t"}))
 	createTopic(t, db, "t", 2, nil)
 	send(t, p, "t", 8)
-	var bad int64
-	require.NoError(t, db.Model(&messagerepo.MessagePO{}).Where("topic = 't' AND `partition` >= 2").Count(&bad).Error)
-	assert.Zero(t, bad)
-	assert.EqualValues(t, 8, count("t"))
+	relayAll(t, db)
+	assert.EqualValues(t, 4, messagesIn(t, db, "t", 0))
+	assert.EqualValues(t, 4, messagesIn(t, db, "t", 1))
+	assert.EqualValues(t, 8, countRows(t, db, "mq_messages"))
 }

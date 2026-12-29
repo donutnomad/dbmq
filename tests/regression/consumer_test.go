@@ -408,7 +408,7 @@ func TestClose_QueuedCommitsNoResponse(t *testing.T) {
 			startCoordinator(t, db)
 			var frozen <-chan struct{}
 			via := openWith(t, db, func(cfg *mysqldriver.Config) {
-				cfg.Addr, frozen = freezingProxy(t, cfg.Addr, "GREATEST(") // 提交进度的语句
+				cfg.Addr, frozen = faultyProxy(t, cfg.Addr, "GREATEST(", true) // 提交进度的语句
 				cfg.ReadTimeout = readTimeout
 			})
 			c := startConsumer(t, dbmq.ConsumerConfig{DB: via, GroupID: "g"}, "t")

@@ -44,33 +44,16 @@ type CreateTopicsResult struct {
 }
 
 // ProducerConfig 生产者配置结构
-// 包含数据库连接、Redis连接和通知相关配置
 type ProducerConfig struct {
-	NotificationEnabled  bool          // 启用Redis实时通知优化. 这是一个"即发即忘"的操作，失败不影响消息发送
-	NotificationStateTTL time.Duration // Deprecated: 不再使用。通知不再需要在 Redis 中保存状态
-	TopicMetadataTTL     time.Duration // Topic 元数据缓存存活时间，默认30秒
-	// DB 数据库连接，用于消息持久化。可以传入已开启的事务，使消息与业务数据一起提交；
+	// DB 数据库连接。可以传入已开启的事务，使消息与业务数据一起提交；
 	// 也可以传入按 ctx 返回事务的 DB（写法见 example_test.go 的 txDB），不必为每个事务新建 Producer。
-	// 此时若主机在提交前断电，该事务及其锁会保留到会话的 wait_timeout（默认 8 小时），期间对消息表执行 DDL 会使所有收发排队，
+	// 此时若主机在提交前断电，该事务及其锁会保留到会话的 wait_timeout（默认 8 小时），期间对收件箱执行 DDL 会使所有发送排队，
 	// 须限制 DDL 的 lock_wait_timeout，也可缩短这些会话的 wait_timeout。
-	// 发送后不要只回滚到保存点（如 gorm 的嵌套事务返回错误）而继续执行该事务：REPEATABLE READ 下，MySQL 会锁住消息表的末尾，
+	// 发送后不要只回滚到保存点（如 gorm 的嵌套事务返回错误）而继续执行该事务：REPEATABLE READ 下，MySQL 会锁住收件箱的末尾，
 	// 使所有生产者的发送停顿，直到该事务结束。无法避免时，该事务应使用 READ COMMITTED
 	// 事务中有语句报错时须回滚该事务，不能忽略后继续发送：死锁已使 MySQL 回滚整个事务，其后的消息会各自立即写入。
 	// DSN 的 readTimeout 与连接池的 SetConnMaxIdleTime 见 ConsumerConfig.DB
 	DB repo.DB
-	// Redis 用于实时通知（可选）的连接，支持单机、Sentinel、Cluster。不要使用 redis.Ring：分片全部宕机时它会 panic。
-	// 不要关闭读超时（ReadTimeout 设为 -1）：Redis 主机挂起而连接没有断开时，发送通知会一直阻塞，恢复后该分区仍不再有通知，
-	// 消息最多晚约 5 秒收到。
-	// 频道名只含 Topic 与分区：多套部署共用一个 Redis（包括只是 db 编号不同）且 Topic 同名时，会互相唤醒对方的消费者，
-	// 不影响收发，但会增加数据库的负载，应使用不同的 Redis 或 Topic 名称
-	Redis redis.UniversalClient
-}
-
-func (c ProducerConfig) GetTopicMetadataTTL() time.Duration {
-	if c.TopicMetadataTTL <= 0 {
-		return 30 * time.Second
-	}
-	return c.TopicMetadataTTL
 }
 
 // ProducerMessage 生产者发送的消息结构（重复定义，为了保持兼容性）
@@ -81,11 +64,9 @@ type ProducerMessage struct {
 	Headers map[string]string // 消息头，键值对格式，非法的 UTF-8 字节会被替换；发送时不会被修改
 }
 
-// SendResult 消息发送后返回的结果（重复定义，为了保持兼容性）
+// SendResult 消息发送后返回的结果。分区与消息 ID 在转发时才确定，此时还不知道
 type SendResult struct {
-	Topic     string // 消息所在的Topic
-	Partition uint   // 消息所在的分区
-	Offset    int64  // 消息的全局ID，与 ConsumerMessage.ID 一致，不要用来去重（见其说明）；不是消费位置（见 ConsumerMessage.Seq）
+	Topic string // 消息所在的Topic
 }
 
 // ConsumeStrategy 消费策略枚举
@@ -123,7 +104,7 @@ type ConsumerConfig struct {
 	// 每条连接要等到超时才会丢弃，空闲连接越多恢复越慢，30 条约需 2 分钟。
 	// 数据库 CPU 紧张时，可在 DSN 中设置 interpolateParams=true：每条语句少一次预处理的往返
 	DB repo.DB
-	// Redis 用于实时通知（可选）的连接，支持单机、Sentinel、Cluster。不要使用 redis.Ring，也不要关闭读超时（ReadTimeout 设为 -1），见 ProducerConfig.Redis
+	// Redis 用于实时通知（可选）的连接，须与 CoordinatorConfig.Redis 是同一个，其他要求也见其说明
 	Redis                     redis.UniversalClient
 	GroupID                   string          // 消费组ID，同一消费组内的消费者共同消费Topic。各组的名称不能只有大小写、重音、尾部空格或表情不同：数据库会视为同一个
 	ClientID                  string          // 用户自定义的稳定标识，组内必须唯一：相同的 ClientID 会被视为同一个消费者，各自消费全部分区。为空则自动生成

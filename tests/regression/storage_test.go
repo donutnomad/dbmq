@@ -3,7 +3,6 @@
 package regression
 
 import (
-	"context"
 	"math"
 	"strings"
 	"testing"
@@ -41,7 +40,7 @@ func TestRetention_HugeValues(t *testing.T) {
 		createTopic(t, db, topic, 1, cfg)
 		send(t, p, topic, 3)
 	}
-	assignAll(t, db)
+	relayAll(t, db)
 	require.NoError(t, newCoordinator(db).CleanupExpiredMessages(bg))
 	for topic := range configs {
 		assert.EqualValues(t, 3, messagesIn(t, db, topic, 0), topic)
@@ -51,7 +50,7 @@ func TestRetention_HugeValues(t *testing.T) {
 	assert.ErrorContains(t, err, "compact", "未实现的清理策略须报错，而不是按时间删除")
 }
 
-// 清空消息表后自增 ID 从头开始。如果批次表没有一起清空，旧批次会指向其他 Topic 的新消息：不得误投、误删。
+// 只清空了消息表时，残留的批次不得妨碍之后的消费与清理。
 func TestTruncate_MessagesOnly(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -60,10 +59,10 @@ func TestTruncate_MessagesOnly(t *testing.T) {
 	createTopic(t, db, "a", 1, nil)
 	createTopic(t, db, "b", 2, nil)
 	send(t, p, "a", 30)
-	assignAll(t, db)
+	relayAll(t, db)
 	require.NoError(t, db.Exec("TRUNCATE TABLE mq_messages").Error)
 	send(t, p, "b", 30)
-	assignAll(t, db)
+	relayAll(t, db)
 
 	got, _, err := repo.FetchBatch(bg, "", []message.FetchRequest{{Topic: "a", Limit: 100}, {Topic: "b", Limit: 100}, {Topic: "b", Partition: 1, Limit: 100}})
 	require.NoError(t, err)
@@ -81,7 +80,7 @@ func TestTruncate_MessagesOnly(t *testing.T) {
 	require.NoError(t, db.Exec("TRUNCATE TABLE mq_messages").Error)
 	require.NoError(t, db.Exec("TRUNCATE TABLE mq_message_batches").Error)
 	send(t, p, "b", 30)
-	assignAll(t, db)
+	relayAll(t, db)
 	got, err = fetchFrom(bg, repo, "b", 0, latest, 100)
 	require.NoError(t, err)
 	assert.EqualValues(t, messagesIn(t, db, "b", 0), len(got))
@@ -99,7 +98,7 @@ func TestCleanup_WatermarkBySubscription(t *testing.T) {
 	send(t, p, "Never", 10)
 	send(t, p, "left", 5)
 	send(t, p, "alone", 5)
-	assignAll(t, db)
+	relayAll(t, db)
 	backdate(t, db, 8)
 
 	// g 订阅 Never（大小写不同），仅分区 0 有进度；曾消费 left，现已不再订阅
@@ -115,88 +114,6 @@ func TestCleanup_WatermarkBySubscription(t *testing.T) {
 	assert.Zero(t, messagesIn(t, db, "alone", 0))
 }
 
-// 自增步长不为 1 时，在使用方的事务中首次发送，不得阻塞其他生产者直到该事务结束。
-func TestProducer_IncrementInUserTransaction(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 2, nil)
-	first := openDB(t, dbName(t, db), "auto_increment_increment", "7", "auto_increment_offset", "1")
-	defer closeDB(first)
-	second := openDB(t, dbName(t, db), "auto_increment_increment", "7", "auto_increment_offset", "2")
-	defer closeDB(second)
-	other := newProducer(t, second)
-	send(t, other, "t", 2)
-
-	tx := first.Begin()
-	require.NoError(t, tx.Error)
-	defer tx.Rollback()
-	send(t, newProducer(t, tx), "t", 5)
-	ctx, cancel := context.WithTimeout(bg, 10*time.Second)
-	defer cancel()
-	_, err := other.Send(ctx, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
-	require.NoError(t, err, "被未结束的事务阻塞")
-	require.NoError(t, tx.Commit().Error)
-	assignAll(t, db)
-	assert.Equal(t, 8, len(seqsOf(t, db, "t", 0))+len(seqsOf(t, db, "t", 1)))
-}
-
-// 长事务期间，另一实例的编号执行到一半后回滚，不得使后提交的消息先编号。
-func TestSequencer_RolledBackAssignKeepsOrder(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 1, nil)
-	blockPurge(t, db, 200_000)
-	repo := messagerepo.New(db)
-	for range 2 { // 使其改用 purge 滞后时的查询方式
-		_, err := repo.AssignSeqs(bg, 1000)
-		require.NoError(t, err)
-	}
-	p := newProducer(t, db)
-	first, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(`"A"`)})
-	require.NoError(t, err)
-	var batch int64
-	require.NoError(t, db.Raw("SELECT MAX(id) FROM mq_message_batches").Scan(&batch).Error)
-	other := db.Begin()
-	require.NoError(t, other.Error)
-	defer other.Rollback()
-	require.NoError(t, other.Exec("UPDATE mq_message_sequence SET next_seq = next_seq + 1 WHERE id = 1").Error)
-	require.NoError(t, other.Exec("UPDATE mq_message_batches SET last_seq = 1 WHERE id = ?", batch).Error)
-	_, err = p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(`"B"`)})
-	require.NoError(t, err)
-
-	done := make(chan error, 1)
-	go func() { _, err := repo.AssignSeqs(bg, 1000); done <- err }()
-	time.Sleep(300 * time.Millisecond)
-	require.NoError(t, other.Rollback().Error)
-	require.NoError(t, <-done)
-	assignAll(t, db)
-	ms, err := fetchFrom(bg, repo, "t", 0, 0, 10)
-	require.NoError(t, err)
-	require.Len(t, ms, 2)
-	assert.Equal(t, first.Offset, ms[0].ID)
-}
-
-// 会话时区处于夏令时回拨后的重复一小时内，seq 仍不得小于当前的 Unix 微秒数。
-func TestSequencer_DaylightSaving(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 1, nil)
-	const repeated = 1793514600 // 2026-11-01 06:30 UTC，美东第二个 01:30
-	var zone *string
-	require.NoError(t, db.Raw("SELECT CONVERT_TZ('2026-11-01 06:30:00', 'UTC', 'America/New_York')").Scan(&zone).Error)
-	if zone == nil {
-		t.Skip("MySQL 未导入时区表")
-	}
-	session := openDB(t, dbName(t, db), "time_zone", "'America/New_York'", "timestamp", "1793514600.5")
-	defer closeDB(session)
-	send(t, newProducer(t, session), "t", 1)
-	_, err := messagerepo.New(session).AssignSeqs(bg, 10)
-	require.NoError(t, err)
-	seqs := seqsOf(t, db, "t", 0)
-	require.Len(t, seqs, 1)
-	assert.GreaterOrEqual(t, seqs[0], int64(repeated)*1e6)
-}
-
 // 没有读完的分区须准确：漏报会使积压的消费等待间隔；恰好读满时误报，则 PollFetchLimit 很小的消费者从不等待，数据库负载很高
 func TestFetch_Unread(t *testing.T) {
 	t.Parallel()
@@ -210,7 +127,7 @@ func TestFetch_Unread(t *testing.T) {
 		return dbmq.ProducerMessage{Topic: "big", Value: []byte(`"` + strings.Repeat("x", 400<<10) + `"`)}
 	})...)
 	require.NoError(t, err)
-	assignAll(t, db)
+	relayAll(t, db)
 	check := func(want int, unread bool, topic string, limits ...int) {
 		t.Helper()
 		ms, got, err := repo.FetchBatch(bg, "", lo.Map(limits, func(n, i int) message.FetchRequest {
@@ -227,7 +144,7 @@ func TestFetch_Unread(t *testing.T) {
 	send(t, p, "big", 1)
 	_, err = p.Send(bg, dbmq.ProducerMessage{Topic: "big", Value: []byte(`"` + strings.Repeat("x", 5<<20) + `"`)})
 	require.NoError(t, err)
-	assignAll(t, db)
+	relayAll(t, db)
 	check(3, true, "big", 100) // 因总字节数的上限而没有读完
 
 	require.NoError(t, db.Exec("DELETE FROM mq_messages WHERE topic = 't'").Error)
@@ -242,7 +159,7 @@ func TestCleanup_GroupJoinsMidway(t *testing.T) {
 	createTopic(t, db, "b", 1, &dbmq.TopicConfig{RetentionMs: lo.ToPtr[int64](1000)})
 	p := newProducer(t, db)
 	send(t, p, "a", 1)
-	assignAll(t, db)
+	relayAll(t, db)
 	backdate(t, db, 1)
 
 	tx := db.Begin() // 使清理停在 a
@@ -267,36 +184,31 @@ func TestCleanup_GroupJoinsMidway(t *testing.T) {
 	assert.Len(t, pollBatch(t, c, 1), 1)
 }
 
-// 数据库按不区分大小写匹配 Topic。批次中的名称与请求的不同时不能漏掉：Topic 删除后可以用不同的大小写重建，
-// 之后生产者缓存的元数据过期之前，仍以旧名称写入。
+// 数据库按不区分大小写匹配 Topic。批次中的名称与请求的不同时不能漏掉：Topic 删除后可以用不同的大小写重建，消费者仍以旧名称订阅。
 func TestFetch_TopicRenamed(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	server := serverUUID(t, db)
 	createTopic(t, db, "orders", 2, nil)
 	createTopic(t, db, "x", 1, nil)
-	repo := messagerepo.New(db)
-	requests := func(name string) []message.FetchRequest {
-		return []message.FetchRequest{{Topic: name, Limit: 10}, {Topic: name, Partition: 1, Limit: 10}, {Topic: "x", Limit: 10}}
-	}
+	repo, p := messagerepo.New(db), newProducer(t, db)
 	fetch := func(name string) []*message.Message {
 		t.Helper()
-		ms, _, err := repo.FetchBatch(bg, server, requests(name))
+		ms, _, err := repo.FetchBatch(bg, server, []message.FetchRequest{{Topic: name, Limit: 10}, {Topic: name, Partition: 1, Limit: 10}, {Topic: "x", Limit: 10}})
 		require.NoError(t, err)
 		return ms
 	}
 	require.Empty(t, fetch("orders"))
-	written := 0
-	for _, name := range []string{"Orders", "ORDERS", "orders"} {
+	names, written := []string{"Orders", "ORDERS", "orders"}, 0
+	for _, name := range names {
 		require.NoError(t, db.Exec("UPDATE mq_topics SET topic_name = ? WHERE topic_name = ?", name, name).Error)
-		require.Len(t, fetch(name), written)
-		for _, producer := range []string{"orders", "Orders"} {
-			require.NoError(t, repo.CreateBatch(bg, []*message.Message{{Topic: producer, Partition: 1, Body: []byte("1")}}))
-			written++
-			assignAll(t, db)
-			ms := fetch(name)
-			require.Len(t, ms, written, "请求 %s，写入 %s", name, producer)
-			require.Equal(t, name, ms[0].Topic)
+		send(t, p, "oRDERS", 2)
+		written += 2
+		relayAll(t, db)
+		for _, requested := range names {
+			ms := fetch(requested)
+			require.Len(t, ms, written, "请求 %s，写入 %s", requested, name)
+			require.Equal(t, requested, ms[0].Topic)
 		}
 	}
 }

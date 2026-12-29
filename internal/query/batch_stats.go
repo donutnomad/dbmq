@@ -39,15 +39,14 @@ func (m partitionMap[V]) lookup(topic string, partition uint) (V, bool) {
 	return v, ok
 }
 
-// batchStats 分区的批次统计。FirstSeq/LastSeq 与消费进度同一坐标系，没有已编号消息时为 -1
+// batchStats 分区的批次统计。FirstSeq/LastSeq 与消费进度同一坐标系，没有消息时为 -1
 type batchStats struct {
-	Topic         string `gorm:"column:topic"`
-	Partition     uint   `gorm:"column:partition"`
-	FirstSeq      int64  `gorm:"column:first_seq"`
-	LastSeq       int64  `gorm:"column:last_seq"`
-	MessageCount  int64  `gorm:"column:message_count"`
-	NumberedCount int64  `gorm:"column:numbered_count"` // 已编号的消息数
-	SizeBytes     int64  `gorm:"column:size_bytes"`
+	Topic        string `gorm:"column:topic"`
+	Partition    uint   `gorm:"column:partition"`
+	FirstSeq     int64  `gorm:"column:first_seq"`
+	LastSeq      int64  `gorm:"column:last_seq"`
+	MessageCount int64  `gorm:"column:message_count"`
+	SizeBytes    int64  `gorm:"column:size_bytes"`
 }
 
 func (s batchStats) partitionStats(times partitionTimes) PartitionStats {
@@ -76,10 +75,9 @@ func (m *batchStatsMap) get(topic string, partition uint) batchStats {
 }
 
 const batchStatsSelectSQL = "topic, `partition`," +
-	" COALESCE(MIN(last_seq - (last_id - first_id)), -1) AS first_seq," +
-	" COALESCE(MAX(last_seq), -1) AS last_seq," +
+	" MIN(last_seq - (last_id - first_id)) AS first_seq," +
+	" MAX(last_seq) AS last_seq," +
 	" SUM(last_id - first_id + 1) AS message_count," +
-	" SUM(IF(last_seq IS NULL, 0, last_id - first_id + 1)) AS numbered_count," +
 	" SUM(size_bytes) AS size_bytes"
 
 // loadBatchStats 按分区聚合批次表。不读取消息表：消息体很大，聚合它会拖慢整个数据库。

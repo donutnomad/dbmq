@@ -5,7 +5,6 @@ package regression
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -13,9 +12,10 @@ import (
 
 	"github.com/donutnomad/dbmq"
 	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
+	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo/consumergrouprepo"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
-	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
+	"github.com/donutnomad/dbmq/internal/repo/inboxrepo"
 	"github.com/donutnomad/dbmq/internal/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -34,44 +34,6 @@ func (d dbOrTx) WithContext(ctx context.Context) *gorm.DB {
 		return tx.WithContext(ctx)
 	}
 	return d.gormDB.WithContext(ctx)
-}
-
-// 在使用方的事务中发送，元数据缓存期内 Topic 以更少的分区重建过：重试后成功，且不得阻塞其他生产者。
-// 若以回滚到保存点撤销首次写入，REPEATABLE READ 下会锁住消息表的末尾，直到使用方的事务结束。
-func TestProducer_TopicChangedInUserTransaction(t *testing.T) {
-	t.Parallel()
-	// 一批的批次由多条语句写入时，撤销不得有遗漏
-	for name, c := range map[string]struct{ partitions, batchSize int }{"逐条发送": {2, 1}, "批量发送": {600, 600}} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			db := newDB(t)
-			createTopic(t, db, "other", 1, nil)
-			createTopic(t, db, "t", c.partitions, nil)
-			producer, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: dbOrTx{db}})
-			require.NoError(t, err)
-			batch := slices.Repeat([]dbmq.ProducerMessage{{Topic: "t", Value: []byte("1")}}, c.batchSize)
-			_, err = producer.SendBatch(bg, batch...)
-			require.NoError(t, err)
-			require.NoError(t, dbmq.NewAdminClient(db).DeleteTopics(bg, []string{"t"}))
-			createTopic(t, db, "t", c.partitions-1, nil)
-
-			require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-				for range 3 {
-					_, err := producer.SendBatch(context.WithValue(bg, txKey{}, tx), batch...)
-					require.NoError(t, err)
-				}
-				ctx, cancel := context.WithTimeout(bg, 3*time.Second)
-				defer cancel()
-				_, err = newProducer(t, db).Send(ctx, dbmq.ProducerMessage{Topic: "other", Value: []byte("1")})
-				assert.NoError(t, err, "其他生产者被阻塞")
-				return nil
-			}))
-			var covered int64
-			require.NoError(t, db.Raw("SELECT SUM(last_id - first_id + 1) FROM mq_message_batches WHERE topic = 't'").Scan(&covered).Error)
-			assert.EqualValues(t, 3*c.batchSize, covered)
-			assert.EqualValues(t, 3*c.batchSize, countRows(t, db.Where("topic = 't'"), "mq_messages"))
-		})
-	}
 }
 
 // 只有少数几个大消费组时，重新均衡不得锁住其他消费组的心跳，否则 Leader 此时断电会使所有消费组停顿约 15 秒。
@@ -220,25 +182,18 @@ func TestBlockedWrites_EndWithContext(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	send(t, newProducer(t, db), "t", 1)
-	assignAll(t, db)
-	send(t, newProducer(t, db), "t", 1)
 	p := types.PartitionInfo{Topic: "t"}
-	progress := consumerprogressrepo.New(db)
+	progress, inbox := consumerprogressrepo.New(db), inboxrepo.New(interfaces.Plain(db))
 	require.NoError(t, commitAt(bg, progress, "g", 1, p, 1))
 	_, server, err := progress.GetCommittedOffsets(bg, "g", []types.PartitionInfo{p})
 	require.NoError(t, err)
-	lagging, normal := messagerepo.New(db), messagerepo.New(db) // 首次按 purge 滞后处理
-	_, err = normal.AssignSeqs(bg, 100)
-	require.NoError(t, err)
-	send(t, newProducer(t, db), "t", 1)
 	defer lockTables(t, db, "表锁", "mq_message_sequence", "mq_consumer_group_progress", "mq_message_batches")()
 	for _, write := range []func(ctx context.Context) error{
 		func(ctx context.Context) error {
 			_, err := progress.Commit(ctx, "g", 1, server, map[types.PartitionInfo]consumerprogress.Offset{p: {Seq: 5}})
 			return err
 		},
-		func(ctx context.Context) error { _, err := lagging.AssignSeqs(ctx, 100); return err },
-		func(ctx context.Context) error { _, err := normal.AssignSeqs(ctx, 100); return err },
+		func(ctx context.Context) error { _, _, err := inbox.Relay(ctx, 100); return err },
 	} {
 		ctx, cancel := context.WithTimeout(bg, 800*time.Millisecond)
 		require.Error(t, write(ctx))

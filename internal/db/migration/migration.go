@@ -11,6 +11,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/consumergrouprepo"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
+	"github.com/donutnomad/dbmq/internal/repo/inboxrepo"
 	"github.com/donutnomad/dbmq/internal/repo/manualassignmentrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
@@ -200,6 +201,7 @@ func applySchemas(db *gorm.DB) error {
 		messagerepo.MessagePO{},
 		messagerepo.BatchPO{},
 		messagerepo.SequencePO{},
+		inboxrepo.InboxPO{},
 		consumergrouprepo.GenerationPO{},
 		heartbeatrepo.HeartbeatPO{},
 		consumerprogressrepo.ProgressPO{},

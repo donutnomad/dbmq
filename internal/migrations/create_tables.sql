@@ -10,9 +10,23 @@ CREATE TABLE `mq_topics` (
     PRIMARY KEY (`topic_name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Topic元数据表';
 
+-- 收件箱：生产者在自己的事务中写入，由协调器转发到消息表，之后定时删除
+CREATE TABLE `mq_inbox` (
+    `id` BIGINT NOT NULL AUTO_INCREMENT,
+    `topic` VARCHAR(255) NOT NULL COMMENT 'Topic名称',
+    `message_key` VARCHAR(255) NOT NULL COMMENT '消息的业务Key, 用于分区策略',
+    `headers` JSON NOT NULL COMMENT '消息头信息',
+    `payload` LONGBLOB NOT NULL COMMENT '消息体，原样保存',
+    `size_bytes` BIGINT NOT NULL COMMENT '消息体的字节数，使转发时无需读取消息体',
+    `created_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '消息创建时间',
+    `pending` TINYINT NULL DEFAULT 1 COMMENT '1表示待转发，NULL表示已转发',
+    PRIMARY KEY (`id`),
+    INDEX `idx_pending` (`pending`) COMMENT '查找待转发与待删除的消息'
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='收件箱';
+
 -- 消息持久化日志表
 CREATE TABLE `mq_messages` (
-    `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '全局唯一ID，写入时分配，不能作为消费位置',
+    `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '全局唯一ID，转发时分配',
     `created_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '消息创建时间',
     `topic` VARCHAR(255) NOT NULL COMMENT '消息所属Topic',
     `partition` INT UNSIGNED NOT NULL COMMENT '消息所属分区',
@@ -25,7 +39,7 @@ CREATE TABLE `mq_messages` (
     INDEX `idx_topic_created` (`topic`, `created_at`) COMMENT 'Topic消息列表'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='消息持久化日志表';
 
--- 消息批次表：一次写入中同一分区的一段连续消息，与消息在同一事务中写入
+-- 消息批次表：一次转发中同一分区的一段连续消息，与消息在同一事务中写入
 -- 批次内消息的 seq = last_seq - (last_id - id)
 CREATE TABLE `mq_message_batches` (
     `id` BIGINT NOT NULL AUTO_INCREMENT,
@@ -34,11 +48,10 @@ CREATE TABLE `mq_message_batches` (
     `first_id` BIGINT NOT NULL COMMENT '首条消息ID',
     `last_id` BIGINT NOT NULL COMMENT '末条消息ID',
     `size_bytes` BIGINT NOT NULL DEFAULT 0 COMMENT '消息体总字节数，使统计无需读取消息体',
-    `last_seq` BIGINT NULL COMMENT '末条消息的消费序号，提交后由编号器分配，NULL表示尚未编号',
+    `last_seq` BIGINT NOT NULL COMMENT '末条消息的消费序号',
     `created_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '消息创建时间，用于按保留时间清理',
     PRIMARY KEY (`id`),
-    INDEX `idx_consume` (`topic`, `partition`, `last_seq`, `last_id`, `first_id`, `size_bytes`) COMMENT '消费拉取、清理、延迟与分区统计；后三列用于避免回表',
-    INDEX `idx_last_seq` (`last_seq`) COMMENT '编号器查找未编号的批次'
+    INDEX `idx_consume` (`topic`, `partition`, `last_seq`, `last_id`, `first_id`, `size_bytes`) COMMENT '消费拉取、清理、延迟与分区统计；后三列用于避免回表'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='消息批次表';
 
 -- 消费序号计数器（仅一行）

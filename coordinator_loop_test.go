@@ -9,8 +9,9 @@ import (
 
 	"github.com/donutnomad/dbmq/internal/domain/consumergroup"
 	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
-	"github.com/donutnomad/dbmq/internal/domain/message"
+	"github.com/donutnomad/dbmq/internal/domain/inbox"
 	"github.com/donutnomad/dbmq/internal/domain/topic"
+	"github.com/donutnomad/dbmq/internal/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -61,14 +62,14 @@ func TestCoordinator_EveryGroupGetsFullTimeout(t *testing.T) {
 	assert.Empty(t, heartbeats.remaining, "停止后不应继续检查")
 }
 
-type slowSequenceRepo struct {
-	message.Repo
-	took  []time.Duration // 各次编号的耗时
-	waits []time.Duration // 各次编号之后，过多久再次编号
+type slowInbox struct {
+	inbox.Repo
+	took  []time.Duration // 各次转发的耗时
+	waits []time.Duration // 各次转发之后，过多久再次转发
 	last  time.Time
 }
 
-func (r *slowSequenceRepo) AssignSeqs(context.Context, int) (int, error) {
+func (r *slowInbox) Relay(context.Context, int) (int, []types.PartitionInfo, error) {
 	if !r.last.IsZero() {
 		r.waits = append(r.waits, time.Since(r.last))
 	}
@@ -77,47 +78,51 @@ func (r *slowSequenceRepo) AssignSeqs(context.Context, int) (int, error) {
 		r.took = r.took[1:]
 	}
 	r.last = time.Now()
-	return 0, nil
+	return 0, nil, nil
 }
 
-type hungSequenceRepo struct {
-	message.Repo
+type hungInbox struct {
+	inbox.Repo
 	hung bool
 }
 
-func (r *hungSequenceRepo) AssignSeqs(ctx context.Context, _ int) (int, error) {
+func (r *hungInbox) Relay(ctx context.Context, _ int) (int, []types.PartitionInfo, error) {
 	if r.hung {
 		<-ctx.Done()
 	}
-	return 0, ctx.Err()
+	return 0, nil, ctx.Err()
 }
 
-// 编号超时后逐次放宽时限，成功后恢复。
-func TestSequencer_Timeout(t *testing.T) {
-	repo := &hungSequenceRepo{hung: true}
-	s := newSequencer(repo, time.Second, func() bool { return true })
-	require.Equal(t, minSequenceTimeout, s.timeout)
-	s.timeout = 20 * time.Millisecond
+func testRelayer(repo inbox.Repo, interval time.Duration) *relayer {
+	return newRelayer(repo, interval, func() bool { return true }, func([]types.PartitionInfo) {})
+}
+
+// 转发超时后逐次放宽时限，成功后恢复。
+func TestRelayer_Timeout(t *testing.T) {
+	repo := &hungInbox{hung: true}
+	r := testRelayer(repo, time.Second)
+	require.Equal(t, minRelayTimeout, r.timeout)
+	r.timeout = 20 * time.Millisecond
 	for _, want := range []time.Duration{40 * time.Millisecond, 80 * time.Millisecond} {
-		_, err := s.assign(context.Background())
+		_, err := r.relay(context.Background())
 		require.Error(t, err)
-		require.Equal(t, want, s.timeout)
+		require.Equal(t, want, r.timeout)
 	}
 	repo.hung = false
-	_, err := s.assign(context.Background())
+	_, err := r.relay(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, minSequenceTimeout, s.timeout)
+	require.Equal(t, minRelayTimeout, r.timeout)
 }
 
-// 数据库偶尔卡顿后，编号须立即按正常间隔继续，不得再等待与卡顿同样长的时间；持续很慢时则降低频率。
-func TestSequencer_Backoff(t *testing.T) {
+// 数据库偶尔卡顿后，转发须立即按正常间隔继续，不得再等待与卡顿同样长的时间；持续很慢时则降低频率。
+func TestRelayer_Backoff(t *testing.T) {
 	const ms = time.Millisecond
 	synctest.Test(t, func(t *testing.T) {
-		repo := &slowSequenceRepo{took: []time.Duration{0, 400 * ms, 0, 4 * time.Second, 0, 300 * ms, 200 * ms, 200 * ms, 3 * time.Second, 3 * time.Second, 0, 0}}
-		s := newSequencer(repo, 20*ms, func() bool { return true })
-		s.start()
+		repo := &slowInbox{took: []time.Duration{0, 400 * ms, 0, 4 * time.Second, 0, 300 * ms, 200 * ms, 200 * ms, 3 * time.Second, 3 * time.Second, 0, 0}}
+		r := testRelayer(repo, 20*ms)
+		r.start()
 		time.Sleep(time.Minute)
-		s.stop()
+		r.stop()
 		require.Greater(t, len(repo.waits), 11)
 		assert.Equal(t, []time.Duration{20 * ms, 20 * ms, 20 * ms, 20 * ms, 20 * ms, 20 * ms, 200 * ms, 200 * ms, 200 * ms, time.Second, 20 * ms}, repo.waits[:11])
 	})

@@ -34,140 +34,6 @@ import (
 	"gorm.io/gorm"
 )
 
-// 多个编号器与多个生产者并发时，按 seq 读取的观察者不得漏读，也不得出现重复 seq。
-func TestSequencer_ConcurrentInstancesNeverSkip(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 1, nil)
-
-	ctx, cancel := context.WithCancel(bg)
-	defer cancel()
-	var sequencers sync.WaitGroup
-	for range 3 {
-		sequencers.Go(func() {
-			repo := messagerepo.New(db)
-			for ctx.Err() == nil {
-				if _, err := repo.AssignSeqs(bg, 50); err != nil {
-					t.Errorf("AssignSeqs: %v", err)
-					return
-				}
-			}
-		})
-	}
-
-	p := newProducer(t, db)
-	var producers sync.WaitGroup
-	for w := range 4 {
-		producers.Go(func() {
-			for i := range 150 {
-				ms := make([]dbmq.ProducerMessage, 1+(i*w)%7)
-				for j := range ms {
-					ms[j] = dbmq.ProducerMessage{Topic: "t", Value: []byte(`{}`)}
-				}
-				if _, err := p.SendBatch(bg, ms...); err != nil {
-					t.Errorf("SendBatch: %v", err)
-				}
-			}
-		})
-	}
-	sent := make(chan struct{})
-	go func() { producers.Wait(); close(sent) }()
-
-	seen := map[int64]bool{}
-	var last int64
-	read := func() int {
-		ms, err := fetchFrom(bg, messagerepo.New(db), "t", 0, last, 200)
-		require.NoError(t, err)
-		for _, m := range ms {
-			require.Greater(t, m.Seq, last, "seq 必须严格递增")
-			last = m.Seq
-			seen[m.ID] = true
-		}
-		return len(ms)
-	}
-	for running := true; running; {
-		select {
-		case <-sent:
-			running = false
-		default:
-			read()
-		}
-	}
-	var total int64
-	require.NoError(t, db.Table("mq_messages").Count(&total).Error)
-	require.Eventually(t, func() bool {
-		var pending int64
-		return db.Table("mq_message_batches").Where("last_seq IS NULL").Count(&pending).Error == nil && pending == 0
-	}, readyTimeout, 20*time.Millisecond)
-	for read() > 0 {
-	}
-	cancel()
-	sequencers.Wait()
-	assert.Len(t, seen, int(total), "有消息被越过")
-}
-
-// 未提交的长事务不得阻塞其他消息的编号和投递。
-func TestSequencer_NotBlockedByOpenTransaction(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 1, nil)
-	tx := db.Begin()
-	require.NoError(t, tx.Error)
-	defer tx.Rollback()
-	send(t, newProducer(t, tx), "t", 1)
-	ids := send(t, newProducer(t, db), "t", 3)
-
-	ctx, cancel := context.WithTimeout(bg, 3*time.Second)
-	defer cancel()
-	n, err := messagerepo.New(db).AssignSeqs(ctx, 100)
-	require.NoError(t, err)
-	assert.Equal(t, 3, n)
-	ms, err := fetchFrom(bg, messagerepo.New(db), "t", 0, 0, 10)
-	require.NoError(t, err)
-	require.Len(t, ms, 3)
-	assert.Equal(t, ids[0], ms[0].ID)
-}
-
-// 批次按 ID 区间记录消息，自增步长不为 1（多主集群）时也不得丢失或错位。
-func TestBatch_AutoIncrementStep(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 2, nil)
-	var name string
-	require.NoError(t, db.Raw("SELECT DATABASE()").Scan(&name).Error)
-	stepped := openDB(t, name, "auto_increment_increment", "7", "auto_increment_offset", "3")
-	t.Cleanup(func() { closeDB(stepped) })
-
-	want := map[int64]string{}
-	sendN := func(p *dbmq.Producer) {
-		ms := make([]dbmq.ProducerMessage, 250)
-		for i := range ms {
-			ms[i] = dbmq.ProducerMessage{Topic: "t", Value: fmt.Appendf(nil, `{"n": %d}`, len(want)+i)}
-		}
-		rs, err := p.SendBatch(bg, ms...)
-		require.NoError(t, err)
-		for i, r := range rs {
-			want[r.Offset] = string(ms[i].Value)
-		}
-	}
-	p := newProducer(t, stepped)
-	sendN(p) // 首次发送需要自行发现步长
-	sendN(p)
-	sendN(newProducer(t, db))
-	assignAll(t, db)
-
-	got := map[int64]string{}
-	for partition := range uint(2) {
-		ms, err := fetchFrom(bg, messagerepo.New(db), "t", partition, 0, 10000)
-		require.NoError(t, err)
-		for _, m := range ms {
-			got[m.ID] = string(m.Body)
-		}
-	}
-	require.Len(t, want, 750)
-	assert.Equal(t, want, got, "SendResult.Offset 必须是消息的真实 ID，且全部可被消费")
-}
-
 // 客户端 loc 与会话时区不一致时，批次与消息的时间必须一致，否则会提前或推迟清理。
 func TestCleanup_TimezoneMismatch(t *testing.T) {
 	t.Parallel()
@@ -178,7 +44,7 @@ func TestCleanup_TimezoneMismatch(t *testing.T) {
 	for _, zone := range []string{"'-11:00'", "'+12:00'"} {
 		other := openDB(t, name, "time_zone", zone)
 		send(t, newProducer(t, other), "t", 3)
-		assignAll(t, other)
+		relayAll(t, other)
 		repo := messagerepo.New(other)
 		n, _, err := repo.DeleteExpired(bg, "", "t", 0, 0, math.MaxInt64, time.Now().Add(-time.Minute), 100)
 		require.NoError(t, err)
@@ -195,14 +61,8 @@ func TestBatch_FetchWithinAndAcrossMissing(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
-	p := newProducer(t, db)
-	ms := make([]dbmq.ProducerMessage, 30)
-	for i := range ms {
-		ms[i] = dbmq.ProducerMessage{Topic: "t", Value: []byte(`{}`)}
-	}
-	rs, err := p.SendBatch(bg, ms...)
-	require.NoError(t, err)
-	assignAll(t, db)
+	sendBatch(t, newProducer(t, db), "t", 30)
+	relayAll(t, db)
 	repo := messagerepo.New(db)
 
 	all := seqsOf(t, db, "t", 0)
@@ -210,50 +70,37 @@ func TestBatch_FetchWithinAndAcrossMissing(t *testing.T) {
 	page, err := fetchFrom(bg, repo, "t", 0, all[4], 10)
 	require.NoError(t, err)
 	require.Len(t, page, 10)
-	assert.Equal(t, rs[5].Offset, page[0].ID)
-	assert.Equal(t, rs[14].Offset, page[9].ID)
+	assert.Equal(t, all[5], page[0].Seq)
+	assert.Equal(t, all[14], page[9].Seq)
 
-	require.NoError(t, db.Exec("DELETE FROM mq_messages WHERE id BETWEEN ? AND ?", rs[0].Offset, rs[24].Offset).Error)
+	require.NoError(t, db.Exec("DELETE FROM mq_messages WHERE id BETWEEN ? AND ?", all[0], all[24]).Error)
 	page, err = fetchFrom(bg, repo, "t", 0, 0, 10)
 	require.NoError(t, err)
 	require.Len(t, page, 5)
-	assert.Equal(t, rs[25].Offset, page[0].ID)
+	assert.Equal(t, all[25], page[0].Seq)
 }
 
-// 清理必须同时删除消息与批次，且不得删除未消费、未编号或未过期的消息。
+// 清理必须同时删除消息与批次，且不得删除未消费或未过期的消息。
 func TestCleanup_MessagesAndBatches(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	p, repo := newProducer(t, db), messagerepo.New(db)
-	sendBatch := func(n int) []int64 {
-		ms := make([]dbmq.ProducerMessage, n)
-		for i := range ms {
-			ms[i] = dbmq.ProducerMessage{Topic: "t", Value: []byte(`{}`)}
-		}
-		rs, err := p.SendBatch(bg, ms...)
-		require.NoError(t, err)
-		ids := make([]int64, n)
-		for i, r := range rs {
-			ids[i] = r.Offset
-		}
-		return ids
+	for range 5 { // 每次转发一个批次
+		sendBatch(t, p, "t", 10)
+		relayAll(t, db)
 	}
-	for range 5 {
-		sendBatch(10)
-	}
-	assignAll(t, db)
 	seqs := seqsOf(t, db, "t", 0)
-	sendBatch(10) // 未编号
 	backdate(t, db, 8)
-	fresh := sendBatch(10)
-	assignAll(t, db)
-	require.NoError(t, db.Exec("UPDATE mq_message_batches SET last_seq = NULL WHERE last_id < ? AND last_seq > ?", fresh[0], seqs[49]).Error)
+	sendBatch(t, p, "t", 10)
+	relayAll(t, db)
 
-	remaining := func() (messages, batches int64) {
-		require.NoError(t, db.Table("mq_messages").Count(&messages).Error)
-		require.NoError(t, db.Raw("SELECT COALESCE(SUM(last_id - first_id + 1), 0) FROM mq_message_batches").Scan(&batches).Error)
-		return
+	assertLeft := func(want int64) {
+		t.Helper()
+		var batched int64
+		require.NoError(t, db.Raw("SELECT COALESCE(SUM(last_id - first_id + 1), 0) FROM mq_message_batches").Scan(&batched).Error)
+		assert.Equal(t, want, countRows(t, db, "mq_messages"))
+		assert.Equal(t, want, batched)
 	}
 	cutoff := time.Now().Add(-24 * time.Hour)
 
@@ -261,34 +108,29 @@ func TestCleanup_MessagesAndBatches(t *testing.T) {
 	n, _, err := repo.DeleteExpired(bg, "", "t", 0, 0, seqs[24], cutoff, 1000)
 	require.NoError(t, err)
 	assert.EqualValues(t, 20, n)
-	messages, batches := remaining()
-	assert.EqualValues(t, 50, messages)
-	assert.EqualValues(t, 50, batches)
+	assertLeft(40)
 
-	// 无消费组时按时间清理：保留未编号的 10 条与未过期的 10 条
+	// 无消费组时按时间清理：保留未过期的 10 条
 	n, _, err = repo.DeleteExpired(bg, "", "t", 0, 0, math.MaxInt64, cutoff, 15)
 	require.NoError(t, err)
 	assert.GreaterOrEqual(t, n, int64(15), "未删完时返回值必须 >= limit，否则清理会提前结束")
 	_, _, err = repo.DeleteExpired(bg, "", "t", 0, 0, math.MaxInt64, cutoff, 1000)
 	require.NoError(t, err)
-	messages, batches = remaining()
-	assert.EqualValues(t, 20, messages)
-	assert.EqualValues(t, 20, batches)
+	assertLeft(10)
 }
 
-// 清理时每个批次在一个事务中删除。一次向同一分区发送的消息再多，也须分成多个批次，否则删除可能超时而一直清理不掉
+// 清理时每个批次在一个事务中删除。一次转发到同一分区的消息再多，也须分成多个批次，否则删除可能超时而一直清理不掉
 func TestCleanup_HugeSend(t *testing.T) {
 	t.Parallel()
 	const total = 2500
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
-	rs, err := newProducer(t, db).SendBatch(bg, lo.Times(total, func(int) dbmq.ProducerMessage { return dbmq.ProducerMessage{Topic: "t", Value: []byte("1")} })...)
-	require.NoError(t, err)
-	assignAll(t, db)
+	want := sendBatch(t, newProducer(t, db), "t", total)
+	relayAll(t, db, total)
 	repo := messagerepo.New(db)
 	got, err := fetchFrom(bg, repo, "t", 0, 0, total)
 	require.NoError(t, err)
-	require.Equal(t, lo.Map(rs, func(r dbmq.SendResult, _ int) int64 { return r.Offset }), lo.Map(got, func(m *message.Message, _ int) int64 { return m.ID }), "投递的顺序应与发送的相同")
+	require.Equal(t, want, lo.Map(got, func(m *message.Message, _ int) int64 { return numberOf(m.Body) }), "投递的顺序应与发送的相同")
 
 	backdate(t, db, 8)
 	for left := total; left > 0; {
@@ -300,24 +142,17 @@ func TestCleanup_HugeSend(t *testing.T) {
 	}
 }
 
-// 非 Leader 实例降低空闲检查频率，但 Leader 不可用时仍须及时编号。
-func TestSequencer_StandbyKeepsAssigning(t *testing.T) {
+// 一个批次中各消息来自时钟不同的生产者：未过期的不得随时钟落后的一起清理。
+func TestCleanup_BatchOfDifferentClocks(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
-	require.NoError(t, db.Exec("INSERT INTO mq_coordinator_leader_lock (lock_name, leader_ip, expire_time) VALUES ('dbmq:coordinator', 'other', DATE_ADD(NOW(3), INTERVAL 1 HOUR))").Error)
-	coord := newCoordinator(db)
-	coord.Start()
-	defer coord.Stop()
-	p := newProducer(t, db)
-	for range 3 {
-		send(t, p, "t", 1)
-		require.Eventually(t, func() bool {
-			var n int64
-			return db.Raw("SELECT COUNT(*) FROM mq_message_batches WHERE last_seq IS NULL").Scan(&n).Error == nil && n == 0
-		}, 3*time.Second, 20*time.Millisecond)
-	}
-	assert.False(t, coord.IsLeader())
+	send(t, newProducer(t, db), "t", 3)
+	require.NoError(t, db.Exec("UPDATE mq_inbox SET created_at = NOW(3) - INTERVAL 10 DAY ORDER BY id DESC LIMIT 1").Error)
+	relayAll(t, db)
+	require.EqualValues(t, 1, countRows(t, db, "mq_message_batches"))
+	require.NoError(t, newCoordinator(db).CleanupExpiredMessages(bg))
+	assert.EqualValues(t, 3, countRows(t, db, "mq_messages"))
 }
 
 // 统计由批次区间计算，结果必须与逐条计数一致。
@@ -326,18 +161,13 @@ func TestStats_MatchPerMessageCount(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	p := newProducer(t, db)
-	for n := 1; n <= 8; n++ {
-		ms := make([]dbmq.ProducerMessage, n)
-		for i := range ms {
-			ms[i] = dbmq.ProducerMessage{Topic: "t", Value: []byte(`{}`)}
-		}
-		_, err := p.SendBatch(bg, ms...)
-		require.NoError(t, err)
+	for n := 1; n <= 8; n++ { // 每次转发一个批次
+		sendBatch(t, p, "t", n)
+		relayAll(t, db)
 	}
-	assignAll(t, db)
 	seqs := seqsOf(t, db, "t", 0)
 	require.Len(t, seqs, 36)
-	send(t, p, "t", 4) // 未编号
+	send(t, p, "t", 4) // 尚未转发的不计入
 
 	tp := types.PartitionInfo{Topic: "t"}
 	progress, groups := consumerprogressrepo.New(db), consumergrouprepo.New(db)
@@ -347,7 +177,7 @@ func TestStats_MatchPerMessageCount(t *testing.T) {
 		_, err := groups.IncrementGenerationID(bg, group)
 		require.NoError(t, err)
 		require.NoError(t, registerAt(bg, progress, group, 1, tp, consumed, watermark))
-		wantLag, wantConsumed := int64(4), int64(0)
+		wantLag, wantConsumed := int64(0), int64(0)
 		for _, seq := range seqs {
 			if seq > consumed {
 				wantLag++
@@ -363,7 +193,7 @@ func TestStats_MatchPerMessageCount(t *testing.T) {
 		assert.Equal(t, wantLag, lag.Lag, "进度 %d 的 lag", consumed)
 		assert.Equal(t, wantConsumed, lag.ConsumedMessages, "进度 %d 的已消费数", consumed)
 		assert.Equal(t, seqs[35], lag.LatestOffset)
-		assert.EqualValues(t, 40, lag.TotalMessageCount)
+		assert.EqualValues(t, 36, lag.TotalMessageCount)
 	}
 
 	summaries, err := q.GetAllConsumerGroupsSummary(bg)
@@ -372,13 +202,13 @@ func TestStats_MatchPerMessageCount(t *testing.T) {
 	for _, s := range summaries {
 		got[s.GroupID] = s.Lag
 	}
-	assert.Equal(t, map[string]int64{"g0": 40, "g1": 39, "g2": 32, "g3": 19, "g4": 4}, got)
+	assert.Equal(t, map[string]int64{"g0": 36, "g1": 35, "g2": 28, "g3": 15, "g4": 0}, got)
 
 	stats, err := query.NewTopicQuery(db).GetPartitionStats(bg, "t", 0)
 	require.NoError(t, err)
 	assert.Equal(t, seqs[0], stats.FirstMessageID)
 	assert.Equal(t, seqs[35], stats.LastMessageID)
-	assert.EqualValues(t, 40, stats.MessageCount)
+	assert.EqualValues(t, 36, stats.MessageCount)
 	assertSizesMatchBodies(t, db)
 
 	// 批量接口、扩展信息接口与单组接口结果一致
@@ -417,13 +247,8 @@ func TestStats_ManyPartitionsAndGroups(t *testing.T) {
 	createTopic(t, db, "t", partitions, nil)
 	p := newProducer(t, db)
 	for range 3 {
-		ms := make([]dbmq.ProducerMessage, 4*partitions)
-		for i := range ms {
-			ms[i] = dbmq.ProducerMessage{Topic: "t", Value: []byte(`{}`)}
-		}
-		_, err := p.SendBatch(bg, ms...)
-		require.NoError(t, err)
-		assignAll(t, db)
+		sendBatch(t, p, "t", 4*partitions)
+		relayAll(t, db)
 	}
 	// 进度分散在消息之间：起点与终点既有批次边界，也有批次中间，还有序号空洞
 	var rows []string
@@ -496,6 +321,7 @@ func TestStats_ConsumedCountIncludesLast(t *testing.T) {
 	}
 
 	send(t, newProducer(t, db), "t", 10)
+	waitRelayed(t, db)
 	check(0, 10)
 	ms := pollBatch(t, c, 10)
 	require.NoError(t, c.CommitMessage(bg, ms[0]))
@@ -527,8 +353,8 @@ func assertCurrentSchema(t *testing.T, db *gorm.DB) {
 	assert.ElementsMatch(t, []indexRow{
 		{"PRIMARY", "id"},
 		{"idx_consume", "topic,partition,last_seq,last_id,first_id,size_bytes"},
-		{"idx_last_seq", "last_seq"},
 	}, indexes(t, db, "mq_message_batches"))
+	assert.ElementsMatch(t, []indexRow{{"PRIMARY", "id"}, {"idx_pending", "pending"}}, indexes(t, db, "mq_inbox"))
 	assert.Equal(t, "payload longblob", bodyType(t, db))
 	assert.ErrorContains(t, db.Exec("INSERT INTO mq_messages (topic, `partition`, message_key, headers, body) VALUES ('t', 0, '', '{}', '{}')").Error, "generated column", "必须拒绝旧版写入")
 	// 每次提交进度、心跳都要维护的索引，没有查询使用的不得保留
@@ -675,7 +501,7 @@ func newLegacyDB(t *testing.T, n, consumed int) *gorm.DB {
 	t.Helper()
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
-	require.NoError(t, db.Exec("DROP TABLE mq_messages, mq_message_batches, mq_message_sequence, mq_consumer_group_progress, mq_coordinator_leader_lock_members").Error)
+	require.NoError(t, db.Exec("DROP TABLE mq_inbox, mq_messages, mq_message_batches, mq_message_sequence, mq_consumer_group_progress, mq_coordinator_leader_lock_members").Error)
 	execScript(t, db, legacySchema)
 	require.NoError(t, db.Exec("ALTER TABLE mq_consumer_heartbeats ADD INDEX idx_generation_id (generation_id)").Error)
 	require.NoError(t, db.Exec("ALTER TABLE mq_manual_partition_assignments ADD INDEX idx_group (group_id)").Error)
@@ -720,6 +546,7 @@ func TestMigration_UpDown(t *testing.T) {
 
 	// 迁移后：从第 11 条继续，积压与新消息均不丢不重
 	fresh := send(t, newProducer(t, db), "t", 5)
+	relayAll(t, db)
 	assertSizesMatchBodies(t, db)
 	func() {
 		coord := newCoordinator(db)
@@ -730,9 +557,7 @@ func TestMigration_UpDown(t *testing.T) {
 		var got []int64
 		for len(got) < 25 {
 			ms := poll(t, c)
-			for _, m := range ms {
-				got = append(got, m.ID)
-			}
+			got = append(got, numbersOf(ms)...)
 			c.Acknowledge(ms...)
 			require.NoError(t, c.CommitSync(bg))
 			if len(ms) == 0 && t.Failed() {
@@ -747,12 +572,20 @@ func TestMigration_UpDown(t *testing.T) {
 		c.Close()
 	}()
 
-	// 回滚：已编号未消费、未编号的消息都必须落在进度之后
-	backlog := send(t, newProducer(t, db), "t", 4)
+	// 回滚：未消费的消息，包括尚未转发的，都必须落在进度之后
+	consumed := committed(t, db, "g", "t", 0)
+	backlog := send(t, newProducer(t, db), "t", 2)
+	relayAll(t, db)
+	backlog = append(backlog, send(t, newProducer(t, db), "t", 2)...)
+	require.EqualValues(t, 2, pendingIn(t, db))
 	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_progress (group_id, topic, `partition`, last_consumed_seq, subscription_start_watermark, generation_id) SELECT 'new', topic, `partition`, last_consumed_seq, last_consumed_seq - 1, 1 FROM mq_consumer_group_progress WHERE group_id = 'g'").Error)
 	require.NoError(t, admin.RollbackFromSeq(bg, false))
 	require.NoError(t, admin.RollbackFromSeq(bg, false), "重复执行应无副作用")
-	assert.Equal(t, backlog[0]-1, legacyProgress(t, db))
+	assert.Equal(t, consumed, legacyProgress(t, db))
+	var left []int64
+	require.NoError(t, db.Raw("SELECT body->'$.n' FROM mq_messages WHERE id > ? ORDER BY id", consumed).Scan(&left).Error)
+	assert.Equal(t, backlog, left)
+	assert.False(t, tableExists(t, db, "mq_inbox"))
 	assert.False(t, tableExists(t, db, "mq_message_sequence"))
 	assert.False(t, tableExists(t, db, "mq_message_batches"))
 	assert.False(t, tableExists(t, db, "mq_consumer_group_progress"))
@@ -769,7 +602,7 @@ func TestMigration_UpDown(t *testing.T) {
 	insertLegacy(t, db, 2)
 	require.NoError(t, admin.MigrateToSeq(bg, false))
 	require.NoError(t, admin.InitDB())
-	assert.Equal(t, backlog[0]-1, committed(t, db, "g", "t", 0))
+	assert.Equal(t, consumed, committed(t, db, "g", "t", 0))
 	for _, group := range []string{"g", "new"} { // 在新版中登记的消费组，起始位置是 seq
 		metrics, err := query.NewConsumerQuery(db).GetConsumerGroupMetrics(bg, group)
 		require.NoError(t, err)
@@ -806,7 +639,7 @@ func TestInitDB_Charset(t *testing.T) {
 			createTopic(t, db, topic, 1, nil)
 			_, err := newProducer(t, db).Send(bg, dbmq.ProducerMessage{Topic: topic, Key: key, Value: []byte("1")})
 			require.NoError(t, err)
-			assignAll(t, db)
+			relayAll(t, db)
 			ms, err := fetchFrom(bg, messagerepo.New(db), topic, 0, 0, 1)
 			require.NoError(t, err)
 			require.Len(t, ms, 1)
@@ -885,44 +718,32 @@ func TestMigration_MaxExecutionTime(t *testing.T) {
 	}
 }
 
-// 回滚时，seq 顺序与 ID 顺序不一致也不得跳过未消费的消息。
-func TestMigration_DownWithReorderedSeq(t *testing.T) {
+// 回滚期间仍有生产者在事务中发送：须等它结束，且不得丢失它的消息，重跑即可完成。
+func TestMigration_DownWaitsForSend(t *testing.T) {
 	t.Parallel()
-	db := newLegacyDB(t, 0, 0)
+	db := newLegacyDB(t, 3, 3)
 	admin := dbmq.NewAdminClient(db)
 	require.NoError(t, admin.MigrateToSeq(bg, false))
-
-	tx := db.Begin()
-	require.NoError(t, tx.Error)
-	late := send(t, newProducer(t, tx), "t", 1)[0]
-	send(t, newProducer(t, db), "t", 3)
-	assignAll(t, db)
-	require.NoError(t, tx.Commit().Error)
-	assignAll(t, db)
-
-	var maxOther int64
-	require.NoError(t, db.Raw("SELECT MAX(last_seq) FROM mq_message_batches WHERE first_id <> ?", late).Scan(&maxOther).Error)
-	require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress SET last_consumed_seq = ?", maxOther).Error)
-	require.NoError(t, admin.RollbackFromSeq(bg, false))
-	assert.Less(t, legacyProgress(t, db), late, "未消费的消息 %d 会被旧版跳过", late)
-}
-
-// 回滚被未提交的发送挡住时，须说明原因，结束后重跑即可。
-func TestMigration_DownBlockedByRowLock(t *testing.T) {
-	t.Parallel()
-	db := newLegacyDB(t, 3, 1)
-	require.NoError(t, dbmq.NewAdminClient(db).MigrateToSeq(bg, false))
 	tx := db.Begin()
 	defer tx.Rollback()
-	send(t, newProducer(t, tx), "t", 1)
-	limited := openDB(t, dbName(t, db), "innodb_lock_wait_timeout", "1")
+	late := send(t, newProducer(t, tx), "t", 1)
+
+	limited := openDB(t, dbName(t, db), "lock_wait_timeout", "1")
 	defer closeDB(limited)
-	require.ErrorContains(t, dbmq.NewAdminClient(limited).RollbackFromSeq(bg, false), "INNODB_TRX")
-	require.NoError(t, tx.Rollback().Error)
-	require.NoError(t, dbmq.NewAdminClient(limited).RollbackFromSeq(bg, false))
+	require.ErrorContains(t, dbmq.NewAdminClient(limited).RollbackFromSeq(bg, false), "INNODB_TRX", "须说明被谁挡住")
+
+	done := make(chan error, 1)
+	go func() { done <- admin.RollbackFromSeq(bg, false) }()
+	require.Eventually(t, func() bool { return waiting(t, db, "LOCK TABLES") == 1 }, 20*time.Second, 20*time.Millisecond)
+	require.NoError(t, tx.Commit().Error)
+	require.ErrorContains(t, <-done, "仍有生产者")
+	require.NoError(t, admin.RollbackFromSeq(bg, false))
+	var left []int64
+	require.NoError(t, db.Raw("SELECT body->'$.n' FROM mq_messages WHERE id > ?", legacyProgress(t, db)).Scan(&left).Error)
+	assert.Equal(t, late, left)
 }
 
-// 回滚时，位置会换算到最早的未消费消息之前，那里可能是其他分区的消息。再次升级后，滞后的消费组仍须列出。
+// 回滚后又写入了其他分区的消息。再次升级后，滞后的消费组仍须列出。
 func TestMigration_StaleProgressAfterDown(t *testing.T) {
 	t.Parallel()
 	db := newLegacyDB(t, 3, 3)
@@ -942,7 +763,6 @@ func TestMigration_StaleProgressAfterDown(t *testing.T) {
 	}
 	check()
 	require.NoError(t, admin.RollbackFromSeq(bg, false))
-	require.EqualValues(t, 5, legacyProgress(t, db), "最早的未消费消息之前")
 	require.NoError(t, admin.MigrateToSeq(bg, false))
 	check()
 
@@ -976,24 +796,27 @@ func TestMigration_Body(t *testing.T) {
 		_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(body)})
 		require.NoError(t, err)
 	}
+	relayAll(t, db)
 	assert.Equal(t, append(slices.Clone(legacy), number, ""), bodies(t, db))
 
 	// 旧版无法保存的消息体：必须在修改任何内容之前拒绝回滚
-	bad, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(`1e400`)})
+	_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(`1e400`)})
 	require.NoError(t, err)
-	require.ErrorContains(t, admin.RollbackFromSeq(bg, false), fmt.Sprintf("[%d]", bad.Offset))
+	require.ErrorContains(t, admin.RollbackFromSeq(bg, false), fmt.Sprintf("[%d]", lastID(t, db)))
 	assert.True(t, tableExists(t, db, "mq_consumer_group_progress"))
+	assert.True(t, tableExists(t, db, "mq_inbox"))
 	assert.Equal(t, append(slices.Clone(legacy), number, "", "1e400"), bodies(t, db))
-	require.NoError(t, db.Exec("DELETE FROM mq_messages WHERE id = ?", bad.Offset).Error)
+	require.NoError(t, db.Exec("DELETE FROM mq_messages WHERE id = ?", lastID(t, db)).Error)
 	for _, body := range []string{
 		`{"` + strings.Repeat("k", 65536) + `":1}`,          // 键过长，只在存储时才报错
 		strings.Repeat("[", 101) + strings.Repeat("]", 101), // 嵌套过深
 	} {
-		bad, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(body)})
+		_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(body)})
 		require.NoError(t, err)
+		bad := lastID(t, db)
 		send(t, p, "t", 2)
-		require.ErrorContains(t, admin.RollbackFromSeq(bg, false), fmt.Sprintf("[%d]", bad.Offset))
-		require.NoError(t, db.Exec("DELETE FROM mq_messages WHERE id >= ?", bad.Offset).Error)
+		require.ErrorContains(t, admin.RollbackFromSeq(bg, false), fmt.Sprintf("[%d]", bad))
+		require.NoError(t, db.Exec("DELETE FROM mq_messages WHERE id >= ?", bad).Error)
 	}
 
 	require.NoError(t, admin.RollbackFromSeq(bg, false))
@@ -1179,7 +1002,7 @@ func TestMigration_Guards(t *testing.T) {
 		wg.Wait()
 		assert.Positive(t, succeeded.Load())
 		send(t, newProducer(t, db), "t", 1)
-		assignAll(t, db)
+		relayAll(t, db)
 		assert.Len(t, seqsOf(t, db, "t", 0), 51)
 	})
 
@@ -1190,7 +1013,7 @@ func TestMigration_Guards(t *testing.T) {
 		require.NoError(t, db.Exec("DELETE FROM mq_message_sequence").Error)
 		require.NoError(t, admin.MigrateToSeq(bg, false), "重新执行应补齐计数器")
 		send(t, newProducer(t, db), "t", 1)
-		assignAll(t, db)
+		relayAll(t, db)
 		assertContinues(t, []int64{1, 2, 3, 4, 5}, seqsOf(t, db, "t", 0))
 	})
 
@@ -1225,7 +1048,7 @@ func TestMigration_Guards(t *testing.T) {
 		}
 		require.NoError(t, admin.MigrateToSeq(bg, false))
 		send(t, newProducer(t, db), "t", 1)
-		assignAll(t, db)
+		relayAll(t, db)
 		assertContinues(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, seqsOf(t, db, "t", 0))
 	})
 
@@ -1233,7 +1056,7 @@ func TestMigration_Guards(t *testing.T) {
 		db := newLegacyDB(t, 0, 5000)
 		require.NoError(t, dbmq.NewAdminClient(db).MigrateToSeq(bg, false))
 		send(t, newProducer(t, db), "t", 1)
-		assignAll(t, db)
+		relayAll(t, db)
 		seqs := seqsOf(t, db, "t", 0)
 		require.Len(t, seqs, 1)
 		assert.Greater(t, seqs[0], int64(5000), "新消息的 seq 必须大于已有消费进度")

@@ -63,7 +63,7 @@ func TestFetch_CanceledWhileScanning(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	send(t, newProducer(t, db), "t", 3)
-	assignAll(t, db)
+	relayAll(t, db)
 
 	var (
 		cancel context.CancelFunc

@@ -10,7 +10,6 @@ import (
 	"os"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -24,15 +23,13 @@ import (
 	"gorm.io/gorm"
 )
 
-// startNotified 启动启用通知的消费者与生产者
+// startNotified 启动启用通知的协调器与消费者
 func startNotified(t *testing.T, db *gorm.DB, rdb redis.UniversalClient, topic string) (*dbmq.Consumer, *dbmq.Producer) {
 	t.Helper()
 	t.Cleanup(func() { _ = rdb.Close() })
-	startCoordinator(t, db)
+	startCoordinatorRedis(t, db, rdb)
 	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: true, GroupID: "g", ClientID: "c"}, topic)
-	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: true})
-	require.NoError(t, err)
-	return c, p
+	return c, newProducer(t, db)
 }
 
 // assertWoken 断言空闲等待中的 Poll 会被新消息立即唤醒，而非等满 timeout
@@ -61,7 +58,7 @@ func wokenByNotification(t *testing.T, c *dbmq.Consumer, p *dbmq.Producer, topic
 	r := <-done
 	require.Len(t, r.ms, 1)
 	require.NoError(t, c.CommitMessage(bg, r.ms[0]))
-	return r.at.Sub(sentAt) < timeout*2/3 // 短于收不到通知时的检查间隔 5 秒；磁盘卡顿时发送与编号可能各慢一两秒
+	return r.at.Sub(sentAt) < timeout*2/3 // 短于收不到通知时的检查间隔 5 秒；磁盘卡顿时发送与转发可能各慢一两秒
 }
 
 // 收不到通知时，等待中的 Poll 仍须在约 5 秒内发现新消息，不能等满 timeout。
@@ -70,10 +67,10 @@ func TestNotification_Missed(t *testing.T) {
 	t.Parallel()
 	redisVariants(t, func(t *testing.T, db *gorm.DB, topic string, rdb redis.UniversalClient) {
 		createTopic(t, db, topic, 1, nil)
-		startCoordinator(t, db)
+		startCoordinator(t, db) // 不发送通知
 		c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil, GroupID: "g"}, topic)
 		waitReady(t, c)
-		p := newProducer(t, db) // 不发送通知
+		p := newProducer(t, db)
 		for range 2 {
 			var sentAt time.Time
 			sent := make(chan struct{})
@@ -94,44 +91,6 @@ func TestNotification_Missed(t *testing.T) {
 }
 
 // 数据库匹配 Topic 时不区分大小写，生产者、消费者的写法与创建时不同也须能实时唤醒；发送结果保留调用方的写法。
-// 通知早于编号。编号推迟期间如果有大量其他消息写入，编号后消费者仍须很快收到，而不是等满 timeout。
-func TestNotification_NumberingDelayed(t *testing.T) {
-	t.Parallel()
-	addr := os.Getenv(envRedisAddr)
-	if addr == "" {
-		t.Skipf("%s 未设置", envRedisAddr)
-	}
-	db := newDB(t)
-	createTopic(t, db, "t", 1, nil)
-	createTopic(t, db, "busy", 1200, nil)
-	c, p := startNotified(t, db, redis.NewClient(&redis.Options{Addr: addr}), "t")
-	waitReady(t, c)
-	others := make([]dbmq.ProducerMessage, 5000) // 几乎每个分区都有消息，每个分区一批
-	for i := range others {
-		others[i] = dbmq.ProducerMessage{Topic: "busy", Value: []byte("1")}
-	}
-
-	tx := db.Begin()
-	require.NoError(t, tx.Error)
-	assert.NoError(t, tx.Exec("SELECT * FROM mq_message_sequence FOR UPDATE").Error)
-	var numbering sync.WaitGroup
-	defer numbering.Wait()
-	numbering.Go(func() {
-		defer tx.Rollback()
-		time.Sleep(500 * time.Millisecond)
-		_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")})
-		assert.NoError(t, err)
-		_, err = newProducer(t, db).SendBatch(bg, others...)
-		assert.NoError(t, err)
-		time.Sleep(2 * time.Second)
-	})
-	start := time.Now()
-	ms, err := c.Poll(bg, 15*time.Second)
-	require.NoError(t, err)
-	require.Len(t, ms, 1)
-	assert.Less(t, time.Since(start), 9*time.Second)
-}
-
 func TestNotification_TopicCase(t *testing.T) {
 	t.Parallel()
 	redisVariants(t, func(t *testing.T, db *gorm.DB, topic string, rdb redis.UniversalClient) {
@@ -356,87 +315,7 @@ func TestNotification_SubscribeDenied(t *testing.T) {
 	assert.Less(t, time.Since(start), 10*time.Second)
 }
 
-// 发送后立即退出的进程可以用 Flush 等待通知发出。Redis 无应答时须按 ctx 的期限返回。
-func TestProducer_Flush(t *testing.T) {
-	t.Parallel()
-	addr := os.Getenv(envRedisAddr)
-	if addr == "" {
-		t.Skipf("%s 未设置", envRedisAddr)
-	}
-	proxy, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	freeze := forward(t, proxy, addr)
-	rdb := redis.NewClient(&redis.Options{Addr: proxy.Addr().String()})
-	defer rdb.Close()
-	direct := redis.NewClient(&redis.Options{Addr: addr})
-	defer direct.Close()
-	db := newDB(t)
-	topic := fmt.Sprintf("regression-flush-%d", time.Now().UnixNano())
-	createTopic(t, db, topic, 20, nil)
-	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: true})
-	require.NoError(t, err)
-	require.NoError(t, p.Flush(bg), "尚未发送时立即返回")
-
-	sub := direct.PSubscribe(bg, "mq_notify:*"+topic+"*")
-	defer sub.Close()
-	_, err = sub.Receive(bg)
-	require.NoError(t, err)
-	send(t, p, topic, 20)
-	require.NoError(t, p.Flush(bg))
-	notified := make(map[string]bool)
-	for len(notified) < 20 {
-		m, err := sub.ReceiveTimeout(bg, time.Second)
-		require.NoError(t, err, "返回时各分区的通知都须已发出")
-		notified[m.(*redis.Message).Channel] = true
-	}
-
-	freeze()
-	send(t, p, topic, 1)
-	ctx, cancel := context.WithTimeout(bg, 500*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	assert.ErrorIs(t, p.Flush(ctx), context.DeadlineExceeded)
-	assert.Less(t, time.Since(start), 2*time.Second)
-}
-
-// 在使用方的事务中发送：通知先于提交到达，提交后仍须及时收到，而不是等满 timeout。
-func TestNotification_InTransaction(t *testing.T) {
-	t.Parallel()
-	addr := os.Getenv(envRedisAddr)
-	if addr == "" {
-		t.Skipf("%s 未设置", envRedisAddr)
-	}
-	db := newDB(t)
-	topic := fmt.Sprintf("regression-tx-%d", time.Now().UnixNano())
-	createTopic(t, db, topic, 1, nil)
-	rdb := redis.NewClient(&redis.Options{Addr: addr})
-	c, _ := startNotified(t, db, rdb, topic)
-	waitReady(t, c)
-	time.Sleep(time.Second) // 等待订阅生效
-	for range 3 {
-		committed := make(chan time.Time, 1)
-		go func() {
-			time.Sleep(200 * time.Millisecond)
-			assert.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-				p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: tx, Redis: rdb, NotificationEnabled: true})
-				if err != nil {
-					return err
-				}
-				_, err = p.Send(bg, dbmq.ProducerMessage{Topic: topic, Value: []byte(`1`)})
-				time.Sleep(400 * time.Millisecond)
-				return err
-			}))
-			committed <- time.Now()
-		}()
-		ms, err := c.Poll(bg, 10*time.Second)
-		require.NoError(t, err)
-		require.Len(t, ms, 1)
-		assert.Less(t, time.Since(<-committed), 3*time.Second)
-		require.NoError(t, c.CommitMessage(bg, ms[0]))
-	}
-}
-
-// Redis 不响应但不断开时，发送消息不得堆积 goroutine。
+// Redis 不响应但不断开时，不得推迟转发，也不得堆积 goroutine。
 func TestNotification_RedisHangs(t *testing.T) {
 	hang, err := net.Listen("tcp", "127.0.0.1:0") // 握手由内核完成，但永不响应
 	require.NoError(t, err)
@@ -445,12 +324,17 @@ func TestNotification_RedisHangs(t *testing.T) {
 	createTopic(t, db, "t", 2, nil)
 	rdb := redis.NewClient(&redis.Options{Addr: hang.Addr().String()})
 	t.Cleanup(func() { _ = rdb.Close() })
-	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: true})
-	require.NoError(t, err)
-
+	startCoordinatorRedis(t, db, rdb)
+	p := newProducer(t, db)
 	send(t, p, "t", 2)
+	waitRelayed(t, db)
 	before := runtime.NumGoroutine()
-	send(t, p, "t", 300)
+	for range 30 {
+		send(t, p, "t", 2)
+		start := time.Now()
+		waitRelayed(t, db)
+		require.Less(t, time.Since(start), 2*time.Second)
+	}
 	assert.Less(t, runtime.NumGoroutine()-before, 30)
 }
 
@@ -460,15 +344,12 @@ func TestNotification_UnsetClient(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
-	startCoordinator(t, db)
 	var rdb *redis.Client
+	startCoordinatorRedis(t, db, rdb)
 	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g", Redis: rdb, NotificationEnabled: true}, "t")
 	waitReady(t, c)
-	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: true})
-	require.NoError(t, err)
-	want := send(t, p, "t", 1)
-	assert.Equal(t, want[0], pollBatch(t, c, 1)[0].ID)
-	require.NoError(t, p.Flush(bg))
+	want := send(t, newProducer(t, db), "t", 1)
+	assert.Equal(t, want, numbersOf(pollBatch(t, c, 1)))
 }
 
 func newRedis(t *testing.T) *redis.Client {
@@ -487,16 +368,17 @@ func TestPoll_SpacedOut(t *testing.T) {
 	t.Parallel()
 	db, rdb, topic := newDB(t), newRedis(t), fmt.Sprintf("regression-space-%d", time.Now().UnixNano())
 	createTopic(t, db, topic, 4, nil)
-	startCoordinator(t, db)
-	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: true})
-	require.NoError(t, err)
+	startCoordinatorRedis(t, db, rdb)
+	p := newProducer(t, db)
 	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: true, GroupID: "g"}, topic)
 	waitReady(t, c)
 
 	const n = 200
 	go func() {
-		for range time.Tick(10 * time.Millisecond) {
-			if r, err := p.Send(bg, dbmq.ProducerMessage{Topic: topic, Value: []byte("1")}); err != nil || r.Offset >= n {
+		for range n {
+			time.Sleep(10 * time.Millisecond)
+			if _, err := p.Send(bg, dbmq.ProducerMessage{Topic: topic, Value: []byte("1")}); err != nil {
+				t.Error(err)
 				return
 			}
 		}
@@ -526,7 +408,7 @@ func TestPoll_SpacingBacklogAndSparse(t *testing.T) {
 	t.Parallel()
 	db, rdb, topic := newDB(t), newRedis(t), fmt.Sprintf("regression-space-%d", time.Now().UnixNano())
 	createTopic(t, db, topic, 1, nil)
-	startCoordinator(t, db)
+	startCoordinatorRedis(t, db, rdb)
 	const n, interval = 200, 4 * time.Second
 	send(t, newProducer(t, db), topic, n)
 	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: true, GroupID: "g", PollFetchLimit: 5, MinPollInterval: interval}, topic)
@@ -544,8 +426,7 @@ func TestPoll_SpacingBacklogAndSparse(t *testing.T) {
 	_, err := c.Poll(bg, interval+time.Second) // 收下之前的通知，须长于间隔，否则不会等待通知
 	require.NoError(t, err)
 	time.Sleep(interval) // 收到通知也重新计算间隔
-	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: true})
-	require.NoError(t, err)
+	p := newProducer(t, db)
 	got := make(chan time.Time, 1)
 	go func() {
 		if ms, err := c.Poll(bg, 30*time.Second); err == nil && len(ms) == 1 {
@@ -574,13 +455,13 @@ func TestPoll_SpacingReadableBacklog(t *testing.T) {
 			t.Parallel()
 			db, rdb, topic := newDB(t), newRedis(t), fmt.Sprintf("regression-space-%d", time.Now().UnixNano())
 			createTopic(t, db, topic, c.partitions, nil)
-			startCoordinator(t, db)
+			startCoordinatorRedis(t, db, rdb)
 			p := newProducer(t, db)
 			for range 4 {
 				_, err := p.Send(bg, dbmq.ProducerMessage{Topic: topic, Value: []byte(`"` + strings.Repeat("x", c.size) + `"`)})
 				require.NoError(t, err)
 			}
-			waitNumbered(t, db)
+			waitRelayed(t, db)
 			consumer := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: true, GroupID: "g", PollFetchLimit: 1, MinPollInterval: 5 * time.Second}, topic)
 			waitReady(t, consumer)
 			for received := 0; received < 4; {

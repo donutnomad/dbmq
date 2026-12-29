@@ -5,10 +5,8 @@ package regression
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,165 +14,35 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq"
-	"github.com/donutnomad/dbmq/internal/domain/message"
-	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
 	"github.com/donutnomad/dbmq/internal/types"
 	mysqldriver "github.com/go-sql-driver/mysql"
-	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
-// 长事务（如备份）期间，同一事务中先后发送的消息不得乱序，无论提交发生在编号过程中的哪一刻。
-func TestSequencer_PurgeLagKeepsOrder(t *testing.T) {
-	t.Parallel()
-	for name, uncommitted := range map[string]int{
-		"few-uncommitted":  0,
-		"many-uncommitted": 25_000, // 待编号的批次多到需要分页
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			db := newDB(t)
-			createTopic(t, db, "t", 1, nil)
-			blockPurge(t, db, 200_000)
-			if uncommitted > 0 {
-				open := db.Begin()
-				require.NoError(t, open.Error)
-				defer open.Rollback()
-				require.NoError(t, open.Exec("INSERT INTO mq_message_batches (topic, `partition`, first_id, last_id)"+
-					" SELECT 'other', 0, 0, 0 FROM digits a, digits b, digits c, digits d, digits e LIMIT ?", uncommitted).Error)
-			}
-
-			ctx, stop := context.WithCancel(bg)
-			defer stop()
-			var sequencers, writers sync.WaitGroup
-			for range 2 {
-				repo := messagerepo.New(openDB(t, dbName(t, db)))
-				sequencers.Go(func() {
-					for ctx.Err() == nil {
-						if _, err := repo.AssignSeqs(ctx, 2000); err != nil && ctx.Err() == nil {
-							t.Error(err)
-							return
-						}
-					}
-				})
-			}
-			const perTx = 5
-			sent := make([]int, 20)
-			deadline := time.Now().Add(8 * time.Second)
-			writerDB := openDB(t, dbName(t, db))
-			for w := range sent {
-				writers.Go(func() {
-					for time.Now().Before(deadline) {
-						err := writerDB.Transaction(func(tx *gorm.DB) error {
-							p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: tx})
-							for i := 0; i < perTx && err == nil; i++ {
-								_, err = p.Send(bg, dbmq.ProducerMessage{Topic: "t", Key: strconv.Itoa(w), Value: fmt.Appendf(nil, "%d", sent[w]+i)})
-								time.Sleep(3 * time.Millisecond)
-							}
-							return err
-						})
-						if err != nil {
-							t.Error(err)
-							return
-						}
-						sent[w] += perTx
-					}
-				})
-			}
-			writers.Wait()
-			total := 0
-			for _, n := range sent {
-				total += n
-			}
-			require.Eventually(t, func() bool {
-				var pending int64
-				err := db.Raw("SELECT COUNT(*) FROM mq_message_batches WHERE topic = 't' AND last_seq IS NULL").Scan(&pending).Error
-				return err == nil && pending == 0
-			}, 20*time.Second, 50*time.Millisecond)
-			stop()
-			sequencers.Wait()
-
-			next, received, disorder := map[string]int{}, 0, 0
-			for after := int64(0); ; {
-				ms, err := fetchFrom(bg, messagerepo.New(db), "t", 0, after, 1000)
-				require.NoError(t, err)
-				if len(ms) == 0 {
-					break
-				}
-				for _, m := range ms {
-					n, err := strconv.Atoi(string(m.Body))
-					require.NoError(t, err)
-					if n != next[m.MessageKey] {
-						disorder++
-					}
-					next[m.MessageKey] = n + 1
-				}
-				received += len(ms)
-				after = ms[len(ms)-1].Seq
-			}
-			assert.Equal(t, total, received)
-			assert.Zero(t, disorder, "共 %d 条消息", total)
-		})
-	}
-}
-
-// 在使用方的事务中发送时 ctx 到期，已执行的写入须撤销：使用方仍可能提交该事务，
-// 残留的消息没有批次，永远不会被消费和清理。
-func TestProducer_ContextExpiredInUserTransaction(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 1, nil)
-	var expire func()
-	db.Logger = &sqlHook{Interface: db.Logger, fn: func(sql string, _ time.Duration) {
-		if expire != nil && strings.HasPrefix(sql, "INSERT INTO `mq_messages`") {
-			expire()
-			expire = nil
-		}
-	}}
-	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		p := newProducer(t, tx)
-		if _, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte("1")}); err != nil {
-			return err
-		}
-		ctx, cancel := context.WithCancel(bg)
-		expire = cancel // 消息写入后、批次写入前到期
-		_, err := p.Send(ctx, dbmq.ProducerMessage{Topic: "t", Value: []byte("2")})
-		require.Nil(t, expire, "未在消息写入后到期")
-		require.ErrorIs(t, err, context.Canceled)
-		_, err = p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte("3")})
-		return err
-	}))
-	assert.EqualValues(t, 2, messagesIn(t, db, "t", 0))
-	assignAll(t, db)
-	ms, err := fetchFrom(bg, messagerepo.New(db), "t", 0, 0, 10)
-	require.NoError(t, err)
-	require.Len(t, ms, 2)
-	assert.Equal(t, []string{"1", "3"}, []string{string(ms[0].Body), string(ms[1].Body)})
-}
-
-// 消息表较小时，清理不得等待其他未提交的发送，也不得因此阻塞编号。
+// 消息表较小时，清理不得等待其他 Topic 被锁住的行，也不得因此阻塞转发。
 func TestCleanup_SmallTableNotBlocked(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	createTopic(t, db, "old", 1, nil)
 	createTopic(t, db, "other", 1, nil)
 	repo := messagerepo.New(db)
-	for range 30 {
-		require.NoError(t, repo.CreateBatch(bg, messagesOf("old", 100)))
-	}
-	assignAll(t, db)
+	p := newProducer(t, db)
+	sendBatch(t, p, "old", 3000)
+	relayAll(t, db, 100)
+	send(t, p, "other", 1)
+	relayAll(t, db)
 	require.NoError(t, db.Exec("ANALYZE TABLE mq_messages, mq_message_batches").Error)
 
 	tx := db.Begin()
 	require.NoError(t, tx.Error)
 	defer tx.Rollback()
-	send(t, newProducer(t, tx), "other", 1)
+	require.NoError(t, tx.Exec("UPDATE mq_messages SET message_key = 'x' WHERE topic = 'other'").Error)
 	ctx, cancel := context.WithTimeout(bg, 5*time.Second)
 	defer cancel()
 	n, _, err := repo.DeleteExpired(ctx, "", "old", 0, 0, math.MaxInt64, time.Now().Add(time.Hour), 1000)
@@ -189,12 +57,10 @@ func TestCleanup_TopicsTakeTurns(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "a", 1, nil)
 	createTopic(t, db, "b", 1, nil)
-	repo := messagerepo.New(db)
-	for range 40 {
-		require.NoError(t, repo.CreateBatch(bg, messagesOf("a", 1000)))
-	}
-	require.NoError(t, repo.CreateBatch(bg, messagesOf("b", 10)))
-	assignAll(t, db)
+	p := newProducer(t, db)
+	sendBatch(t, p, "a", 40_000)
+	sendBatch(t, p, "b", 10)
+	relayAll(t, db)
 	backdate(t, db, 8)
 
 	done := make(chan error, 1)
@@ -203,65 +69,6 @@ func TestCleanup_TopicsTakeTurns(t *testing.T) {
 	assert.Positive(t, messagesIn(t, db, "a", 0), "b 须等 a 全部清理完")
 	require.NoError(t, <-done)
 	assert.Zero(t, messagesIn(t, db, "a", 0))
-}
-
-func messagesOf(topic string, n int) []*message.Message {
-	ms := make([]*message.Message, n)
-	for i := range ms {
-		ms[i] = &message.Message{Topic: topic, Body: []byte("1")}
-	}
-	return ms
-}
-
-// 有写入的长事务期间重启协调器后，新实例须能立即编号：它若先用普通查询，该查询随已编号的批次数变慢，
-// 数百万批次时每次都会超时，新消息永远不可消费。
-func TestSequencer_RestartDuringLongTransaction(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 1, nil)
-	blockPurge(t, db, 400_000)
-	p := newProducer(t, db)
-	fastest := func(assign func() (int, error)) time.Duration {
-		best := time.Hour
-		for range 5 {
-			send(t, p, "t", 1)
-			start := time.Now()
-			n, err := assign()
-			best = min(best, time.Since(start))
-			require.NoError(t, err)
-			require.Equal(t, 1, n)
-		}
-		return best
-	}
-	running := messagerepo.New(db)
-	for range 2 {
-		_, err := running.AssignSeqs(bg, 2000)
-		require.NoError(t, err)
-	}
-	base := fastest(func() (int, error) { return running.AssignSeqs(bg, 2000) })
-	restarted := fastest(func() (int, error) { return messagerepo.New(db).AssignSeqs(bg, 2000) })
-	assert.Less(t, restarted, 3*base+50*time.Millisecond, "一直运行的实例用时 %v", base)
-}
-
-// 未提交的批次数略少于一页时，其后已提交的批次须一次编完，不能每轮只编寥寥几个。
-func TestSequencer_NearlyFullPageOfUncommitted(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	blockPurge(t, db, 100_000)
-	insert := func(db *gorm.DB, n int) {
-		require.NoError(t, db.Exec("INSERT INTO mq_message_batches (topic, `partition`, first_id, last_id)"+
-			" SELECT 'other', 0, 0, 0 FROM digits a, digits b, digits c, digits d, digits e LIMIT ?", n).Error)
-	}
-	open := db.Begin()
-	require.NoError(t, open.Error)
-	defer open.Rollback()
-	insert(open, 9_999)
-	insert(db, 5_000)
-	ctx, cancel := context.WithTimeout(bg, 10*time.Second)
-	defer cancel()
-	n, err := messagerepo.New(db).AssignSeqs(ctx, 2000)
-	require.NoError(t, err)
-	assert.Equal(t, 5_000, n)
 }
 
 // 删除正在写入的 Topic 不得残留消息：残留的消息无法清理，重建同名 Topic 后还会被消费。
@@ -288,6 +95,7 @@ func TestAdmin_DeleteTopicWhileSending(t *testing.T) {
 					}
 				})
 			}
+			stopRelay := relayLoop(t, session, 1000)
 			for range 10 {
 				createTopic(t, session, "t", 1, nil)
 				time.Sleep(50 * time.Millisecond)
@@ -295,16 +103,17 @@ func TestAdmin_DeleteTopicWhileSending(t *testing.T) {
 				time.Sleep(30 * time.Millisecond)
 				assert.Zero(t, messagesIn(t, db, "t", 0))
 				assert.Zero(t, countRows(t, db, "mq_message_batches"))
+				assert.Zero(t, pendingIn(t, db))
 			}
 			stop()
 			senders.Wait()
+			stopRelay()
 		})
 	}
 }
 
-// 写入方插入消息之后、登记批次之前尚未持有 Topic 的锁。删除 Topic 不得等待这些未提交的消息，也不得阻塞其他 Topic 的发送：
-// 否则会与写入方反复死锁，写入频繁时一直删不完。
-func TestAdmin_DeleteTopicIgnoresUncommitted(t *testing.T) {
+// 删除 Topic 须等待尚未提交的发送，否则删除之后仍会有它的消息；期间不得阻塞其他 Topic 的发送与转发。
+func TestAdmin_DeleteTopicWaitsForSend(t *testing.T) {
 	t.Parallel()
 	for _, isolation := range []string{"READ-COMMITTED", "REPEATABLE-READ"} {
 		t.Run(isolation, func(t *testing.T) {
@@ -315,19 +124,28 @@ func TestAdmin_DeleteTopicIgnoresUncommitted(t *testing.T) {
 			createTopic(t, db, "t", 1, nil)
 			createTopic(t, db, "u", 1, nil)
 			send(t, newProducer(t, db), "t", 3)
+			relayAll(t, db)
 
 			writer := session.Begin()
 			require.NoError(t, writer.Error)
 			defer writer.Rollback()
-			require.NoError(t, writer.Exec("INSERT INTO mq_messages (topic, `partition`, message_key, headers, payload) VALUES ('t', 0, '', '{}', '1')").Error)
+			send(t, newProducer(t, writer), "t", 1)
+			deleted := make(chan error, 1)
+			go func() { deleted <- dbmq.NewAdminClient(session).DeleteTopics(bg, []string{"t"}) }()
+			require.Eventually(t, func() bool { return messagesIn(t, db, "t", 0) == 0 }, 10*time.Second, 20*time.Millisecond)
 
-			ctx, cancel := context.WithTimeout(bg, 10*time.Second)
+			ctx, cancel := context.WithTimeout(bg, 5*time.Second)
 			defer cancel()
-			require.NoError(t, dbmq.NewAdminClient(session).DeleteTopics(ctx, []string{"t"}))
 			_, err := newProducer(t, session).Send(ctx, dbmq.ProducerMessage{Topic: "u", Value: []byte("1")})
 			require.NoError(t, err)
+			relayAll(t, session)
+			assert.EqualValues(t, 1, messagesIn(t, db, "u", 0))
+			require.Empty(t, deleted, "没有等待未提交的发送")
+
+			require.NoError(t, writer.Commit().Error)
+			require.NoError(t, <-deleted)
+			assert.Zero(t, pendingIn(t, db))
 			assert.Zero(t, messagesIn(t, db, "t", 0))
-			assert.EqualValues(t, 1, countRows(t, db, "mq_message_batches"))
 		})
 	}
 }
@@ -358,7 +176,7 @@ func TestAdmin_RecreateTopicKeepsPosition(t *testing.T) {
 			c = startConsumer(t, cfg, "t")
 			waitReady(t, c)
 			got = pollBatch(t, c, 12)
-			assert.ElementsMatch(t, want, lo.Map(got, func(m dbmq.ConsumerMessage, _ int) int64 { return m.ID }))
+			assert.ElementsMatch(t, want, numbersOf(got))
 		})
 	}
 }
@@ -383,7 +201,7 @@ func TestAdmin_RecreateTopicSimilarName(t *testing.T) {
 				c = startConsumer(t, cfg, name)
 				waitReady(t, c)
 				got := pollBatch(t, c, 4)
-				assert.ElementsMatch(t, want, lo.Map(got, func(m dbmq.ConsumerMessage, _ int) int64 { return m.ID }))
+				assert.ElementsMatch(t, want, numbersOf(got))
 				c.Acknowledge(got...)
 				require.NoError(t, c.CommitSync(bg))
 				c.Close()
@@ -479,22 +297,6 @@ func TestAdmin_CreateTopicInUserTransaction(t *testing.T) {
 	assert.EqualValues(t, 5, committed(t, db, "g", "Recreated", 0))
 }
 
-// 到数据库的网络往返较长时，不得误判为 purge 滞后而一直使用往返次数多得多的编号方式。
-func TestSequencer_NetworkLatencyIsNotPurgeLag(t *testing.T) {
-	t.Parallel()
-	const roundTrip = 40 * time.Millisecond
-	db := newDB(t)
-	repo := messagerepo.New(interfaces.Plain(openSlow(t, db, roundTrip/2, 100<<20)))
-	fastest := time.Hour
-	for range 10 {
-		start := time.Now()
-		_, err := repo.AssignSeqs(bg, 100)
-		require.NoError(t, err)
-		fastest = min(fastest, time.Since(start))
-	}
-	assert.Less(t, fastest, 3*roundTrip, "空闲时应只需一次往返")
-}
-
 // 删除 Topic 期间向它发送，应得知 Topic 不存在，而不是数据库的死锁错误；多个管理员以不同顺序同时删除时也不得死锁。
 func TestAdmin_DeleteTopicNoDeadlockErrors(t *testing.T) {
 	t.Parallel()
@@ -520,6 +322,7 @@ func TestAdmin_DeleteTopicNoDeadlockErrors(t *testing.T) {
 			}
 		})
 	}
+	stopRelay := relayLoop(t, db, 1000)
 	for range 10 {
 		for _, topic := range topics {
 			createTopic(t, db, topic, 1, nil)
@@ -544,6 +347,9 @@ func TestAdmin_DeleteTopicNoDeadlockErrors(t *testing.T) {
 	}
 	stop()
 	senders.Wait()
+	stopRelay()
+	assert.Zero(t, countRows(t, db, "mq_message_batches"))
+	assert.Zero(t, pendingIn(t, db))
 	assert.Positive(t, sent.Load())
 	assert.Zero(t, deadlocks.Load(), "发送返回了死锁错误")
 }
@@ -551,29 +357,33 @@ func TestAdmin_DeleteTopicNoDeadlockErrors(t *testing.T) {
 // 备份等长事务期间删除 Topic 不得锁住其他 Topic 的行：刚删除的行尚未被 purge 时，优化器会倾向于全表扫描。
 func TestAdmin_DeleteTopicDuringLongTransaction(t *testing.T) {
 	t.Parallel()
-	for _, table := range []string{"mq_messages", "mq_message_batches"} {
+	const rows = 5000
+	for table, prepare := range map[string]func(t *testing.T, db *gorm.DB){
+		"mq_inbox": func(t *testing.T, db *gorm.DB) {
+			sendBatch(t, newProducer(t, db), "big", rows)
+			send(t, newProducer(t, db), "other", 20)
+		},
+		"mq_messages": func(t *testing.T, db *gorm.DB) {
+			sendBatch(t, newProducer(t, db), "big", rows)
+			send(t, newProducer(t, db), "other", 20)
+			relayAll(t, db)
+		},
+		"mq_message_batches": func(t *testing.T, db *gorm.DB) {
+			for _, topic := range []string{"other", "big"} {
+				require.NoError(t, db.Exec("INSERT INTO mq_message_batches (topic, `partition`, first_id, last_id, last_seq)"+
+					" WITH RECURSIVE c(i) AS (SELECT /*+ SET_VAR(cte_max_recursion_depth = 10000) */ 1 UNION ALL SELECT i + 1 FROM c WHERE i < ?) SELECT ?, 0, 1, 0, i FROM c", rows, topic).Error)
+			}
+			send(t, newProducer(t, db), "other", 20)
+			relayAll(t, db)
+		},
+	} {
 		t.Run(table, func(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
 			createTopic(t, db, "big", 1, nil)
 			createTopic(t, db, "other", 1, nil)
-			require.NoError(t, db.Exec("CREATE TABLE digits (i INT PRIMARY KEY)").Error)
-			require.NoError(t, db.Exec("INSERT INTO digits VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)").Error)
-			const rows = 5000
-			if table == "mq_messages" {
-				values := make([]*message.Message, rows)
-				for i := range values {
-					values[i] = &message.Message{Topic: "big", Body: []byte("1")}
-				}
-				require.NoError(t, messagerepo.New(db).CreateBatch(bg, values))
-			} else {
-				for _, topic := range []string{"other", "big"} {
-					require.NoError(t, db.Exec("INSERT INTO mq_message_batches (topic, `partition`, first_id, last_id)"+
-						" SELECT ?, 0, 1, 0 FROM digits a, digits b, digits c, digits d LIMIT ?", topic, rows).Error)
-				}
-			}
-			send(t, newProducer(t, db), "other", 20)
-			require.NoError(t, db.Exec("ANALYZE TABLE mq_messages, mq_message_batches").Error)
+			prepare(t, db)
+			require.NoError(t, db.Exec("ANALYZE TABLE mq_inbox, mq_messages, mq_message_batches").Error)
 
 			snapshot := db.Begin()
 			require.NoError(t, snapshot.Error)
@@ -587,29 +397,11 @@ func TestAdmin_DeleteTopicDuringLongTransaction(t *testing.T) {
 			ctx, cancel := context.WithTimeout(bg, 10*time.Second)
 			defer cancel()
 			require.NoError(t, dbmq.NewAdminClient(db).DeleteTopics(ctx, []string{"big"}))
+			require.NoError(t, open.Rollback().Error)
+			relayAll(t, db)
 			assert.EqualValues(t, 20, messagesIn(t, db, "other", 0))
 			assert.Zero(t, messagesIn(t, db, "big", 0))
+			assert.Zero(t, countRows(t, db.Where("topic = 'big' AND pending = 1"), "mq_inbox"))
 		})
-	}
-}
-
-// 以其他分区数重建 Topic 后，元数据缓存未过期的生产者须立即按新的分区数选择分区，否则同一个 Key 会与其他生产者发往不同的分区。
-func TestProducer_RecreatedTopicKeepsKeyOrder(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 2, nil)
-	old := newProducer(t, db)
-	send(t, old, "t", 1)
-	require.NoError(t, dbmq.NewAdminClient(db).DeleteTopics(bg, []string{"t"}))
-	createTopic(t, db, "t", 8, nil)
-	fresh := newProducer(t, db)
-	for i := range 20 {
-		var partitions []uint
-		for _, p := range []*dbmq.Producer{old, fresh} {
-			r, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Key: fmt.Sprint(i), Value: []byte("1")})
-			require.NoError(t, err)
-			partitions = append(partitions, r.Partition)
-		}
-		assert.Equal(t, partitions[0], partitions[1], "Key %d", i)
 	}
 }

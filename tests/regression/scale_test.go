@@ -30,7 +30,7 @@ func TestFetch_ManyPartitions(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	createTopic(t, db, "t", 14000, nil)
-	repo := messagerepo.New(db)
+	repo, p := messagerepo.New(db), newProducer(t, db)
 	requests := lo.Times(14000, func(i int) message.FetchRequest {
 		return message.FetchRequest{Topic: "t", Partition: uint(i), Limit: 100}
 	})
@@ -38,23 +38,32 @@ func TestFetch_ManyPartitions(t *testing.T) {
 		ms, _, err := repo.FetchBatch(bg, "", requests)
 		require.NoError(t, err)
 		require.Len(t, ms, want)
-		require.NoError(t, repo.CreateBatch(bg, []*message.Message{{Topic: "t", Partition: 13999, Body: []byte("1")}}))
-		assignAll(t, db)
+		send(t, p, "t", 1)
+		relayAll(t, db)
 	}
 }
 
 // 备份等长事务期间，删除的条目无法被 purge，删除 Topic 时取下一页的耗时不得随已删除的数量增长。
 func TestAdmin_DeleteTopicPagesDuringLongTransaction(t *testing.T) {
 	t.Parallel()
-	for name, seq := range map[string]string{"已编号": "n", "未编号": "NULL"} {
-		t.Run(name, func(t *testing.T) {
+	for table, page := range map[string]string{
+		"mq_messages": "SELECT `id`, `partition`, `first_id`",
+		"mq_inbox":    "SELECT `id` FROM mq_inbox",
+	} {
+		t.Run(table, func(t *testing.T) {
 			t.Parallel()
 			db := newDB(t)
 			createTopic(t, db, "big", 2, nil)
-			const rows = 150_000
-			numbers := " FROM (WITH RECURSIVE t(n) AS (SELECT /*+ SET_VAR(cte_max_recursion_depth = 1000000) */ 1 UNION ALL SELECT n + 1 FROM t WHERE n < ?) SELECT n FROM t) AS numbers"
-			require.NoError(t, db.Exec("INSERT INTO mq_messages (id, topic, `partition`, message_key, headers, payload) SELECT n, 'big', n % 2, '', '{}', '1'"+numbers, rows).Error)
-			require.NoError(t, db.Exec("INSERT INTO mq_message_batches (topic, `partition`, first_id, last_id, size_bytes, last_seq) SELECT 'big', n % 2, n, n, 1, "+seq+numbers, rows).Error)
+			const rows, perTx = 150_000, 10_000 // 分批提交，原因见 blockPurge
+			for from := 0; from < rows; from += perTx {
+				if table == "mq_inbox" {
+					insertInbox(t, db, "big", perTx)
+					continue
+				}
+				const numbers = " FROM (WITH RECURSIVE t(n) AS (SELECT /*+ SET_VAR(cte_max_recursion_depth = 1000000) */ 1 UNION ALL SELECT n + 1 FROM t WHERE n < ?) SELECT n + ? AS n FROM t) AS numbers"
+				require.NoError(t, db.Exec("INSERT INTO mq_messages (id, topic, `partition`, message_key, headers, payload) SELECT n, 'big', n % 2, '', '{}', '1'"+numbers, perTx, from).Error)
+				require.NoError(t, db.Exec("INSERT INTO mq_message_batches (topic, `partition`, first_id, last_id, size_bytes, last_seq) SELECT 'big', n % 2, n, n, 1, n"+numbers, perTx, from).Error)
+			}
 
 			snapshot := db.Begin()
 			require.NoError(t, snapshot.Error)
@@ -64,15 +73,16 @@ func TestAdmin_DeleteTopicPagesDuringLongTransaction(t *testing.T) {
 
 			var pages []time.Duration
 			log := &sqlHook{Interface: logger.Default.LogMode(logger.Silent), fn: func(sql string, elapsed time.Duration) {
-				if strings.HasPrefix(sql, "SELECT `id`, `partition`, `first_id`") {
+				if strings.HasPrefix(sql, page) {
 					pages = append(pages, elapsed)
 				}
 			}}
 			require.NoError(t, dbmq.NewAdminClient(db.Session(&gorm.Session{Logger: log})).DeleteTopics(bg, []string{"big"}))
 			assert.Zero(t, countRows(t, db, "mq_messages"))
 			assert.Zero(t, countRows(t, db, "mq_message_batches"))
+			assert.Zero(t, countRows(t, db, "mq_inbox"))
 			quarter := len(pages) / 4
-			require.Positive(t, quarter)
+			require.Greater(t, quarter, 10)
 			median := func(d []time.Duration) time.Duration { return slices.Sorted(slices.Values(d))[len(d)/2] }
 			first, last := median(pages[:quarter]), median(pages[len(pages)-quarter:])
 			t.Logf("%d 页，前四分之一的中位数 %v，后四分之一 %v", len(pages), first, last)
@@ -87,14 +97,11 @@ func TestAdmin_DeleteTopicManyPartitions(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "many", 1000, nil)
 	createTopic(t, db, "other", 1, nil)
-	var ms []*message.Message
-	for i := range 2000 {
-		ms = append(ms, &message.Message{Topic: "many", Partition: uint(i % 1000), Body: []byte("1")})
-	}
-	ms = append(ms, &message.Message{Topic: "other", Body: []byte("1")})
-	for chunk := range slices.Chunk(ms, 700) { // 部分已编号，部分未编号
-		assignAll(t, db)
-		require.NoError(t, messagerepo.New(db).CreateBatch(bg, chunk))
+	p := newProducer(t, db)
+	send(t, p, "other", 1)
+	for range 3 { // 部分已转发，部分未转发
+		relayAll(t, db)
+		sendBatch(t, p, "many", 700)
 	}
 	statements := 0
 	log := &sqlHook{Interface: logger.Default.LogMode(logger.Silent), fn: func(string, time.Duration) { statements++ }}
@@ -102,6 +109,7 @@ func TestAdmin_DeleteTopicManyPartitions(t *testing.T) {
 	assert.Less(t, statements, 60)
 	assert.EqualValues(t, 1, countRows(t, db, "mq_messages"))
 	assert.EqualValues(t, 1, countRows(t, db, "mq_message_batches"))
+	assert.Zero(t, pendingIn(t, db))
 }
 
 // 删除期间持续写入时，留给最后一个事务的消息须很少：它持有 Topic 的锁，时间过长会阻塞写入。
@@ -109,9 +117,10 @@ func TestAdmin_DeleteTopicWhileWriting(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
-	repo := messagerepo.New(db)
+	p := newProducer(t, db)
 	write := func(n int) {
-		require.NoError(t, repo.CreateBatch(bg, lo.Times(n, func(int) *message.Message { return &message.Message{Topic: "t", Body: []byte("1")} })))
+		sendBatch(t, p, "t", n)
+		relayAll(t, db)
 	}
 	write(3000)
 	var remaining int64
@@ -138,14 +147,15 @@ func TestAdmin_DeleteTopicWritesOutpace(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
-	repo := messagerepo.New(db)
+	p := newProducer(t, db)
 	write := func() {
-		require.NoError(t, repo.CreateBatch(bg, lo.Times(1500, func(int) *message.Message { return &message.Message{Topic: "t", Body: []byte("1")} })))
+		sendBatch(t, p, "t", 1500)
+		relayAll(t, db)
 	}
 	write()
 	passes := 0
 	log := &sqlHook{Interface: logger.Default.LogMode(logger.Silent), fn: func(sql string, _ time.Duration) {
-		if strings.HasPrefix(sql, "SELECT COALESCE(MAX(`id`), 0)") { // 每遍开始时
+		if strings.HasPrefix(sql, "SELECT COALESCE(MAX(`id`), 0) FROM mq_message_batches") { // 每遍开始时
 			passes++
 			write()
 		}
@@ -162,7 +172,7 @@ func TestCleanup_NothingExpired(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	send(t, newProducer(t, db), "t", 5)
-	assignAll(t, db)
+	relayAll(t, db)
 	var scans int
 	log := &sqlHook{Interface: logger.Default.LogMode(logger.Silent), fn: func(sql string, _ time.Duration) {
 		if strings.Contains(sql, "FORCE INDEX (`idx_consume`)") {
@@ -198,7 +208,7 @@ func TestCleanup_PrecheckTimeout(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	send(t, newProducer(t, db), "t", 5)
-	assignAll(t, db)
+	relayAll(t, db)
 	backdate(t, db, 1)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)

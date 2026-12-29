@@ -20,14 +20,19 @@ import (
 	"testing"
 	"time"
 
+	"encoding/json"
+
 	"github.com/donutnomad/dbmq"
 	"github.com/donutnomad/dbmq/internal/domain/consumerprogress"
 	"github.com/donutnomad/dbmq/internal/domain/message"
+	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
+	"github.com/donutnomad/dbmq/internal/repo/inboxrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/types"
 	mysqldriver "github.com/go-sql-driver/mysql"
+	"github.com/redis/go-redis/v9"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -108,7 +113,7 @@ func newDB(t *testing.T) *gorm.DB {
 	return db
 }
 
-// seqsOf 返回分区中已编号消息的 seq，升序
+// seqsOf 返回分区中已转发的消息的 seq，升序
 func seqsOf(t *testing.T, db *gorm.DB, topic string, partition uint) []int64 {
 	t.Helper()
 	ms, err := fetchFrom(context.Background(), messagerepo.New(db), topic, partition, 0, 10000)
@@ -128,17 +133,33 @@ func backdate(t *testing.T, db *gorm.DB, days int) {
 	}
 }
 
-// assignAll 不启动协调器，直接为所有已提交消息编号
-func assignAll(t *testing.T, db *gorm.DB) {
+// relayAll 不启动协调器，直接转发收件箱中已提交的消息，每次最多 limit 条（默认 1000）
+func relayAll(t *testing.T, db *gorm.DB, limit ...int) {
 	t.Helper()
-	repo := messagerepo.New(db)
+	repo := inboxrepo.New(interfaces.Plain(db))
 	for {
-		n, err := repo.AssignSeqs(context.Background(), 1000)
+		n, _, err := repo.Relay(context.Background(), append(limit, 1000)[0])
 		require.NoError(t, err)
 		if n == 0 {
 			return
 		}
 	}
+}
+
+// relayLoop 持续转发直到返回的函数被调用
+func relayLoop(t *testing.T, db *gorm.DB, limit int) (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for repo := inboxrepo.New(interfaces.Plain(db)); ctx.Err() == nil; {
+			if _, _, err := repo.Relay(context.Background(), limit); err != nil {
+				t.Errorf("Relay: %v", err)
+				return
+			}
+		}
+	}()
+	return func() { cancel(); <-done }
 }
 
 func createTopic(t *testing.T, db *gorm.DB, name string, partitions int, cfg *dbmq.TopicConfig) {
@@ -161,6 +182,17 @@ func newCoordinatorTimeout(db *gorm.DB, heartbeatTimeout time.Duration) *dbmq.Co
 func startCoordinator(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	startCoordinatorTimeout(t, db, 5*time.Second)
+}
+
+// startCoordinatorRedis 启动转发后经由 Redis 通知消费者的协调器；rdb 为 nil 时不通知
+func startCoordinatorRedis(t *testing.T, db *gorm.DB, rdb redis.UniversalClient) {
+	t.Helper()
+	c := dbmq.NewCoordinator(dbmq.CoordinatorConfig{
+		LockTable: "mq_coordinator_leader_lock", NodeAddr: "regression", DB: db, Redis: rdb,
+		HeartbeatTimeout: 5 * time.Second, RebalanceInterval: time.Second,
+	})
+	c.Start()
+	t.Cleanup(c.Stop)
 }
 
 func startCoordinatorTimeout(t *testing.T, db *gorm.DB, heartbeatTimeout time.Duration) {
@@ -194,15 +226,56 @@ func newProducer(t *testing.T, db *gorm.DB) *dbmq.Producer {
 	return p
 }
 
+var lastNumber atomic.Int64
+
+// numbered 返回 n 条消息，消息体为 {"n":编号}，编号在整个进程内不重复且递增
+func numbered(topic string, n int) []dbmq.ProducerMessage {
+	return lo.Times(n, func(int) dbmq.ProducerMessage {
+		return dbmq.ProducerMessage{Topic: topic, Value: fmt.Appendf(nil, `{"n":%d}`, 1000+lastNumber.Add(1))}
+	})
+}
+
+// numberOf 返回消息的编号，见 numbered
+func numberOf(body []byte) int64 {
+	var v struct{ N int64 }
+	_ = json.Unmarshal(body, &v)
+	return v.N
+}
+
+func numbersOf(ms []dbmq.ConsumerMessage) []int64 {
+	return lo.Map(ms, func(m dbmq.ConsumerMessage, _ int) int64 { return numberOf(m.Value) })
+}
+
+func producerNumbers(ms []dbmq.ProducerMessage) []int64 {
+	return lo.Map(ms, func(m dbmq.ProducerMessage, _ int) int64 { return numberOf(m.Value) })
+}
+
+// send 逐条发送 n 条消息，返回它们的编号
 func send(t *testing.T, p *dbmq.Producer, topic string, n int) []int64 {
 	t.Helper()
-	ids := make([]int64, 0, n)
-	for i := range n {
-		r, err := p.Send(context.Background(), dbmq.ProducerMessage{Topic: topic, Value: fmt.Appendf(nil, `{"n":%d}`, i+1)})
+	ms := numbered(topic, n)
+	for _, m := range ms {
+		_, err := p.Send(context.Background(), m)
 		require.NoError(t, err)
-		ids = append(ids, r.Offset)
 	}
-	return ids
+	return producerNumbers(ms)
+}
+
+// sendBatch 一次发送 n 条消息，返回它们的编号
+func sendBatch(t *testing.T, p *dbmq.Producer, topic string, n int) []int64 {
+	t.Helper()
+	ms := numbered(topic, n)
+	_, err := p.SendBatch(context.Background(), ms...)
+	require.NoError(t, err)
+	return producerNumbers(ms)
+}
+
+// lastID 转发所有消息，返回最后一条的 ID
+func lastID(t *testing.T, db *gorm.DB) (id int64) {
+	t.Helper()
+	relayAll(t, db)
+	require.NoError(t, db.Raw("SELECT MAX(id) FROM mq_messages").Scan(&id).Error)
+	return id
 }
 
 func poll(t *testing.T, c *dbmq.Consumer) []dbmq.ConsumerMessage {
@@ -213,7 +286,7 @@ func poll(t *testing.T, c *dbmq.Consumer) []dbmq.ConsumerMessage {
 }
 
 // pollBatch 拉取到恰好 n 条消息的一批，此前投递的消息均不得已提交。
-// Poll 有消息就返回，刚发送的消息可能只编号了一部分，因此反复拉取直到凑齐。
+// Poll 有消息就返回，刚发送的消息可能只转发了一部分，因此反复拉取直到凑齐。
 // 各分区按自己的投递时间重投，首次投递错开后可能一直交替返回，因此凑不齐时先等到都可以重投。
 func pollBatch(t *testing.T, c *dbmq.Consumer, n int) []dbmq.ConsumerMessage {
 	t.Helper()
@@ -265,13 +338,17 @@ func assignment(t *testing.T, db *gorm.DB, group, consumer string) []string {
 	return r
 }
 
-// waitNumbered 等待已发送的消息全部编号，此后一次 Poll 即可收到全部
-func waitNumbered(t *testing.T, db *gorm.DB) {
+// pendingIn 返回收件箱中待转发的消息数
+func pendingIn(t *testing.T, db *gorm.DB) (n int64) {
 	t.Helper()
-	require.Eventually(t, func() bool {
-		var n int64
-		return db.Raw("SELECT COUNT(*) FROM mq_message_batches WHERE last_seq IS NULL").Scan(&n).Error == nil && n == 0
-	}, readyTimeout, 5*time.Millisecond)
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM mq_inbox WHERE pending = 1").Scan(&n).Error)
+	return n
+}
+
+// waitRelayed 等待协调器转发已发送的消息，此后一次 Poll 即可收到全部
+func waitRelayed(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	require.Eventually(t, func() bool { return pendingIn(t, db) == 0 }, readyTimeout, 5*time.Millisecond)
 }
 
 func committed(t *testing.T, db *gorm.DB, group, topic string, partition uint) int64 {

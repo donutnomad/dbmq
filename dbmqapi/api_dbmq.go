@@ -380,7 +380,7 @@ func (a *dbmqAPI) ResendMessages(ctx context.Context, req ResendMessagesReq) (Re
 		}
 
 		// 发送消息
-		sendResult, err := producer.Send(ctx, dbmq.ProducerMessage{
+		_, err = producer.Send(ctx, dbmq.ProducerMessage{
 			Topic:   targetTopic,
 			Key:     key,
 			Value:   originalMsg.Body,
@@ -397,9 +397,6 @@ func (a *dbmqAPI) ResendMessages(ctx context.Context, req ResendMessagesReq) (Re
 
 		// 成功
 		result.Success = true
-		newOffset := sendResult.Offset
-		result.NewMessageID = &newOffset
-		result.NewOffset = &newOffset
 		results = append(results, result)
 		successCount++
 	}

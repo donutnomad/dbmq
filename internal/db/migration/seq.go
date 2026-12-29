@@ -12,6 +12,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
+	"github.com/donutnomad/dbmq/internal/repo/inboxrepo"
 	"github.com/donutnomad/dbmq/internal/repo/manualassignmentrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/logger"
@@ -96,9 +97,11 @@ func migrateToSeq(ctx context.Context, db interfaces.DB, force bool, p *progress
 	case legacy && migrated:
 		return fmt.Errorf("%s 与 %s 同时存在，可能有旧版服务在迁移后重新建表，请人工核对后删除多余的表", legacyProgressTable, progressTable)
 	case migrated:
-		// 可能由较早的版本迁移，缺少后来增加的列。服务可能正在运行
+		// 可能由较早的版本迁移，缺少后来增加的表和列。服务可能正在运行
 		conn := db.WithContext(ctx)
-		err := limitLockWait(conn, func() error { return ensureTables(conn, consumerprogressrepo.ProgressPO{}) })
+		err := limitLockWait(conn, func() error {
+			return ensureTables(conn, consumerprogressrepo.ProgressPO{}, inboxrepo.InboxPO{})
+		})
 		if err != nil {
 			return err
 		}
@@ -118,16 +121,16 @@ func migrateToSeq(ctx context.Context, db interfaces.DB, force bool, p *progress
 
 	// 1. 旧进度表仍在说明尚未切换，批次与计数器可能是上次中断的残留，丢弃重建。
 	// 放在重建消息表之前，缺少建表、删表权限时能立即发现
-	if err := dropBatchTables(tx); err != nil {
+	if err := dropTables(tx, messagerepo.BatchPO{}.TableName(), messagerepo.SequencePO{}.TableName()); err != nil {
 		return err
 	}
-	// 沿用消息表的字符集与排序规则：库默认值可能不同，会使批次表与其他表无法比较 topic，或存不下其中的字符
+	// 沿用消息表的字符集与排序规则：库默认值可能不同，会使新建的表与其他表无法比较 topic，或存不下其中的字符
 	charset, collation, err := topicCollation(db, messages)
 	if err != nil {
 		return err
 	}
 	if err := tx.Set("gorm:table_options", "ENGINE=InnoDB DEFAULT CHARSET="+charset+" COLLATE="+collation).
-		AutoMigrate(messagerepo.BatchPO{}, messagerepo.SequencePO{}); err != nil {
+		AutoMigrate(messagerepo.BatchPO{}, messagerepo.SequencePO{}, inboxrepo.InboxPO{}); err != nil {
 		return err
 	}
 
@@ -208,7 +211,6 @@ func migrateToSeq(ctx context.Context, db interfaces.DB, force bool, p *progress
 }
 
 // RollbackFromSeq 回滚 MigrateToSeq，供退回旧版程序使用。必须在停止所有 DBMQ 服务后执行。
-// 进度换算为“最小未消费消息 ID - 1”：不会跳过未消费的消息，但可能重复投递少量消息。
 // 消息体转回 JSON 列：空消息体变为 null，数字等会被 MySQL 规范化（与旧版写入时相同）。
 func RollbackFromSeq(ctx context.Context, db interfaces.DB, force bool) error {
 	return exclusive(ctx, db, rerunLockWait, func(conn *gorm.DB) error {
@@ -230,7 +232,6 @@ func rollbackFromSeq(ctx context.Context, db interfaces.DB, force bool, p *progr
 	if err != nil {
 		return err
 	}
-	batches := messagerepo.BatchPO{}.TableName()
 	if legacy && migrated {
 		return fmt.Errorf("%s 与 %s 同时存在，请人工核对后删除多余的表", legacyProgressTable, progressTable)
 	}
@@ -243,6 +244,9 @@ func rollbackFromSeq(ctx context.Context, db interfaces.DB, force bool, p *progr
 
 	tx := db.WithContext(ctx)
 	if err := backdateHeartbeats(tx); err != nil {
+		return err
+	}
+	if err := drainInbox(ctx, tx); err != nil {
 		return err
 	}
 	body, bodyType, err := bodyColumn(db, messages)
@@ -259,43 +263,21 @@ func rollbackFromSeq(ctx context.Context, db interfaces.DB, force bool, p *progr
 			return err
 		}
 	}
+	if err := dropInbox(tx); err != nil {
+		return err
+	}
 
 	if migrated {
-		p.begin("第 2 步，共 4 步：换算并切换消费进度表", 0, nil)
-		// 换算结果先写入独立列，再由单条 DDL 切换，保证中途失败后可安全重跑
-		hasTmp, err := hasColumn(db, progressTable, "rollback_message_id")
-		if err != nil {
-			return err
-		}
-		if !hasTmp {
-			if err := tx.Exec("ALTER TABLE `" + progressTable + "` ADD COLUMN `rollback_message_id` BIGINT NOT NULL DEFAULT -1 AFTER `partition`").Error; err != nil {
-				return err
-			}
-		}
-		// 两表的排序规则可能不同，统一转换为批次表的，以便使用其索引
-		charset, collation, err := topicCollation(db, batches)
-		if err != nil {
-			return err
-		}
-		// 起始位置只用于统计已消费的数量，是 seq 的改为从头计算：保留的话，再次升级后已消费数量一直为 0，逐个换算则使耗时加倍
-		if err := tx.Exec("UPDATE `" + progressTable + "` p SET p.`subscription_start_watermark` = IF(p.`subscription_start_watermark` > " +
-			"COALESCE((SELECT MAX(m.`id`) FROM `" + messages + "` m), 0), 0, p.`subscription_start_watermark`), p.`rollback_message_id` = COALESCE(" +
-			"(SELECT MIN(GREATEST(b.`first_id`, COALESCE(b.`last_id` - (b.`last_seq` - p.`last_consumed_seq`) + 1, 0))) - 1 FROM `" + batches + "` b" +
-			" WHERE b.`topic` = CONVERT(p.`topic` USING " + charset + ") COLLATE " + collation + " AND b.`partition` = p.`partition` AND (b.`last_seq` > p.`last_consumed_seq` OR b.`last_seq` IS NULL))," +
-			"(SELECT MAX(m.`id`) FROM `" + messages + "` m), 0)").Error; err != nil {
-			return err
-		}
-		restore := []string{
-			"DROP COLUMN `last_consumed_seq`",
-			"CHANGE `rollback_message_id` `last_consumed_message_id` BIGINT NOT NULL DEFAULT -1",
+		p.begin("第 2 步，共 4 步：切换消费进度表", 0, nil)
+		if err := alterTable(tx, progressTable, []string{ // seq 就是消息的 ID，数值无需改动
+			"CHANGE `last_consumed_seq` `last_consumed_message_id` BIGINT NOT NULL DEFAULT -1",
 			"RENAME TO `" + legacyProgressTable + "`",
-		}
-		if err := alterTable(tx, progressTable, restore); err != nil {
+		}); err != nil {
 			return err
 		}
 	}
 
-	if err := dropBatchTables(tx); err != nil {
+	if err := dropTables(tx, messagerepo.BatchPO{}.TableName(), messagerepo.SequencePO{}.TableName()); err != nil {
 		return err
 	}
 	changes, err := dropIndexClauses(db, messages, messageIndexes)
@@ -439,8 +421,53 @@ func exclusive(ctx context.Context, db interfaces.DB, wait int, fn func(conn *go
 	})
 }
 
-func dropBatchTables(db *gorm.DB) error {
-	return db.Exec("DROP TABLE IF EXISTS `" + messagerepo.BatchPO{}.TableName() + "`, `" + messagerepo.SequencePO{}.TableName() + "`").Error
+func dropTables(db *gorm.DB, tables ...string) error {
+	return db.Exec("DROP TABLE IF EXISTS `" + strings.Join(tables, "`, `") + "`").Error
+}
+
+// drainInbox 把收件箱中的消息全部转发到消息表。旧版没有收件箱，回滚时不转发的话会丢失
+func drainInbox(ctx context.Context, db *gorm.DB) error {
+	table := inboxrepo.InboxPO{}.TableName()
+	if ok, err := hasTable(db, table); err != nil || !ok {
+		return err
+	}
+	repo := inboxrepo.New(db)
+	for {
+		if n, _, err := repo.Relay(ctx, 1000); err != nil {
+			return err
+		} else if n == 0 {
+			break
+		}
+	}
+	var topics []string
+	if err := db.Raw("SELECT DISTINCT `topic` FROM `" + table + "` WHERE `pending` = 1").Scan(&topics).Error; err != nil {
+		return err
+	}
+	if len(topics) > 0 {
+		return fmt.Errorf("%s 中有 Topic 不存在的消息，请创建 Topic 或删除这些消息后重试: %s", table, strings.Join(topics, ", "))
+	}
+	return nil
+}
+
+// dropInbox 删除已全部转发的收件箱。锁表会等待之前未提交的发送结束，因此须再确认一次没有待转发的消息；
+// 此后漏停的生产者因没有这张表而报错
+func dropInbox(db *gorm.DB) error {
+	table := inboxrepo.InboxPO{}.TableName()
+	if ok, err := hasTable(db, table); err != nil || !ok {
+		return err
+	}
+	if err := db.Exec("LOCK TABLES `" + table + "` WRITE").Error; err != nil {
+		return err
+	}
+	defer db.Exec("UNLOCK TABLES")
+	var pending int64
+	if err := db.Raw("SELECT COUNT(*) FROM `" + table + "` WHERE `pending` = 1").Scan(&pending).Error; err != nil {
+		return err
+	}
+	if pending > 0 {
+		return errors.New("仍有生产者在发送消息，请先停止所有服务")
+	}
+	return dropTables(db, table)
 }
 
 // initSequenceCounter 在计数器不存在时创建；已存在时不做任何事（避免每次 InitDB 都扫描消息表）

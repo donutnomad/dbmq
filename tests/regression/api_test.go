@@ -132,6 +132,7 @@ func TestAPI_MessagesOfAllPartitions(t *testing.T) {
 	call := newAPI(t, db)
 	createTopic(t, db, "t", 3, nil)
 	send(t, newProducer(t, db), "t", 9)
+	relayAll(t, db)
 	for query, want := range map[string]int64{"": 9, "?partition=": 9, "?partition=0": messagesIn(t, db, "t", 0)} {
 		var resp struct{ Total int64 }
 		require.Equal(t, http.StatusOK, call("GET", "/topics/t/messages"+query, "", &resp))
@@ -147,15 +148,15 @@ func TestAPI_ResendTopicMismatch(t *testing.T) {
 	createTopic(t, db, "orders", 1, nil)
 	createTopic(t, db, "other", 1, nil)
 	send(t, newProducer(t, db), "orders", 1)
-	want := int64(1)
+	id, want := lastID(t, db), int64(0)
 	for topic, ok := range map[string]bool{"other": false, "missing": false, "orders": true, "Orders": true, "": true} {
 		var resp dbmqapi.ResendMessagesResp
-		call("POST", "/messages/resend", fmt.Sprintf(`{"messages":[{"topic":%q,"messageId":1}]}`, topic), &resp)
+		call("POST", "/messages/resend", fmt.Sprintf(`{"messages":[{"topic":%q,"messageId":%d}]}`, topic, id), &resp)
 		assert.Equal(t, lo.Ternary(ok, 1, 0), resp.SuccessCount, topic)
 		assert.Equal(t, lo.Ternary(ok, 0, 1), resp.FailedCount, topic)
 		want += int64(resp.SuccessCount)
 	}
-	assert.Equal(t, want, countRows(t, db, "mq_messages"))
+	assert.Equal(t, want, pendingIn(t, db))
 }
 
 // sql_mode 非严格时，数据库会截断越界的参数而不报错
@@ -186,7 +187,7 @@ func TestAPI_DashboardFigures(t *testing.T) {
 	createTopic(t, db, "empty", 1, nil)
 	p := newProducer(t, db)
 	send(t, p, "orders", 7)
-	assignAll(t, db)
+	relayAll(t, db)
 	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_generations (group_id, generation_id) VALUES ('g', 1)").Error)
 	heartbeats := heartbeatrepo.New(db)
 	require.NoError(t, heartbeats.Upsert(bg, "G", "alive", []string{"Orders"}))
@@ -216,9 +217,8 @@ func TestAPI_TableStatsNotCached(t *testing.T) {
 	before, err := stats.GetMessageTableStats(bg)
 	require.NoError(t, err)
 	p := newProducer(t, db)
-	for range 10 {
-		send(t, p, "t", 500)
-	}
+	sendBatch(t, p, "t", 5000)
+	relayAll(t, db)
 	require.Eventually(t, func() bool { // InnoDB 在写入后约 10 秒内重新统计
 		after, err := stats.GetMessageTableStats(bg)
 		return err == nil && after.EstimatedRows > before.EstimatedRows+3000
@@ -241,11 +241,11 @@ func TestAPI_StaleProgressLag(t *testing.T) {
 	createTopic(t, db, "t", 1, nil)
 	p := newProducer(t, db)
 	send(t, p, "t", 1)
-	assignAll(t, db)
+	relayAll(t, db)
 	first := seqsOf(t, db, "t", 0)[0]
 	backdate(t, db, 30)
 	send(t, p, "t", 3)
-	assignAll(t, db)
+	relayAll(t, db)
 	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_generations (group_id, generation_id) VALUES ('g', 1)").Error)
 	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_progress (group_id, topic, `partition`, last_consumed_seq, generation_id) VALUES ('g', 't', 0, ?, 1)", first).Error)
 	stale, err := query.NewConsumerQuery(db).GetStaleProgress(bg, 10)
@@ -262,11 +262,11 @@ func TestAPI_DeleteProgressOnline(t *testing.T) {
 	createTopic(t, db, "t", 1, nil)
 	p := newProducer(t, db)
 	send(t, p, "t", 1)
-	assignAll(t, db)
+	relayAll(t, db)
 	first := seqsOf(t, db, "t", 0)[0]
 	backdate(t, db, 30)
 	send(t, p, "t", 3)
-	assignAll(t, db)
+	relayAll(t, db)
 	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_generations (group_id, generation_id) VALUES ('g', 1)").Error)
 	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_progress (group_id, topic, `partition`, last_consumed_seq, generation_id) VALUES ('g', 't', 0, ?, 1)", first).Error)
 	require.NoError(t, heartbeatrepo.New(db).Upsert(bg, "g", "c", []string{"t"}))
@@ -294,13 +294,13 @@ func TestAPI_RetireTopicOfOnlineGroup(t *testing.T) {
 		createTopic(t, db, topic, 1, nil)
 		send(t, p, topic, 1)
 	}
-	assignAll(t, db)
+	relayAll(t, db)
 	backdate(t, db, 30)
 	for _, topic := range []string{"orders", "legacy", "legacy2"} {
 		send(t, p, topic, 1)
 		require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_progress (group_id, topic, `partition`, last_consumed_seq, generation_id) VALUES ('g', ?, 0, ?, 1)", topic, seqsOf(t, db, topic, 0)[0]).Error)
 	}
-	assignAll(t, db)
+	relayAll(t, db)
 	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_generations (group_id, generation_id) VALUES ('g', 1)").Error)
 
 	assert.Equal(t, http.StatusConflict, call("DELETE", "/topics/legacy", "", nil), "消费组停机时无法得知是否仍订阅")
@@ -321,7 +321,7 @@ func TestAPI_NamesCaseInsensitive(t *testing.T) {
 	call := newAPI(t, db)
 	createTopic(t, db, "Orders", 2, nil)
 	send(t, newProducer(t, db), "orders", 6)
-	assignAll(t, db)
+	relayAll(t, db)
 	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_progress (group_id, topic, `partition`, last_consumed_seq, generation_id) VALUES ('G', 'orders', 0, 0, 1), ('g', 'Orders', 1, 0, 1)").Error)
 
 	var topics []dbmqapi.TopicResp
@@ -345,13 +345,14 @@ func TestAPI_LagWithoutProgress(t *testing.T) {
 	p := newProducer(t, db)
 	send(t, p, "t", 12)
 	send(t, p, "other", 5)
-	assignAll(t, db)
+	relayAll(t, db)
 	seqs := map[uint][]int64{}
 	for i := range uint(3) {
 		seqs[i] = seqsOf(t, db, "t", i)
 		require.NotEmpty(t, seqs[i])
 	}
-	send(t, p, "t", 3) // 尚未编号
+	send(t, p, "t", 3)
+	relayAll(t, db)
 	// b 的两个分区写法不同
 	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_progress (group_id, topic, `partition`, last_consumed_seq, generation_id) VALUES ('a', 't', 1, ?, 1), ('B', 'T', 0, -1, 1), ('b', 't', 2, -1, 1)", seqs[1][0]).Error)
 	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_generations (group_id, generation_id) VALUES ('a', 1), ('b', 1)").Error)
@@ -392,6 +393,7 @@ func TestAPI_SearchLiteral(t *testing.T) {
 		_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(body)})
 		require.NoError(t, err)
 	}
+	relayAll(t, db)
 	for search, want := range map[string]int64{"%": 1, "_": 1, "b!": 1, `C:\\dir`: 1, `\`: 1, "a%b": 0, "plain": 1, "": 4} {
 		var page dbmqapi.TopicMessagesResp
 		call("GET", "/topics/t/messages?search="+url.QueryEscape(search), "", &page)
@@ -496,7 +498,7 @@ func TestAPI_StaleDaysOverflow(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	send(t, newProducer(t, db), "t", 1)
-	assignAll(t, db)
+	relayAll(t, db)
 	require.NoError(t, db.Exec("INSERT INTO mq_consumer_group_progress (group_id, topic, `partition`, last_consumed_seq, generation_id) VALUES ('g', 't', 0, ?, 1)", seqsOf(t, db, "t", 0)[0]).Error)
 	stale, err := query.NewConsumerQuery(db).GetStaleProgress(bg, math.MaxUint)
 	require.NoError(t, err)

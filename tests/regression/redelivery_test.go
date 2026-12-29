@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq"
-	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -39,23 +38,22 @@ func redisVariants(t *testing.T, fn func(t *testing.T, db *gorm.DB, topic string
 	}
 }
 
-// produceEvery 持续发送消息直到 ctx 结束，返回已发送的 ID
-func produceEvery(ctx context.Context, t *testing.T, p *dbmq.Producer, interval time.Duration, msg func(i int) dbmq.ProducerMessage) func() []int64 {
-	var ids []int64
+// produceEvery 持续发送消息直到 ctx 结束，返回已发送的数量
+func produceEvery(ctx context.Context, t *testing.T, p *dbmq.Producer, interval time.Duration, msg func(i int) dbmq.ProducerMessage) func() int {
+	sent := 0
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for i := 0; ctx.Err() == nil; i++ {
-			r, err := p.Send(bg, msg(i))
-			if err != nil {
+			if _, err := p.Send(bg, msg(i)); err != nil {
 				t.Errorf("Send: %v", err)
 				return
 			}
-			ids = append(ids, r.Offset)
+			sent++
 			time.Sleep(interval)
 		}
 	}()
-	return func() []int64 { <-done; return ids }
+	return func() int { <-done; return sent }
 }
 
 // 新消息持续到达、使用方定时提交时，未提交的消息不得随每条新消息反复重投。
@@ -63,11 +61,10 @@ func TestPoll_UncommittedNotAmplified(t *testing.T) {
 	t.Parallel()
 	redisVariants(t, func(t *testing.T, db *gorm.DB, topic string, rdb redis.UniversalClient) {
 		createTopic(t, db, topic, 4, nil)
-		startCoordinator(t, db)
+		startCoordinatorRedis(t, db, rdb)
 		c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil, GroupID: "g"}, topic)
 		waitReady(t, c)
-		p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil})
-		require.NoError(t, err)
+		p := newProducer(t, db)
 
 		ctx, cancel := context.WithTimeout(bg, 8*time.Second)
 		defer cancel()
@@ -100,7 +97,7 @@ func TestPoll_FailedMessagesNeverSkipped(t *testing.T) {
 	t.Parallel()
 	redisVariants(t, func(t *testing.T, db *gorm.DB, topic string, rdb redis.UniversalClient) {
 		createTopic(t, db, topic, 4, nil)
-		startCoordinator(t, db)
+		startCoordinatorRedis(t, db, rdb)
 		var mu sync.Mutex
 		processed := map[int64]bool{}
 		attempts, failures := 0, 0
@@ -134,8 +131,7 @@ func TestPoll_FailedMessagesNeverSkipped(t *testing.T) {
 				})
 			}()
 		}
-		p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil})
-		require.NoError(t, err)
+		p := newProducer(t, db)
 		produceCtx, stop := context.WithTimeout(bg, 10*time.Second)
 		defer stop()
 		sent := produceEvery(produceCtx, t, p, 5*time.Millisecond, func(int) dbmq.ProducerMessage {
@@ -144,11 +140,11 @@ func TestPoll_FailedMessagesNeverSkipped(t *testing.T) {
 		assert.Eventually(t, func() bool {
 			mu.Lock()
 			defer mu.Unlock()
-			return len(processed) == len(sent)
+			return len(processed) == sent
 		}, 30*time.Second, 100*time.Millisecond, "有消息从未处理成功")
 		mu.Lock()
 		defer mu.Unlock()
-		t.Logf("发送 %d 条，处理 %d 次，其中失败 %d 次，成功处理 %d 条", len(sent), attempts, failures, len(processed))
+		t.Logf("发送 %d 条，处理 %d 次，其中失败 %d 次，成功处理 %d 条", sent, attempts, failures, len(processed))
 	})
 }
 
@@ -157,11 +153,10 @@ func TestPoll_FailingPartitionNeitherStarvesNorBlocks(t *testing.T) {
 	t.Parallel()
 	redisVariants(t, func(t *testing.T, db *gorm.DB, topic string, rdb redis.UniversalClient) {
 		createTopic(t, db, topic, 2, nil)
-		startCoordinator(t, db)
+		startCoordinatorRedis(t, db, rdb)
 		c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil, GroupID: "g"}, topic)
 		waitReady(t, c)
-		p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil})
-		require.NoError(t, err)
+		p := newProducer(t, db)
 
 		ctx, cancel := context.WithTimeout(bg, 10*time.Second)
 		defer cancel()
@@ -222,11 +217,10 @@ func TestPoll_RedeliveryTimeAccumulates(t *testing.T) {
 		other := topic + "-other"
 		createTopic(t, db, topic, 1, nil)
 		createTopic(t, db, other, 1, nil)
-		startCoordinator(t, db)
+		startCoordinatorRedis(t, db, rdb)
 		c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil, GroupID: "g"}, topic, other)
 		waitReady(t, c)
-		p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil})
-		require.NoError(t, err)
+		p := newProducer(t, db)
 		const timeout = 6 * time.Second
 		send(t, p, topic, 1)
 		ms, err := c.Poll(bg, timeout)
@@ -310,12 +304,11 @@ func TestPoll_CommitWakesWaitingPoll(t *testing.T) {
 	t.Parallel()
 	redisVariants(t, func(t *testing.T, db *gorm.DB, topic string, rdb redis.UniversalClient) {
 		createTopic(t, db, topic, 1, nil)
-		startCoordinator(t, db)
+		startCoordinatorRedis(t, db, rdb)
 		for _, auto := range []bool{false, true} {
 			c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil, GroupID: fmt.Sprint("g", auto), EnableAutoCommit: auto}, topic)
 			waitReady(t, c)
-			p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: rdb != nil})
-			require.NoError(t, err)
+			p := newProducer(t, db)
 			for { // 先排空前一轮的消息
 				ms, err := c.Poll(bg, 500*time.Millisecond)
 				require.NoError(t, err)
@@ -368,8 +361,8 @@ func TestSubscribe_CallerReusesSlice(t *testing.T) {
 	assert.JSONEq(t, `["a"]`, subscribed)
 }
 
-// 编号推迟时（Leader 切换、磁盘卡顿），Poll 应在编号完成后很快返回，而非等满 timeout。
-func TestPoll_LateNumbering(t *testing.T) {
+// 转发推迟时（Leader 切换、磁盘卡顿），Poll 应在转发完成后很快返回，而非等满 timeout。
+func TestPoll_LateRelay(t *testing.T) {
 	t.Parallel()
 	const timeout = 10 * time.Second
 	for _, delay := range []time.Duration{450 * time.Millisecond, 2 * time.Second} {
@@ -384,7 +377,7 @@ func TestPoll_LateNumbering(t *testing.T) {
 			co.Stop()
 			send(t, newProducer(t, db), "t", 1)
 			start := time.Now()
-			time.AfterFunc(delay, func() { _, _ = messagerepo.New(db).AssignSeqs(bg, 100) })
+			time.AfterFunc(delay, func() { relayAll(t, db) })
 			ms, err := c.Poll(bg, timeout)
 			require.NoError(t, err)
 			require.Len(t, ms, 1)

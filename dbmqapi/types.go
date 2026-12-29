@@ -186,10 +186,6 @@ type ResendResult struct {
 	OriginalMessageID int64 `json:"originalMessageId"`
 	// Success 是否成功
 	Success bool `json:"success"`
-	// NewMessageID 新消息的 ID（成功时）
-	NewMessageID *int64 `json:"newMessageId,omitempty"`
-	// NewOffset 新消息的 Offset（成功时）
-	NewOffset *int64 `json:"newOffset,omitempty"`
 	// Error 错误信息（失败时）
 	Error *string `json:"error,omitempty"`
 }

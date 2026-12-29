@@ -17,6 +17,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
+	"github.com/donutnomad/dbmq/internal/repo/inboxrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/types"
 	"github.com/samber/lo"
@@ -238,10 +239,7 @@ func TestFailover_FirstPoll(t *testing.T) {
 				ms := pollBatch(t, c, 5)
 				finish(ms)
 				send(t, producer, "t", 1)
-				require.Eventually(t, func() bool {
-					var pending int64
-					return db.Raw("SELECT COUNT(*) FROM mq_message_batches WHERE last_seq IS NULL").Scan(&pending).Error == nil && pending == 0
-				}, readyTimeout, 5*time.Millisecond)
+				waitRelayed(t, db)
 				require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress SET last_consumed_seq = ?", ms[1].Seq).Error)
 				p.failover()
 				again, err := c.Poll(bg, pollWait)
@@ -293,34 +291,31 @@ func TestFailover_GenerationLost(t *testing.T) {
 	}
 }
 
-// purge 滞后时的编号分两个事务：在旧主库上查出候选之后切换的，不得按它为新主库上的批次编号。
-// 旧主库已为较早的批次编号而随切换丢失时，候选中只有较晚的，它先编号会使同一分区的消息乱序
-func TestFailover_LaggingSequencer(t *testing.T) {
+// 在旧主库上读到待转发的消息之后切换，它们没有复制，新主库上同一 ID 是其他 Topic 的消息：不得按旧主库上读到的转发
+func TestFailover_RelayChecksServer(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
-	createTopic(t, db, "t", 1, nil)
-	p, producer := newPrimary(t, db), newProducer(t, db)
-	send(t, producer, "t", 1)
-	send(t, producer, "t", 1)
-	require.NoError(t, db.Exec("UPDATE mq_message_batches SET last_seq = 1 ORDER BY id LIMIT 1").Error) // 旧主库上已编号
+	createTopic(t, db, "old", 1, nil)
+	createTopic(t, db, "new", 1, nil)
+	p := newPrimary(t, db)
+	send(t, newProducer(t, db), "old", 2)
 	switched := false
 	require.NoError(t, p.db.Callback().Row().After("gorm:row").Register("switch", func(tx *gorm.DB) {
-		if !switched && strings.Contains(tx.Statement.SQL.String(), "ORDER BY `id` DESC") { // 已查出候选
+		if !switched && strings.Contains(tx.Statement.SQL.String(), "FROM mq_inbox") { // 已读到待转发的消息
 			switched = true
-			require.NoError(t, db.Exec("UPDATE mq_message_batches SET last_seq = NULL").Error)
+			require.NoError(t, db.Exec("UPDATE mq_inbox SET topic = 'new'").Error)
 			p.failover()
 		}
 	}))
-	repo := messagerepo.New(p.db) // 首次按 purge 滞后处理
-	for range 2 {
-		_, err := repo.AssignSeqs(bg, 100)
+	repo := inboxrepo.New(p.db)
+	for _, want := range []int{0, 2} { // 第一次因切换而放弃，须重新读取
+		n, _, err := repo.Relay(bg, 100)
 		require.NoError(t, err)
+		require.Equal(t, want, n)
+		require.True(t, switched)
 	}
-	require.True(t, switched)
-	var ids []int64
-	require.NoError(t, db.Raw("SELECT id FROM mq_message_batches WHERE last_seq IS NOT NULL ORDER BY last_seq").Scan(&ids).Error)
-	require.Len(t, ids, 2)
-	assert.IsIncreasing(t, ids)
+	assert.Zero(t, messagesIn(t, db, "old", 0))
+	assert.EqualValues(t, 2, messagesIn(t, db, "new", 0))
 }
 
 // 拉取消息的每条语句都须核对实例：读取位置之后才切换的，新实例上同一 ID 可能是其他消息，也可能还没有
@@ -330,7 +325,7 @@ func TestFetch_ServerChanged(t *testing.T) {
 	createTopic(t, db, "t", 1, nil)
 	createTopic(t, db, "empty", 1, nil)
 	send(t, newProducer(t, db), "t", 5)
-	assignAll(t, db)
+	relayAll(t, db)
 	p := newPrimary(t, db)
 	repo := messagerepo.New(p.db)
 	requests := []message.FetchRequest{{Topic: "empty", Limit: 10}, {Topic: "t", Limit: 10}}
@@ -374,7 +369,7 @@ func TestFailover_CleanupKeepsLostResults(t *testing.T) {
 		return dbmq.ProducerMessage{Topic: "t", Value: []byte(`{}`)}
 	})...)
 	require.NoError(t, err)
-	assignAll(t, db)
+	relayAll(t, db)
 	time.Sleep(10 * time.Millisecond)
 	server := newPrimary(t, db)
 	require.NoError(t, heartbeatrepo.New(db).Register(bg, "g", "c", []string{"t"}))
@@ -411,7 +406,7 @@ func TestFailover_CleanupChecksServer(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	send(t, newProducer(t, db), "t", 3)
-	assignAll(t, db)
+	relayAll(t, db)
 	require.NoError(t, heartbeatrepo.New(db).Register(bg, "g", "c", []string{"t"}))
 	time.Sleep(10 * time.Millisecond)
 	server := newPrimary(t, db)

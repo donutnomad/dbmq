@@ -23,7 +23,7 @@ type seqPosition struct {
 
 // loadLagCounts 统计每条进度的已消费与积压数量，返回值与 progress 一一对应。
 // 已消费区间为 [subscription_start_watermark, last_consumed_seq]，两端均包含。
-// 尚未编号的消息必然未被消费，计入积压；编号器停摆时积压会随之上升。
+// 收件箱中尚未转发的消息还没有分区，不计入。
 //
 // stats 须与本次查询处于同一快照；为 nil 时不计算已消费数量，从而无需扫描已消费的部分。
 func loadLagCounts(tx *gorm.DB, progress []consumerprogressrepo.ProgressPO, stats *batchStatsMap) ([]partitionLagCounts, error) {
@@ -39,17 +39,11 @@ func loadLagCounts(tx *gorm.DB, progress []consumerprogressrepo.ProgressPO, stat
 	if err != nil {
 		return nil, err
 	}
-	unnumbered, err := countUnnumbered(tx)
-	if err != nil {
-		return nil, err
-	}
-
 	counts := make([]partitionLagCounts, len(progress))
 	for i, p := range progress {
 		key := lagLookupKey{p.Topic, p.Partition}
 		remaining := after[seqPosition{key, p.LastConsumedSeq}]
-		pending, _ := unnumbered.lookup(p.Topic, p.Partition)
-		counts[i].LagCount = remaining + pending
+		counts[i].LagCount = remaining
 		if stats != nil {
 			counts[i].ConsumedCount = max(0, after[seqPosition{key, p.SubscriptionStartWatermark - 1}]-remaining)
 		}
@@ -57,7 +51,7 @@ func loadLagCounts(tx *gorm.DB, progress []consumerprogressrepo.ProgressPO, stat
 	return counts, nil
 }
 
-// countAfter 统计各位置之后（不含该位置）已编号的消息数。
+// countAfter 统计各位置之后（不含该位置）的消息数。
 // 同一分区以相邻位置分段，每段只扫描一次再逐段累加，因此扫描的批次数取决于最大积压，与消费组数量无关。
 // stats 可为 nil；提供时，位于分区首尾之外的位置直接得出结果，不再扫描。
 func countAfter(tx *gorm.DB, positions []seqPosition, stats *batchStatsMap) (map[seqPosition]int64, error) {
@@ -71,7 +65,7 @@ func countAfter(tx *gorm.DB, positions []seqPosition, stats *batchStatsMap) (map
 				continue
 			}
 			if pos.seq < s.FirstSeq {
-				result[pos] = s.NumberedCount
+				result[pos] = s.MessageCount
 				continue
 			}
 		}
@@ -121,22 +115,6 @@ func countAfter(tx *gorm.DB, positions []seqPosition, stats *batchStatsMap) (map
 		result[s.seqPosition] = total - max(0, s.seq-before)
 	}
 	return result, nil
-}
-
-// countUnnumbered 统计各分区尚未编号的消息数，正常情况下只有极少数
-func countUnnumbered(tx *gorm.DB) (partitionMap[int64], error) {
-	counts := newPartitionMap[int64]()
-	var rows []struct {
-		Topic     string `gorm:"column:topic"`
-		Partition uint   `gorm:"column:partition"`
-		Count     int64  `gorm:"column:message_count"`
-	}
-	err := tx.Raw("SELECT `topic`, `partition`, SUM(`last_id` - `first_id` + 1) AS message_count FROM " + messagerepo.BatchPO{}.TableName() +
-		" FORCE INDEX (`idx_last_seq`) WHERE `last_seq` IS NULL GROUP BY `topic`, `partition`").Scan(&rows).Error
-	for _, row := range rows {
-		counts.set(row.Topic, row.Partition, row.Count)
-	}
-	return counts, err
 }
 
 // buildPartitionLagMetrics progress 的 UpdatedAt 为零值表示消费组在该分区没有进度，见 withCurrent

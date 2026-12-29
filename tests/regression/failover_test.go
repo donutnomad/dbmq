@@ -37,23 +37,21 @@ func TestFailover_NewMessagesNotSkippedAfterCounterRollback(t *testing.T) {
 				rewound++
 				continue
 			}
-			for _, m := range ms {
-				got = append(got, m.ID)
-			}
+			got = append(got, numbersOf(ms)...)
 		}
 		return got
 	}
-	replicated := send(t, p, "t", 10)
+	send(t, p, "t", 10)
 	require.Len(t, consume(10, 20*time.Second), 10)
-	var counter, progress int64
+	var counter, progress, last int64
+	require.NoError(t, db.Raw("SELECT MAX(id) FROM mq_messages").Scan(&last).Error)
 	require.NoError(t, db.Raw("SELECT next_seq FROM mq_message_sequence").Scan(&counter).Error)
 	require.NoError(t, db.Raw("SELECT last_consumed_seq FROM mq_consumer_group_progress").Scan(&progress).Error)
 	send(t, p, "t", 20) // 尚未复制到从库
 	require.Len(t, consume(20, 20*time.Second), 20)
 	require.Zero(t, rewound)
 
-	// 切换：上面 20 条消息及其编号、消费进度全部丢失
-	last := replicated[len(replicated)-1]
+	// 切换：上面 20 条消息及其序号、消费进度全部丢失
 	for _, sql := range []string{
 		"DELETE FROM mq_messages WHERE id > ?", "DELETE FROM mq_message_batches WHERE first_id > ?",
 	} {
@@ -61,7 +59,7 @@ func TestFailover_NewMessagesNotSkippedAfterCounterRollback(t *testing.T) {
 	}
 	require.NoError(t, db.Exec("UPDATE mq_message_sequence SET next_seq = ?", counter).Error)
 	require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress SET last_consumed_seq = ?", progress).Error)
-	require.NoError(t, db.Exec("ALTER TABLE mq_messages AUTO_INCREMENT = 1").Error)
+	require.NoError(t, db.Exec("TRUNCATE TABLE mq_inbox").Error)
 
 	after := send(t, p, "t", 10)
 	assert.Equal(t, after, consume(10, 5*time.Second), "切换后写入的消息被越过")
@@ -107,11 +105,11 @@ func TestFailover_ProgressLost(t *testing.T) {
 			send(t, p, "t", 5)
 			require.True(t, work(5))
 			replicated := committed(t, db, "g", "t", 0)
-			lost := send(t, p, "t", 5)
+			send(t, p, "t", 5)
 			require.True(t, work(10))
 			require.Greater(t, committed(t, db, "g", "t", 0), replicated)
 
-			require.NoError(t, db.Exec("DELETE FROM biz WHERE id >= ?", lost[0]).Error)
+			require.NoError(t, db.Exec("DELETE FROM biz WHERE id > ?", replicated).Error)
 			require.NoError(t, db.Exec("UPDATE mq_consumer_group_progress SET last_consumed_seq = ?", replicated).Error)
 
 			send(t, p, "t", 1)

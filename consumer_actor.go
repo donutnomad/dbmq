@@ -65,7 +65,6 @@ type ConsumerActor struct {
 	delivered map[types.PartitionInfo]deliveredState // 各分区最近一次投递的情况（含未提交），是否仍有效见 uncommitted
 	backlog   bool                                   // 上次拉取时是否还有没读完的消息
 	spacedAt  time.Time                              // 上次投递，或上次因通知而拉取的时间，见 spaceOut
-	recheck   time.Duration                          // 取不到消息时，多久后再检查一次，见 Poll
 
 	// 生命周期
 	stopCh          chan struct{}
@@ -161,7 +160,6 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 		validEpoch:      make(map[types.PartitionInfo]int64),
 		changed:         make(chan struct{}),
 		delivered:       make(map[types.PartitionInfo]deliveredState),
-		recheck:         idleRecheck,
 		committedSeqs:   make(map[types.PartitionInfo]int64),
 		topics:          config.Topics,
 		clock:           NewRealClock(),
@@ -662,7 +660,7 @@ func (a *ConsumerActor) recordDelivery(messages []ConsumerMessage) {
 		return
 	}
 	now := time.Now()
-	a.spacedAt, a.recheck = now, idleRecheck
+	a.spacedAt = now
 	for _, m := range messages { // 同一分区的按 seq 升序
 		a.delivered[m.PartitionInfo()] = deliveredState{maxSeq: m.Seq, epoch: m.epoch, at: now}
 	}
@@ -724,10 +722,7 @@ func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResu
 	return messages, nil
 }
 
-const (
-	idleRecheck     = 5 * time.Second       // 空闲时检查新消息的间隔，见 Poll
-	notifiedRecheck = 10 * time.Millisecond // 收到通知而取不到消息时，首次重试的间隔
-)
+const idleRecheck = 5 * time.Second // 空闲时检查新消息的间隔，见 Poll
 
 // spaceOut 使两次投递至少间隔 MinPollInterval，把期间到达的消息合并为一次拉取。
 //
@@ -767,7 +762,6 @@ func (a *ConsumerActor) wait(ctx context.Context, timeout time.Duration, snap Po
 	if a.notifier != nil {
 		notify = a.notifier.NotifyCh()
 	}
-	skipped := false
 	for changed := snap.Changed; ; {
 		select {
 		case <-timer.C:
@@ -775,7 +769,6 @@ func (a *ConsumerActor) wait(ctx context.Context, timeout time.Duration, snap Po
 		case p := <-notify:
 			// 有未提交消息的分区，提交之前不投递它的新消息。不忽略的话，它的每条新消息都会使其他分区被反复查询
 			if _, ok := a.uncommitted(snap, p); ok {
-				skipped = true
 				continue
 			}
 			for len(notify) > 0 {
@@ -789,9 +782,6 @@ func (a *ConsumerActor) wait(ctx context.Context, timeout time.Duration, snap Po
 				_, after := a.uncommitted(now, p)
 				return before && !after
 			}) {
-				if skipped { // 其新消息可能尚未编号
-					a.recheck = notifiedRecheck
-				}
 				return false, err
 			}
 			changed = now.Changed
@@ -1197,16 +1187,13 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) ([]Cons
 			return messages, nil
 		}
 
-		// 不能只依赖通知，订阅正常时也可能收不到，因此至少每 idleRecheck 检查一次。
-		// 收到通知也可能还取不到消息：尚未编号，或者在使用方的事务中写入而尚未提交。因此从 notifiedRecheck 起逐次加倍地重试
-		wait := min(left, a.recheck, a.redeliverIn(snap, timeout))
-		a.recheck = min(2*a.recheck, idleRecheck)
+		// 不能只依赖通知，订阅正常时也可能收不到，因此至少每 idleRecheck 检查一次
+		wait := min(left, idleRecheck, a.redeliverIn(snap, timeout))
 		notified, err := a.wait(ctx, wait, snap)
 		if err != nil {
 			return nil, err
 		}
 		if notified {
-			a.recheck = notifiedRecheck
 			if err := a.spaceOut(ctx, timeout, deadline); err != nil {
 				return nil, err
 			}

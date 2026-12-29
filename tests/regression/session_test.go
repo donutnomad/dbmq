@@ -10,6 +10,7 @@ import (
 	"github.com/donutnomad/dbmq"
 	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/interfaces"
+	"github.com/donutnomad/dbmq/internal/repo/inboxrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,7 +23,7 @@ var lossySettings = [][]string{
 	{"sql_select_limit", "1000"},
 }
 
-// 连接带有这样的设置（全局变量或 DSN）时，启动时须明确报错；协调器不得编号与清理，否则会漏掉或误删消息。
+// 连接带有这样的设置（全局变量或 DSN）时，启动时须明确报错；协调器不得转发与清理，否则会漏掉或误删消息。
 func TestSession_LossyRejected(t *testing.T) {
 	t.Parallel()
 	for _, setting := range lossySettings {
@@ -51,7 +52,7 @@ func TestSession_Accepted(t *testing.T) {
 	base := newDB(t)
 	createTopic(t, base, "t", 2, nil)
 	send(t, newProducer(t, base), "t", 1)
-	assignAll(t, base)
+	relayAll(t, base)
 	server := serverUUID(t, base)
 	requests := []message.FetchRequest{{Topic: "t", Limit: 10}, {Topic: "t", Partition: 1, Limit: 10}}
 	for _, params := range [][]string{
@@ -69,8 +70,8 @@ func TestSession_Accepted(t *testing.T) {
 		defer closeDB(db)
 		require.NoError(t, interfaces.CheckSession(bg, interfaces.Plain(db)), params)
 		repo := messagerepo.New(interfaces.Plain(db))
-		send(t, newProducer(t, base), "t", 1)
-		n, err := repo.AssignSeqs(bg, 10)
+		send(t, newProducer(t, db), "t", 1)
+		n, _, err := inboxrepo.New(interfaces.Plain(db)).Relay(bg, 10)
 		require.NoError(t, err, params)
 		require.Equal(t, 1, n)
 		for range 2 {

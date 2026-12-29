@@ -230,7 +230,7 @@ func (n *RedisNotifier) IsHealthy() bool {
 	return n.healthy.Load() && !n.closed.Load()
 }
 
-// notifyChannel 构造 Pub/Sub 通知频道名（生产者发布与消费者订阅共用，保证两端一致）
+// notifyChannel 构造 Pub/Sub 通知频道名（协调器发布与消费者订阅共用，保证两端一致）
 func notifyChannel(topic string, partition uint) string {
 	return fmt.Sprintf("mq_notify:{%s:%d}", topic, partition)
 }

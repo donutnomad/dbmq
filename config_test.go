@@ -21,7 +21,7 @@ func TestConfig_NegativeValues(t *testing.T) {
 
 	assert.Equal(t, 5*time.Second, c.GetAutoCommitInterval())
 
-	co, defaults := CoordinatorConfig{HeartbeatTimeout: -1, RebalanceInterval: -1, RebalanceTimeout: -1, RetentionCheckInterval: -1, SequenceInterval: -1}, CoordinatorConfig{}
+	co, defaults := CoordinatorConfig{HeartbeatTimeout: -1, RebalanceInterval: -1, RebalanceTimeout: -1, RetentionCheckInterval: -1, RelayInterval: -1}, CoordinatorConfig{}
 	co.validate()
 	defaults.validate()
 	assert.Equal(t, defaults, co)

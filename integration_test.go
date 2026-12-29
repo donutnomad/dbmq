@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo/consumergrouprepo"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
@@ -56,11 +57,7 @@ func TestIntegration_FullFlow(t *testing.T) {
 	require.Eventually(t, coordinator.IsLeader, 10*time.Second, 100*time.Millisecond, "Coordinator did not become leader")
 
 	// 3. Start Producer and Send a Message First
-	producerConf := ProducerConfig{
-		DB:                  dbClient,
-		Redis:               redisClient,
-		NotificationEnabled: false, // 禁用通知以避免超时
-	}
+	producerConf := ProducerConfig{DB: dbClient}
 	producer, err := NewProducer(producerConf)
 	require.NoError(t, err)
 
@@ -72,10 +69,8 @@ func TestIntegration_FullFlow(t *testing.T) {
 		Value: testValue,
 	}
 	log.Printf("Sending message: key=%s, value=%s", testKey, string(testValue))
-	sendResult, err := producer.Send(context.Background(), *sentMsg)
+	_, err = producer.Send(context.Background(), *sentMsg)
 	require.NoError(t, err)
-	assert.Equal(t, uint(0), sendResult.Partition)
-	log.Printf("Message sent successfully: partition=%d, offset=%d", sendResult.Partition, sendResult.Offset)
 
 	// 4. Start Consumer After Message is Sent
 	consumerGroup := "test-group-1"
@@ -116,7 +111,6 @@ func TestIntegration_FullFlow(t *testing.T) {
 	assert.Equal(t, topicReq.Name, receivedMsg.Topic)
 	assert.Equal(t, testKey, receivedMsg.Key)
 	assert.Equal(t, testValue, receivedMsg.Value)
-	assert.Equal(t, sendResult.Offset, receivedMsg.ID)
 
 	// 6. Commit the offset
 	consumer.Acknowledge(receivedMsg)
@@ -133,6 +127,17 @@ func TestIntegration_FullFlow(t *testing.T) {
 	require.NoError(t, err, "Failed to find the committed offset in the database")
 	assert.Equal(t, receivedMsg.Seq, committedOffset.LastConsumedSeq, "Committed offset in DB does not match sent message offset")
 	log.Printf("Successfully verified committed offset in DB: %d", committedOffset.LastConsumedSeq)
+}
+
+// lastRelayedID 等待协调器转发已发送的消息，返回最后一条的 ID
+func lastRelayedID(t *testing.T, db interfaces.DB) (id int64) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		var pending int64
+		return db.Raw("SELECT COUNT(*) FROM mq_inbox WHERE pending = 1").Scan(&pending).Error == nil && pending == 0
+	}, 10*time.Second, 10*time.Millisecond)
+	require.NoError(t, db.Raw("SELECT MAX(id) FROM mq_messages").Scan(&id).Error)
+	return id
 }
 
 // TestIntegration_TriggerRebalanceWakesPollLoop 从 TriggerRebalance API 的持久化
@@ -162,20 +167,6 @@ func TestIntegration_TriggerRebalanceWakesPollLoop(t *testing.T) {
 	coordinator.Start()
 	defer coordinator.Stop()
 	require.Eventually(t, coordinator.IsLeader, 10*time.Second, 100*time.Millisecond)
-
-	producer, err := NewProducer(ProducerConfig{DB: dbClient})
-	require.NoError(t, err)
-	_, err = producer.Send(context.Background(), ProducerMessage{
-		Topic: topic,
-		Key:   "pending-message",
-		Value: integrationJSONValue("consume-after-rebalance"),
-	})
-	require.NoError(t, err)
-	// 协调器刚启动时最多晚约 500ms 编号。重新均衡后只立即拉取一次，之后一直等待，届时须已编号
-	require.Eventually(t, func() bool {
-		var unnumbered int64
-		return dbClient.Raw("SELECT COUNT(*) FROM mq_message_batches WHERE last_seq IS NULL").Scan(&unnumbered).Error == nil && unnumbered == 0
-	}, 10*time.Second, 10*time.Millisecond)
 
 	notifier := newWaitingNotifier()
 	consumerConfig := ConsumerConfig{
@@ -209,6 +200,17 @@ func TestIntegration_TriggerRebalanceWakesPollLoop(t *testing.T) {
 		t.Fatal("PollLoop 未进入长等待")
 	}
 
+	// 此时才发送，且不通知消费者
+	producer, err := NewProducer(ProducerConfig{DB: dbClient})
+	require.NoError(t, err)
+	_, err = producer.Send(context.Background(), ProducerMessage{
+		Topic: topic,
+		Key:   "pending-message",
+		Value: integrationJSONValue("consume-after-rebalance"),
+	})
+	require.NoError(t, err)
+	lastRelayedID(t, dbClient) // 重新均衡后只立即拉取一次，届时须已转发
+
 	groupRepo := consumergrouprepo.New(dbClient)
 	generationBefore, err := groupRepo.GetGeneration(context.Background(), groupID)
 	require.NoError(t, err)
@@ -223,7 +225,7 @@ func TestIntegration_TriggerRebalanceWakesPollLoop(t *testing.T) {
 		require.Equal(t, "pending-message", messages[0].Key)
 	case err := <-errCh:
 		t.Fatalf("PollLoop 在 rebalance 恢复前退出: %v", err)
-	case <-time.After(10 * time.Second):
+	case <-time.After(4 * time.Second): // 没有被唤醒时，至少要等 5 秒后的定期检查
 		t.Fatal("TriggerRebalance 后 PollLoop 未消费积压消息")
 	}
 
@@ -318,11 +320,7 @@ func TestIntegration_MultiConsumerGroups(t *testing.T) {
 	}
 
 	// 4. 创建生产者并发送消息
-	producer, err := NewProducer(ProducerConfig{
-		DB:                  dbClient,
-		Redis:               redisClient,
-		NotificationEnabled: false, // 禁用通知以避免超时
-	})
+	producer, err := NewProducer(ProducerConfig{DB: dbClient})
 	require.NoError(t, err)
 
 	// 发送消息到两个分区
@@ -420,11 +418,7 @@ func TestIntegration_ConsumerFailover(t *testing.T) {
 	require.Eventually(t, consumer1.IsReady, 10*time.Second, 500*time.Millisecond)
 
 	// 4. 发送一些消息
-	producer, err := NewProducer(ProducerConfig{
-		DB:                  dbClient,
-		Redis:               redisClient,
-		NotificationEnabled: false,
-	})
+	producer, err := NewProducer(ProducerConfig{DB: dbClient})
 	require.NoError(t, err)
 
 	for i := 0; i < 4; i++ {
@@ -495,11 +489,11 @@ func TestIntegration_ConsumerFailover(t *testing.T) {
 }
 
 func TestIntegration_MessageCleanup(t *testing.T) {
-	dbClient, redisClient := setupIntegrationTest(t)
+	dbClient, _ := setupIntegrationTest(t)
 
 	// 1. Create a test topic with a short retention period.
 	admin := NewAdminClient(dbClient)
-	retentionMs := int64(10 * 1000) // 10s retention for quick testing
+	retentionMs := time.Minute.Milliseconds()
 	topicReq := NewTopicRequest{
 		Name:          "cleanup-topic-correct",
 		NumPartitions: 1,
@@ -524,34 +518,20 @@ func TestIntegration_MessageCleanup(t *testing.T) {
 	require.Eventually(t, coordinator.IsLeader, 10*time.Second, 100*time.Millisecond)
 
 	// 3. Create a producer.
-	producer, err := NewProducer(ProducerConfig{
-		DB:    dbClient,
-		Redis: redisClient,
-	})
+	producer, err := NewProducer(ProducerConfig{DB: dbClient})
 	require.NoError(t, err)
 
 	// 4. Send two "old" messages and two "new" messages.
-	var oldMsgIDs []int64
-	var newMsgIDs []int64
-
-	// Send old messages
-	for i := 0; i < 2; i++ {
-		result, err := producer.Send(context.Background(), ProducerMessage{Topic: topicReq.Name, Value: integrationJSONValue("old")})
+	send := func(value string) int64 {
+		_, err := producer.Send(context.Background(), ProducerMessage{Topic: topicReq.Name, Value: integrationJSONValue(value)})
 		require.NoError(t, err)
-		// Manually update timestamp to be older than retention period
-		err = dbClient.Model(&messagerepo.MessagePO{}).Where("id = ?", result.Offset).Update("created_at", time.Now().Add(-1*time.Hour)).Error
-		require.NoError(t, err)
-		err = dbClient.Model(&messagerepo.BatchPO{}).Where("first_id = ?", result.Offset).Update("created_at", time.Now().Add(-1*time.Hour)).Error
-		require.NoError(t, err)
-		oldMsgIDs = append(oldMsgIDs, result.Offset)
+		return lastRelayedID(t, dbClient)
 	}
-
-	// Send new messages
-	for i := 0; i < 2; i++ {
-		result, err := producer.Send(context.Background(), ProducerMessage{Topic: topicReq.Name, Value: integrationJSONValue("new")})
-		require.NoError(t, err)
-		newMsgIDs = append(newMsgIDs, result.Offset)
-	}
+	oldMsgIDs := []int64{send("old"), send("old")}
+	newMsgIDs := []int64{send("new"), send("new")}
+	// Manually update timestamp to be older than retention period
+	require.NoError(t, dbClient.Model(&messagerepo.MessagePO{}).Where("id IN ?", oldMsgIDs).Update("created_at", time.Now().Add(-1*time.Hour)).Error)
+	require.NoError(t, dbClient.Model(&messagerepo.BatchPO{}).Where("first_id IN ?", oldMsgIDs).Update("created_at", time.Now().Add(-1*time.Hour)).Error)
 
 	// 在线消费组尚未消费的消息不会被清理，因此先等过期消息清理完再启动消费者
 	require.Eventually(t, func() bool {
@@ -626,6 +606,7 @@ func TestIntegration_RedisNotification(t *testing.T) {
 		LockTable:         integrationLeaderLockTable,
 		NodeAddr:          "test-node",
 		DB:                dbClient,
+		Redis:             redisClient,
 		HeartbeatTimeout:  5 * time.Second,
 		RebalanceInterval: 1 * time.Second,
 	}
@@ -653,12 +634,8 @@ func TestIntegration_RedisNotification(t *testing.T) {
 	// 等待额外的时间确保Redis订阅完全建立
 	time.Sleep(2 * time.Second)
 
-	// 4. 创建生产者（启用通知）
-	producer, err := NewProducer(ProducerConfig{
-		DB:                  dbClient,
-		Redis:               redisClient,
-		NotificationEnabled: true, // 启用通知进行测试
-	})
+	// 4. 创建生产者
+	producer, err := NewProducer(ProducerConfig{DB: dbClient})
 	require.NoError(t, err)
 
 	// 5. 发送消息并验证基本功能

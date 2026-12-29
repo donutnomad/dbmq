@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -251,10 +250,6 @@ func newMockMessageRepo() *mockMessageRepo {
 	}
 }
 
-func (m *mockMessageRepo) CreateBatch(ctx context.Context, messages []*message.Message) error {
-	return nil
-}
-
 func (m *mockMessageRepo) FetchBatch(ctx context.Context, _ string, requests []message.FetchRequest) ([]*message.Message, bool, error) {
 	m.mu.Lock()
 	m.fetchBatchCalls = append(m.fetchBatchCalls, fetchBatchCall{requests: requests})
@@ -289,10 +284,6 @@ func (m *mockMessageRepo) getLatestSeqsCallCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.latestSeqsCallCount
-}
-
-func (m *mockMessageRepo) AssignSeqs(ctx context.Context, limit int) (int, error) {
-	return 0, nil
 }
 
 func (m *mockMessageRepo) DeleteExpired(ctx context.Context, _, topic string, partition uint, _, maxSeq int64, retentionDate time.Time, limit int) (int64, int64, error) {
@@ -2289,33 +2280,6 @@ func TestConsumer_Poll_SpacingLimitedByTimeout(t *testing.T) {
 	}
 }
 
-// 通知早于编号，且只有一次：编号推迟时须持续检查，不能等到 idleRecheck。事务中写入的消息同理，提交后才可见
-func TestConsumer_Poll_NumberingDelayed(t *testing.T) {
-	c, mocks, last := newSpacedActor(t, -1)
-	last[types.PartitionInfo{Topic: "t"}] = 1
-	fetch := mocks.message.fetchBatchFn
-	var numbered atomic.Bool
-	mocks.message.fetchBatchFn = func(ctx context.Context, requests []message.FetchRequest) ([]*message.Message, error) {
-		if !numbered.Load() {
-			return nil, nil
-		}
-		return fetch(ctx, requests)
-	}
-	var numbering sync.WaitGroup
-	defer numbering.Wait()
-	numbering.Go(func() {
-		time.Sleep(100 * time.Millisecond)
-		c.actor.notifier.(*FakeNotifier).Notify(types.PartitionInfo{Topic: "t"})
-		time.Sleep(time.Second)
-		numbered.Store(true)
-	})
-	start := time.Now()
-	ms, err := c.Poll(t.Context(), time.Minute)
-	require.NoError(t, err)
-	require.Len(t, ms, 1)
-	assert.Less(t, time.Since(start), 2500*time.Millisecond, "不超过推迟时间的两倍")
-}
-
 // 有积压的分区在另一个 goroutine 中处理很久而未提交时，其他分区的间隔同样须生效，不能等到它重新投递
 func TestConsumer_Poll_SlowBacklogSpacedOut(t *testing.T) {
 	const interval = 300 * time.Millisecond
@@ -2610,7 +2574,7 @@ func TestConsumerActor_Poll_SameGenAssignmentChange_UsesNewAssignment(t *testing
 
 	before := len(mocks.message.getFetchBatchCalls())
 	notifier.Notify(types.PartitionInfo{})
-	require.Eventually(t, func() bool { return len(mocks.message.getFetchBatchCalls()) > before+1 }, 2*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return len(mocks.message.getFetchBatchCalls()) > before }, 2*time.Second, 5*time.Millisecond)
 	cancel()
 
 	select {
@@ -2661,7 +2625,7 @@ func TestConsumerActor_Poll_OffsetsTakenAfterWait(t *testing.T) {
 
 	before := len(mocks.message.getFetchBatchCalls())
 	notifier.Notify(types.PartitionInfo{})
-	require.Eventually(t, func() bool { return len(mocks.message.getFetchBatchCalls()) > before+1 }, 2*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return len(mocks.message.getFetchBatchCalls()) > before }, 2*time.Second, 5*time.Millisecond)
 	cancel()
 
 	select {
@@ -2677,8 +2641,8 @@ func TestConsumerActor_Poll_OffsetsTakenAfterWait(t *testing.T) {
 	assert.Equal(t, int64(42), lastCall.requests[0].AfterSeq, "fetch 应使用等待后（commit 推进过）的 offset")
 }
 
-// 没有 Coordinator 运行时，消息一直未编号：收到通知却取不到，重试的间隔须逐次加倍，Poll 等满 timeout
-func TestConsumerActor_Poll_UnnumberedDoesNotFloodDB(t *testing.T) {
+// 收到通知却取不到消息（消费得比通知快时）：不得空转，通知很频繁时两次拉取仍须间隔
+func TestConsumerActor_Poll_NotificationsDoNotFloodDB(t *testing.T) {
 	c, mocks, _ := newSpacedActor(t, 50*time.Millisecond)
 	poll := func(timeout time.Duration) (fetches int) {
 		before, start := len(mocks.message.getFetchBatchCalls()), time.Now()
@@ -2690,13 +2654,12 @@ func TestConsumerActor_Poll_UnnumberedDoesNotFloodDB(t *testing.T) {
 	}
 	assert.Equal(t, 2, poll(100*time.Millisecond), "没有通知时只在开始与结束时各查一次")
 	c.actor.notifier.(*FakeNotifier).Notify(types.PartitionInfo{Topic: "t"})
-	assert.LessOrEqual(t, poll(time.Second), 10)
-	assert.LessOrEqual(t, poll(time.Second), 3, "跨多次 Poll 也继续加倍")
+	assert.LessOrEqual(t, poll(time.Second), 3)
 	assert.Equal(t, 1, poll(0))
 
 	stop := make(chan struct{})
 	var notifying sync.WaitGroup
-	notifying.Go(func() { // 通知很频繁时，两次拉取仍须间隔
+	notifying.Go(func() {
 		for tick := time.Tick(time.Millisecond); ; {
 			select {
 			case <-tick:
@@ -3087,20 +3050,15 @@ func TestConsumer_Poll_SpacingWithinDeadline(t *testing.T) {
 	assert.InDelta(t, 1, (<-done).Seconds(), 0.3)
 }
 
-// 分区有未提交的消息时，它的新消息不得使其他分区被反复查询；提交后，新消息即使尚未编号也须很快收到。
+// 分区有未提交的消息时，它的新消息不得使其他分区被反复查询；提交后须立即收到。
 func TestConsumer_Poll_UncommittedPartitionNotified(t *testing.T) {
 	c, mocks, last := newSpacedActor(t, 10*time.Millisecond)
 	p := types.PartitionInfo{Topic: "t"}
-	var numbered atomic.Bool
-	fetch := mocks.message.fetchBatchFn
-	mocks.message.fetchBatchFn = func(ctx context.Context, requests []message.FetchRequest) ([]*message.Message, error) {
-		ms, err := fetch(ctx, requests)
-		return lo.Filter(ms, func(m *message.Message, _ int) bool { return m.Seq == 1 || numbered.Load() }), err
-	}
-	last[p] = 2
+	last[p] = 1
 	first, err := c.Poll(t.Context(), time.Minute)
 	require.NoError(t, err)
 	require.Len(t, first, 1)
+	last[p] = 2
 
 	type result struct {
 		ms []ConsumerMessage
@@ -3119,10 +3077,8 @@ func TestConsumer_Poll_UncommittedPartitionNotified(t *testing.T) {
 	}
 	assert.LessOrEqual(t, len(mocks.message.getFetchBatchCalls())-before, 1)
 
-	require.NoError(t, c.CommitMessages(t.Context(), first...))
-	time.Sleep(200 * time.Millisecond)
-	numbered.Store(true)
 	start := time.Now()
+	require.NoError(t, c.CommitMessages(t.Context(), first...))
 	r := <-done
 	require.Len(t, r.ms, 1)
 	assert.Less(t, r.at.Sub(start), 500*time.Millisecond)

@@ -17,7 +17,9 @@ import (
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/repo/consumergrouprepo"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
+	"github.com/donutnomad/dbmq/internal/repo/inboxrepo"
 	"github.com/redis/go-redis/v9"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	tcmysql "github.com/testcontainers/testcontainers-go/modules/mysql"
@@ -119,6 +121,7 @@ func TestMain(m *testing.M) {
 // cleanupTables 清理所有表数据（测试间隔离）
 func cleanupTables(t *testing.T) {
 	tables := []string{
+		"mq_inbox",
 		"mq_messages",
 		"mq_message_batches",
 		"mq_consumer_heartbeats",
@@ -156,6 +159,7 @@ func TestTC_MultiProducerMultiConsumer(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  3 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -197,7 +201,7 @@ func TestTC_MultiProducerMultiConsumer(t *testing.T) {
 		wg.Add(1)
 		go func(pid int) {
 			defer wg.Done()
-			p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+			p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 			for j := range messagesPerProducer {
 				_, err := p.Send(ctx, ProducerMessage{
 					Topic: topicName,
@@ -265,6 +269,7 @@ func TestTC_ConsumerOnlineOffline(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  2 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -285,7 +290,7 @@ func TestTC_ConsumerOnlineOffline(t *testing.T) {
 	require.Eventually(t, c1.IsReady, 5*time.Second, 100*time.Millisecond)
 
 	// 发送第一批消息
-	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 	for i := range 10 {
 		p.Send(ctx, ProducerMessage{Topic: topicName, Key: fmt.Sprintf("b1-%d", i), Value: jsonValue(fmt.Sprintf("batch1-%d", i))})
 	}
@@ -383,6 +388,7 @@ func TestTC_AssignedButNotConsuming(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  3 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -404,7 +410,7 @@ func TestTC_AssignedButNotConsuming(t *testing.T) {
 	defer lazyConsumer.Close()
 
 	// 发送消息
-	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 	for i := range 10 {
 		p.Send(ctx, ProducerMessage{Topic: topicName, Key: fmt.Sprintf("m%d", i), Value: jsonValue(fmt.Sprintf("msg-%d", i))})
 	}
@@ -465,6 +471,7 @@ func TestTC_ConsumeStrategy(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  3 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -474,7 +481,7 @@ func TestTC_ConsumeStrategy(t *testing.T) {
 	require.Eventually(t, coordinator.IsLeader, 5*time.Second, 100*time.Millisecond)
 
 	// 先发送5条消息
-	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 	for i := range 5 {
 		p.Send(ctx, ProducerMessage{Topic: topicName, Key: fmt.Sprintf("early%d", i), Value: jsonValue(fmt.Sprintf("early-%d", i))})
 	}
@@ -568,6 +575,7 @@ func TestTC_AutoCommitVsManualCommit(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  3 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -576,7 +584,7 @@ func TestTC_AutoCommitVsManualCommit(t *testing.T) {
 	defer coordinator.Stop()
 	require.Eventually(t, coordinator.IsLeader, 5*time.Second, 100*time.Millisecond)
 
-	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 	for i := range 5 {
 		p.Send(ctx, ProducerMessage{Topic: topicName, Key: fmt.Sprintf("m%d", i), Value: jsonValue(fmt.Sprintf("msg-%d", i))})
 	}
@@ -657,6 +665,7 @@ func TestTC_GenerationIDIsolation(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  2 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -719,6 +728,7 @@ func TestTC_HighConcurrencyStress(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  3 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -757,7 +767,7 @@ func TestTC_HighConcurrencyStress(t *testing.T) {
 		wg.Add(1)
 		go func(pid int) {
 			defer wg.Done()
-			p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+			p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 			for j := range messagesPerProducer {
 				_, err := p.Send(ctx, ProducerMessage{
 					Topic: topicName,
@@ -824,6 +834,7 @@ func TestTC_ConsumerStateErrors(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  3 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -887,6 +898,7 @@ func TestTC_HeartbeatTimeout(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  1 * time.Second, // 1秒超时
 		RebalanceInterval: 500 * time.Millisecond,
@@ -912,7 +924,7 @@ func TestTC_HeartbeatTimeout(t *testing.T) {
 	t.Logf("Initial generation: %d", initialGen)
 
 	// 发送消息
-	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 	for i := range 10 {
 		p.Send(ctx, ProducerMessage{Topic: topicName, Key: fmt.Sprintf("m%d", i), Value: jsonValue(fmt.Sprintf("msg-%d", i))})
 	}
@@ -983,7 +995,7 @@ func TestTC_ProducerToNonexistentTopic(t *testing.T) {
 	cleanupTables(t)
 	ctx := context.Background()
 
-	p, err := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+	p, err := NewProducer(ProducerConfig{DB: globalEnv.DB})
 	require.NoError(t, err)
 
 	// 发送到不存在的Topic
@@ -1007,6 +1019,7 @@ func TestTC_ConsumerSubscribeNonexistentTopic(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  3 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -1071,6 +1084,7 @@ func TestTC_ConcurrentRebalanceStability(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  2 * time.Second,
 		RebalanceInterval: 300 * time.Millisecond,
@@ -1080,7 +1094,7 @@ func TestTC_ConcurrentRebalanceStability(t *testing.T) {
 	require.Eventually(t, coordinator.IsLeader, 5*time.Second, 100*time.Millisecond)
 
 	// 发送一批消息
-	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 	for i := range 50 {
 		p.Send(ctx, ProducerMessage{Topic: topicName, Key: fmt.Sprintf("m%d", i), Value: jsonValue(fmt.Sprintf("msg-%d", i))})
 	}
@@ -1164,6 +1178,7 @@ func TestTC_AcknowledgeWrongMessage(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  3 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -1183,7 +1198,7 @@ func TestTC_AcknowledgeWrongMessage(t *testing.T) {
 	defer consumer.Close()
 
 	// 发送消息
-	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 	p.Send(ctx, ProducerMessage{Topic: topicName, Key: "k1", Value: jsonValue("msg1")})
 
 	// 消费
@@ -1226,6 +1241,7 @@ func TestTC_AutoCommitMode(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  3 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -1235,7 +1251,7 @@ func TestTC_AutoCommitMode(t *testing.T) {
 	require.Eventually(t, coordinator.IsLeader, 5*time.Second, 100*time.Millisecond)
 
 	// 发送消息
-	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 	for i := range 5 {
 		p.Send(ctx, ProducerMessage{Topic: topicName, Key: fmt.Sprintf("k%d", i), Value: jsonValue(fmt.Sprintf("msg-%d", i))})
 	}
@@ -1315,6 +1331,7 @@ func TestTC_ContextCancellation(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  3 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -1361,6 +1378,7 @@ func TestTC_EmptyPoll(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  3 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -1464,7 +1482,7 @@ func TestTC_AdminDeleteTopics(t *testing.T) {
 	require.NoError(t, admin.CreateTopic(ctx, NewTopicRequest{Name: "delete-topic", NumPartitions: 2}))
 
 	// 发送一些消息
-	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 	for i := range 5 {
 		p.Send(ctx, ProducerMessage{Topic: "delete-topic", Key: fmt.Sprintf("k%d", i), Value: jsonValue(fmt.Sprintf("msg-%d", i))})
 	}
@@ -1487,7 +1505,7 @@ func TestTC_AdminDeleteTopics(t *testing.T) {
 	t.Logf("DescribeTopics for deleted topic: err=%v", err)
 
 	// 使用新Producer验证无法发送到已删除的Topic（无缓存）
-	newProducer, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+	newProducer, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 	_, err = newProducer.Send(ctx, ProducerMessage{Topic: "delete-topic", Key: "k", Value: jsonValue("msg")})
 	assert.Error(t, err, "New producer should fail to send to deleted topic")
 	t.Logf("Send to deleted topic with new producer: err=%v", err)
@@ -1555,7 +1573,7 @@ func TestTC_MessageRetentionCleanup(t *testing.T) {
 	require.Eventually(t, coordinator.IsLeader, 5*time.Second, 100*time.Millisecond)
 
 	// 发送消息
-	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 	for i := range 10 {
 		p.Send(ctx, ProducerMessage{Topic: topicName, Key: fmt.Sprintf("k%d", i), Value: jsonValue(fmt.Sprintf("msg-%d", i))})
 	}
@@ -1681,6 +1699,7 @@ func TestTC_MessageProcessingDuringRebalance(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  2 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -1700,7 +1719,7 @@ func TestTC_MessageProcessingDuringRebalance(t *testing.T) {
 	require.Eventually(t, c1.IsReady, 5*time.Second, 100*time.Millisecond)
 
 	// 发送消息
-	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 	for i := range 50 {
 		p.Send(ctx, ProducerMessage{Topic: topicName, Key: fmt.Sprintf("k%d", i), Value: jsonValue(fmt.Sprintf("msg-%d", i))})
 	}
@@ -1828,6 +1847,7 @@ func TestTC_ConsumerMetadataMethods(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  3 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -1888,6 +1908,7 @@ func TestTC_CommitMessage(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  3 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -1897,7 +1918,7 @@ func TestTC_CommitMessage(t *testing.T) {
 	require.Eventually(t, coordinator.IsLeader, 5*time.Second, 100*time.Millisecond)
 
 	// 发送消息
-	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 	for i := range 5 {
 		p.Send(ctx, ProducerMessage{Topic: topicName, Key: fmt.Sprintf("k%d", i), Value: jsonValue(fmt.Sprintf("msg-%d", i))})
 	}
@@ -1977,7 +1998,7 @@ func TestTC_ProducerSendBatch(t *testing.T) {
 		cleanupTables(t)
 		ctx := context.Background()
 
-		p, err := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+		p, err := NewProducer(ProducerConfig{DB: globalEnv.DB})
 		require.NoError(t, err)
 
 		results, err := p.SendBatch(ctx)
@@ -1993,7 +2014,7 @@ func TestTC_ProducerSendBatch(t *testing.T) {
 		require.NoError(t, admin.CreateTopic(ctx, NewTopicRequest{Name: "batch-topic-a", NumPartitions: 2}))
 		require.NoError(t, admin.CreateTopic(ctx, NewTopicRequest{Name: "batch-topic-b", NumPartitions: 3}))
 
-		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 
 		var messages []ProducerMessage
 		for i := range 5 {
@@ -2017,12 +2038,11 @@ func TestTC_ProducerSendBatch(t *testing.T) {
 
 		for _, r := range results {
 			assert.True(t, r.Topic == "batch-topic-a" || r.Topic == "batch-topic-b")
-			assert.True(t, r.Offset > 0)
 		}
 
 		var countA, countB int64
-		globalEnv.DB.Raw("SELECT COUNT(*) FROM mq_messages WHERE topic = ?", "batch-topic-a").Scan(&countA)
-		globalEnv.DB.Raw("SELECT COUNT(*) FROM mq_messages WHERE topic = ?", "batch-topic-b").Scan(&countB)
+		globalEnv.DB.Raw("SELECT COUNT(*) FROM mq_inbox WHERE topic = ?", "batch-topic-a").Scan(&countA)
+		globalEnv.DB.Raw("SELECT COUNT(*) FROM mq_inbox WHERE topic = ?", "batch-topic-b").Scan(&countB)
 		assert.Equal(t, int64(5), countA)
 		assert.Equal(t, int64(5), countB)
 	})
@@ -2034,7 +2054,7 @@ func TestTC_ProducerSendBatch(t *testing.T) {
 		admin := NewAdminClient(globalEnv.DB)
 		require.NoError(t, admin.CreateTopic(ctx, NewTopicRequest{Name: "batch-exist", NumPartitions: 1}))
 
-		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 
 		messages := []ProducerMessage{
 			{Topic: "batch-exist", Key: "k1", Value: jsonValue("ok")},
@@ -2049,7 +2069,7 @@ func TestTC_ProducerSendBatch(t *testing.T) {
 		cleanupTables(t)
 		ctx := context.Background()
 
-		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 
 		_, err := p.SendBatch(ctx, ProducerMessage{Topic: "", Key: "k1", Value: jsonValue("msg")})
 		assert.Error(t, err)
@@ -2062,132 +2082,48 @@ func TestTC_ProducerSendBatch(t *testing.T) {
 // =============================================================================
 
 func TestTC_PartitionRouting(t *testing.T) {
-	t.Run("HashConsistency", func(t *testing.T) {
-		cleanupTables(t)
-		ctx := context.Background()
-
-		admin := NewAdminClient(globalEnv.DB)
-		require.NoError(t, admin.CreateTopic(ctx, NewTopicRequest{Name: "hash-route-topic", NumPartitions: 8}))
-
-		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
-
-		var partitions []uint
-		for range 20 {
-			result, err := p.Send(ctx, ProducerMessage{
-				Topic: "hash-route-topic",
-				Key:   "fixed-key",
-				Value: jsonValue("data"),
-			})
+	for name, tc := range map[string]struct {
+		count int
+		key   func(i int) string
+		check func(t *testing.T, counts map[uint]int)
+	}{
+		"相同的 Key 进入同一分区": {20, func(int) string { return "fixed-key" }, func(t *testing.T, counts map[uint]int) {
+			assert.Len(t, counts, 1)
+		}},
+		"不同的 Key 分散到各分区": {100, func(i int) string { return fmt.Sprint("key-", i) }, func(t *testing.T, counts map[uint]int) {
+			assert.Len(t, counts, 8)
+		}},
+		"没有 Key 时平均分配": {80, func(int) string { return "" }, func(t *testing.T, counts map[uint]int) {
+			assert.Len(t, counts, 8)
+			for partition, count := range counts {
+				assert.Equal(t, 10, count, "分区 %d", partition)
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cleanupTables(t)
+			ctx := context.Background()
+			require.NoError(t, NewAdminClient(globalEnv.DB).CreateTopic(ctx, NewTopicRequest{Name: "routed", NumPartitions: 8}))
+			p, err := NewProducer(ProducerConfig{DB: globalEnv.DB})
 			require.NoError(t, err)
-			partitions = append(partitions, result.Partition)
-		}
-
-		// 所有消息应路由到同一分区
-		for i := 1; i < len(partitions); i++ {
-			assert.Equal(t, partitions[0], partitions[i],
-				"Same key should always route to same partition, got partition %d at index %d, expected %d",
-				partitions[i], i, partitions[0])
-		}
-		t.Logf("All 20 messages with key 'fixed-key' routed to partition %d", partitions[0])
-	})
-
-	t.Run("DifferentKeysDistribution", func(t *testing.T) {
-		cleanupTables(t)
-		ctx := context.Background()
-
-		admin := NewAdminClient(globalEnv.DB)
-		require.NoError(t, admin.CreateTopic(ctx, NewTopicRequest{Name: "dist-route-topic", NumPartitions: 8}))
-
-		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
-
-		usedPartitions := make(map[uint]bool)
-		for i := range 100 {
-			result, err := p.Send(ctx, ProducerMessage{
-				Topic: "dist-route-topic",
-				Key:   fmt.Sprintf("unique-key-%d", i),
-				Value: jsonValue("data"),
-			})
+			var wg sync.WaitGroup
+			for i := range tc.count {
+				wg.Go(func() {
+					_, err := p.Send(ctx, ProducerMessage{Topic: "routed", Key: tc.key(i), Value: jsonValue("data")})
+					assert.NoError(t, err)
+				})
+			}
+			wg.Wait()
+			n, _, err := inboxrepo.New(globalEnv.DB).Relay(ctx, 1000)
 			require.NoError(t, err)
-			usedPartitions[result.Partition] = true
-		}
+			require.Equal(t, tc.count, n)
 
-		t.Logf("100 different keys used %d out of 8 partitions", len(usedPartitions))
-		assert.GreaterOrEqual(t, len(usedPartitions), 2, "100 different keys should use at least 2 partitions")
-	})
-
-	t.Run("RoundRobinUniformDistribution", func(t *testing.T) {
-		cleanupTables(t)
-		ctx := context.Background()
-
-		admin := NewAdminClient(globalEnv.DB)
-		require.NoError(t, admin.CreateTopic(ctx, NewTopicRequest{Name: "rr-route-topic", NumPartitions: 8}))
-
-		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
-
-		partitionCounts := make(map[uint]int)
-		for range 80 {
-			result, err := p.Send(ctx, ProducerMessage{
-				Topic: "rr-route-topic",
-				Key:   "", // 空Key走轮询
-				Value: jsonValue("data"),
-			})
-			require.NoError(t, err)
-			partitionCounts[result.Partition]++
-		}
-
-		t.Logf("Round-robin distribution: %v", partitionCounts)
-		// 每个分区应恰好10条 (80/8=10)
-		for partition, count := range partitionCounts {
-			assert.Equal(t, 10, count, "Partition %d should have exactly 10 messages, got %d", partition, count)
-		}
-	})
-
-	t.Run("ConcurrentRoundRobinSafety", func(t *testing.T) {
-		cleanupTables(t)
-		ctx := context.Background()
-
-		admin := NewAdminClient(globalEnv.DB)
-		require.NoError(t, admin.CreateTopic(ctx, NewTopicRequest{Name: "conc-rr-topic", NumPartitions: 8}))
-
-		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
-
-		var wg sync.WaitGroup
-		var totalSent atomic.Int32
-		partitionCounts := sync.Map{}
-
-		for g := range 8 {
-			wg.Add(1)
-			go func(goroutineID int) {
-				defer wg.Done()
-				for i := range 10 {
-					result, err := p.Send(ctx, ProducerMessage{
-						Topic: "conc-rr-topic",
-						Key:   "",
-						Value: jsonValue(fmt.Sprintf("g%d-m%d", goroutineID, i)),
-					})
-					if err == nil {
-						totalSent.Add(1)
-						partitionCounts.Store(result.Partition, true)
-					}
-				}
-			}(g)
-		}
-		wg.Wait()
-
-		assert.Equal(t, int32(80), totalSent.Load(), "All 80 messages should be sent successfully")
-
-		var usedPartitions int
-		partitionCounts.Range(func(_, _ any) bool {
-			usedPartitions++
-			return true
+			var partitions []uint
+			require.NoError(t, globalEnv.DB.Raw("SELECT `partition` FROM mq_messages").Scan(&partitions).Error)
+			require.Len(t, partitions, tc.count)
+			tc.check(t, lo.CountValues(partitions))
 		})
-		t.Logf("Concurrent round-robin used %d partitions", usedPartitions)
-		assert.Greater(t, usedPartitions, 0, "Should have used at least 1 partition")
-
-		var dbTotal int64
-		globalEnv.DB.Raw("SELECT COUNT(*) FROM mq_messages WHERE topic = ?", "conc-rr-topic").Scan(&dbTotal)
-		assert.Equal(t, int64(80), dbTotal, "Database should have 80 messages")
-	})
+	}
 }
 
 // =============================================================================
@@ -2206,6 +2142,7 @@ func TestTC_PollLoop(t *testing.T) {
 		coordinator := NewCoordinator(CoordinatorConfig{
 			LockTable:         integrationLeaderLockTable,
 			DB:                globalEnv.DB,
+			Redis:             globalEnv.Redis,
 			NodeAddr:          "test-node",
 			HeartbeatTimeout:  3 * time.Second,
 			RebalanceInterval: 500 * time.Millisecond,
@@ -2215,7 +2152,7 @@ func TestTC_PollLoop(t *testing.T) {
 		require.Eventually(t, coordinator.IsLeader, 5*time.Second, 100*time.Millisecond)
 
 		// 发送10条消息
-		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 		for i := range 10 {
 			_, err := p.Send(ctx, ProducerMessage{Topic: topicName, Key: fmt.Sprintf("k%d", i), Value: jsonValue(fmt.Sprintf("msg-%d", i))})
 			require.NoError(t, err)
@@ -2273,6 +2210,7 @@ func TestTC_PollLoop(t *testing.T) {
 		coordinator := NewCoordinator(CoordinatorConfig{
 			LockTable:         integrationLeaderLockTable,
 			DB:                globalEnv.DB,
+			Redis:             globalEnv.Redis,
 			NodeAddr:          "test-node",
 			HeartbeatTimeout:  3 * time.Second,
 			RebalanceInterval: 500 * time.Millisecond,
@@ -2282,7 +2220,7 @@ func TestTC_PollLoop(t *testing.T) {
 		require.Eventually(t, coordinator.IsLeader, 5*time.Second, 100*time.Millisecond)
 
 		// 发送5条消息
-		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 		for i := range 5 {
 			_, err := p.Send(ctx, ProducerMessage{Topic: topicName, Key: fmt.Sprintf("k%d", i), Value: jsonValue(fmt.Sprintf("msg-%d", i))})
 			require.NoError(t, err)
@@ -2359,6 +2297,7 @@ func TestTC_ManualPartitionAssignment(t *testing.T) {
 		coordinator := NewCoordinator(CoordinatorConfig{
 			LockTable:         integrationLeaderLockTable,
 			DB:                globalEnv.DB,
+			Redis:             globalEnv.Redis,
 			NodeAddr:          "test-node",
 			HeartbeatTimeout:  3 * time.Second,
 			RebalanceInterval: 500 * time.Millisecond,
@@ -2384,7 +2323,7 @@ func TestTC_ManualPartitionAssignment(t *testing.T) {
 		defer c1.Close()
 
 		// 向所有4个分区发送消息
-		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 		for i := range 4 {
 			for j := range 3 {
 				// 使用 SendBatch 并指定分区（通过构造 key 使其落在特定分区）
@@ -2431,6 +2370,7 @@ func TestTC_ManualPartitionAssignment(t *testing.T) {
 		coordinator := NewCoordinator(CoordinatorConfig{
 			LockTable:         integrationLeaderLockTable,
 			DB:                globalEnv.DB,
+			Redis:             globalEnv.Redis,
 			NodeAddr:          "test-node",
 			HeartbeatTimeout:  3 * time.Second,
 			RebalanceInterval: 500 * time.Millisecond,
@@ -2457,7 +2397,7 @@ func TestTC_ManualPartitionAssignment(t *testing.T) {
 		defer c1.Close()
 
 		// 发送消息到所有分区
-		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 		for i := range 20 {
 			p.Send(ctx, ProducerMessage{
 				Topic: topicName,
@@ -2501,6 +2441,7 @@ func TestTC_ManualPartitionAssignment(t *testing.T) {
 		coordinator := NewCoordinator(CoordinatorConfig{
 			LockTable:         integrationLeaderLockTable,
 			DB:                globalEnv.DB,
+			Redis:             globalEnv.Redis,
 			NodeAddr:          "test-node",
 			HeartbeatTimeout:  3 * time.Second,
 			RebalanceInterval: 500 * time.Millisecond,
@@ -2542,7 +2483,7 @@ func TestTC_ManualPartitionAssignment(t *testing.T) {
 		defer c2.Close()
 
 		// 发送消息
-		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 		for i := range 40 {
 			p.Send(ctx, ProducerMessage{
 				Topic: topicName,
@@ -2625,6 +2566,7 @@ func TestTC_ManualPartitionAssignment(t *testing.T) {
 		coordinator := NewCoordinator(CoordinatorConfig{
 			LockTable:         integrationLeaderLockTable,
 			DB:                globalEnv.DB,
+			Redis:             globalEnv.Redis,
 			NodeAddr:          "test-node",
 			HeartbeatTimeout:  3 * time.Second,
 			RebalanceInterval: 500 * time.Millisecond,
@@ -2745,6 +2687,7 @@ func TestTC_DeleteTopicCascade(t *testing.T) {
 		coordinator := NewCoordinator(CoordinatorConfig{
 			LockTable:         integrationLeaderLockTable,
 			DB:                globalEnv.DB,
+			Redis:             globalEnv.Redis,
 			NodeAddr:          "test-node",
 			HeartbeatTimeout:  3 * time.Second,
 			RebalanceInterval: 500 * time.Millisecond,
@@ -2754,7 +2697,7 @@ func TestTC_DeleteTopicCascade(t *testing.T) {
 		require.Eventually(t, coordinator.IsLeader, 5*time.Second, 100*time.Millisecond)
 
 		// 发送消息
-		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 		for i := range 10 {
 			p.Send(ctx, ProducerMessage{Topic: topicName, Key: fmt.Sprintf("k%d", i), Value: jsonValue(fmt.Sprintf("msg-%d", i))})
 		}
@@ -2816,7 +2759,7 @@ func TestTC_DeleteTopicCascade(t *testing.T) {
 
 		// 创建 → 发消息 → 删除
 		require.NoError(t, admin.CreateTopic(ctx, NewTopicRequest{Name: topicName, NumPartitions: 2}))
-		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+		p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 		for i := range 5 {
 			p.Send(ctx, ProducerMessage{Topic: topicName, Key: fmt.Sprintf("old%d", i), Value: jsonValue(fmt.Sprintf("old-%d", i))})
 		}
@@ -2831,7 +2774,7 @@ func TestTC_DeleteTopicCascade(t *testing.T) {
 		assert.Equal(t, 4, desc[topicName].NumPartitions, "Recreated topic should have new partition count")
 
 		// 发送新消息
-		newP, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+		newP, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 		for i := range 3 {
 			_, err := newP.Send(ctx, ProducerMessage{Topic: topicName, Key: fmt.Sprintf("new%d", i), Value: jsonValue(fmt.Sprintf("new-%d", i))})
 			require.NoError(t, err)
@@ -2840,6 +2783,7 @@ func TestTC_DeleteTopicCascade(t *testing.T) {
 		coordinator := NewCoordinator(CoordinatorConfig{
 			LockTable:         integrationLeaderLockTable,
 			DB:                globalEnv.DB,
+			Redis:             globalEnv.Redis,
 			NodeAddr:          "test-node",
 			HeartbeatTimeout:  3 * time.Second,
 			RebalanceInterval: 500 * time.Millisecond,
@@ -2898,6 +2842,7 @@ func TestTC_HeartbeatRowDeletedSelfHeals(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  3 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -2918,7 +2863,7 @@ func TestTC_HeartbeatRowDeletedSelfHeals(t *testing.T) {
 	defer consumer.Close()
 
 	// 发送消息并确认消费者正常工作
-	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 	for i := range 5 {
 		p.Send(ctx, ProducerMessage{Topic: topicName, Key: fmt.Sprintf("before-%d", i), Value: jsonValue(fmt.Sprintf("before-%d", i))})
 	}
@@ -3008,6 +2953,7 @@ func TestTC_SameGenerationAssignmentDriftSelfHeals(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  3 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -3053,7 +2999,7 @@ func TestTC_SameGenerationAssignmentDriftSelfHeals(t *testing.T) {
 	time.Sleep(2 * time.Second)
 
 	// 发送消息到所有 4 个分区
-	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 	for i := range 20 {
 		p.Send(ctx, ProducerMessage{Topic: topicName, Key: fmt.Sprintf("k%d", i), Value: jsonValue(fmt.Sprintf("msg-%d", i))})
 	}
@@ -3099,6 +3045,7 @@ func TestTC_PollDoesNotBlockHeartbeat(t *testing.T) {
 	coordinator := NewCoordinator(CoordinatorConfig{
 		LockTable:         integrationLeaderLockTable,
 		DB:                globalEnv.DB,
+		Redis:             globalEnv.Redis,
 		NodeAddr:          "test-node",
 		HeartbeatTimeout:  2 * time.Second,
 		RebalanceInterval: 500 * time.Millisecond,
@@ -3146,7 +3093,7 @@ func TestTC_PollDoesNotBlockHeartbeat(t *testing.T) {
 	}
 
 	// 最终验证：发消息并消费，证明消费者仍然完全正常
-	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB, Redis: globalEnv.Redis, NotificationEnabled: true})
+	p, _ := NewProducer(ProducerConfig{DB: globalEnv.DB})
 	for i := range 3 {
 		p.Send(ctx, ProducerMessage{Topic: topicName, Key: fmt.Sprintf("final-%d", i), Value: jsonValue(fmt.Sprintf("final-%d", i))})
 	}

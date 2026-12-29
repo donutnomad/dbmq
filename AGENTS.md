@@ -67,42 +67,45 @@ cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 - 路由不要带尾部斜杠，否则 Gin 会返回 301
 - 前端跨域调试：在 `dashboard-ui/.env.local` 中设置 `NEXT_PUBLIC_API_BASE_URL`
 - 内嵌前端只能挂载在 `/console/dbmq/ui`，接口随之为 `/console/dbmq/api`（另有 `/dbmq/api/v1`）
-- 表结构见 `internal/migrations/create_tables.sql`。增删索引需同步修改 `messagerepo/po.go` 或 `batch_po.go`、`create_tables.sql`，消息表还需修改 `migration/seq.go`（`TestSchema_IndexesConsistent` 会校验）
+- 表结构见 `internal/migrations/create_tables.sql`。增删索引需同步修改对应的 `po.go`（批次表为 `batch_po.go`）与 `create_tables.sql`，消息表还需修改 `migration/seq.go`（`TestSchema_IndexesConsistent` 会校验）
 
 # 三、架构
 
 | 位置 | 职责 |
 |---|---|
-| `producer.go` | 选择分区、写入消息、发送通知 |
+| `producer.go` | 把消息写入收件箱 `mq_inbox`，可在使用方的事务中 |
 | `consumer*.go` | 消费者。`ConsumerActor` 的状态只在主循环中修改；拉取与提交在调用者 goroutine 中访问数据库 |
-| `coordinator*.go` | 编号（每个实例都运行）；分区分配、消息与心跳清理（只在 Leader 上运行） |
+| `coordinator*.go` | 把收件箱中的消息转发到消息表并通知消费者（每个实例都运行）；分区分配，收件箱、消息与心跳的清理（只在 Leader 上运行） |
 | `internal/domain`、`internal/repo` | 单表读写：接口在 domain，实现在 repo，返回领域实体 |
 | `internal/query` | 跨表与统计查询，只读，直接返回 DTO |
 | `internal/interfaces` | 数据库连接的封装 |
 | `dbmqapi`、`dashboard-ui` | 管理接口与前端 |
 
-## 消费序号 seq
+## 收件箱与消费序号 seq
 
-- 自增 `id` 在 INSERT 时分配、COMMIT 后才可见，按 `id` 消费会越过“ID 更小但提交更晚”的消息而永久丢失。因此**消费位置用 `seq`，不能用 `id`**，雪花 ID 同样不行
-- 同一次写入中同一分区的连续消息对应 `mq_message_batches` 的一行，与消息在同一事务写入，最多 1000 条或约 1MB（拉取时按批次的平均大小估计，大小悬殊的不能放在同一批次）。批次内 `seq = last_seq - (last_id - id)`
-- 写入时 `last_seq` 为 NULL，提交后由编号器（`message.Repo.AssignSeqs`）统一编号，编号后才可消费。**没有 Coordinator 运行时，新消息不可消费**
-- **必须通过 `message.Repo.CreateBatch` 写入消息**：直接 INSERT `mq_messages` 的不会被消费，也不会被清理
-- 编号由计数行 `mq_message_sequence` 的行锁保证正确，与 Leader 无关；用单条自动提交的语句完成，**不能改为多语句事务**：持锁期间主机断电会使所有实例无法编号。例外是 `lagCandidates`，扫描期间必须持有该锁
-- `seq` 全局递增、允许空洞，且不小于编号时的数据库时间（微秒）：主库故障切换后计数器回退时，新消息的 `seq` 仍大于消费者的位置
-- 长事务会使 `last_seq IS NULL` 的查询变慢，此时改用 `assignPurgeLagging`。**不要改为只查最近一段 ID，也不要用 `SKIP LOCKED` 判断批次是否已提交**，都会造成乱序
+- 所有消息都先写入收件箱 `mq_inbox`，提交后由协调器转发到 `mq_messages`，转发后才可消费。**没有协调器运行时，新消息不可消费**。不要直接写 `mq_messages`：不会被消费，也不会被清理
+- 自增 ID 在 INSERT 时分配、COMMIT 后才可见，按它消费会越过“ID 更小但提交更晚”的消息而永久丢失，雪花 ID 同样不行。因此消费位置用转发时分配的 `seq`；新消息的 `mq_messages.id` 就等于 `seq`
+- 转发见 `inboxrepo.Relay`：在一个事务中锁住计数行 `mq_message_sequence` 分配序号、把收件箱的行标记为已转发、写入消息与批次。计数行的锁持有到提交，因此序号的顺序就是提交的顺序，不重复、不乱序都由它保证，与 Leader 无关。**必须最先锁计数行**，否则多个实例会死锁
+- **逐行标记是否已转发，不能只记录转发到的 ID**，也不能用 `SKIP LOCKED` 或并行转发：都会漏掉提交较晚的消息，或造成乱序
+- 已转发的行由 `inboxCleaner` 每 5 秒批量删除，不要在转发时逐行删除
+- `seq` 全局递增、允许空洞，且不小于转发时的数据库时间（微秒）：主库故障切换后计数器回退时，新消息的 `seq` 仍大于消费者的位置
+- 一次转发中同一分区的连续消息对应 `mq_message_batches` 的一行，最多 1000 条或约 1MB（拉取时按批次的平均大小估计，大小悬殊的不能放在同一批次）。批次内 `seq = last_seq - (last_id - id)`；`created_at` 取其中最新的一条，否则未过期的消息会提前清理
+- 读到收件箱的行之后主库可能切换，因此标记时须核对 `@@server_uuid`：新主库上同一 ID 可能是其他 Topic 的消息
+- 长时间未提交的写事务会使读取收件箱变慢（期间每转发 10 万条约慢 25 毫秒），由 `relayer` 降低频率，不影响发送
 
 ## 消息体
 
 - `mq_messages.payload` 为 LONGBLOB，原样保存。**不能改回 JSON 列**：MySQL 会改写大整数、小数与重复键。`MessagePO.Body` 必须是 `[]byte`
-- 旧列 `body` 是恒为 NULL 的生成列，**不要删除**：它使漏停的旧版生产者写入直接报错，而不是写入后永远不被消费
+- `mq_messages` 的旧列 `body` 是恒为 NULL 的生成列，**不要删除**：它使漏停的旧版生产者写入直接报错，而不是写入后永远不被消费
 - 生产者只接受空消息体或合法 JSON
 
 ## 数据库访问
 
 - 使用方传入的 DB 都要经过 `interfaces.Plain`：只借用其连接池、日志与 ctx，SQL 由本库自己的 gorm 实例生成。使用方的 gorm 配置与插件（读写分离、`CreateBatchSize`、填充 ID 的回调等）会影响正确性
 - 能写成单条语句的就写成单条。需要事务时由 `txPool` 开启，**不要改用 `sql.Tx`**：主机断电后，它的锁与快照约 15 秒释放，否则会保留 8 小时；提交与回滚也受 ctx 限制
-- 在使用方的事务中写入须用 `messagerepo.atomically`，不要用 gorm 的嵌套事务
-- 后台重复执行的写入（心跳、编号、提交进度）须带 `interfaces.LockWaitHint`：ctx 到期只断开客户端，语句仍在数据库中等待，默认长达一年
+- 一次发送需要多条 INSERT 时，在使用方的事务中须用 `inboxrepo.atomically`，不要用 gorm 的嵌套事务
+- 写入收件箱时用 `SELECT ... FOR SHARE` 子查询取得 Topic 名称，不存在则报错：不需要缓存 Topic，也使删除 Topic 等待未提交的发送
+- 后台重复执行的写入（心跳、转发、提交进度）须带 `interfaces.LockWaitHint`：ctx 到期只断开客户端，语句仍在数据库中等待，默认长达一年
 - 按主键删除须用 `deleteByIDs`：`DELETE ... WHERE id IN (...)` 在表较小时会扫描全表，被未提交的发送阻塞
 - **统计只查批次表，不要对 `mq_messages` 聚合 `payload`**，也不要在批次表上聚合 `created_at`（需要回表）
 - 每行进度查一条消息时，用常量条件逐个查询再 `UNION ALL`，不要写成关联子查询：优化器会扫描整个分区
@@ -139,12 +142,11 @@ cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 
 ## 通知（Redis 可选）
 
+- 由协调器在转发后发出，须设置 `CoordinatorConfig.Redis`，且每个协调器都要设置。因此收到通知时消息必定可以消费，不需要重试
 - 使用普通的 `PUBLISH`/`SUBSCRIBE`，**不要改用分片频道**：一个消费者的分区位于不同 slot。也**不要改用 go-redis 的 `PubSub.Channel`**：对端断电时它不会重连
-- 主循环中不能有访问 Redis 的阻塞操作。空闲的 Poll 每 5 秒检查一次新消息，**不能只依赖通知**：订阅正常时也可能收不到
-- 生产者对每个分区至少间隔 10 毫秒才通知一次。**不要在 Redis 中保存“已通知”之类的状态**：任何一方异常都会使通知长时间失效
+- 转发与消费者的主循环中都不能有访问 Redis 的阻塞操作。空闲的 Poll 每 5 秒检查一次新消息，**不能只依赖通知**：订阅正常时也可能收不到
+- **不要在 Redis 中保存“已通知”之类的状态**：任何一方异常都会使通知长时间失效
 - 等待时忽略有未提交消息的分区的通知（`wait`），否则它的每条新消息都会使其他分区被反复查询
-- 收到通知也可能取不到消息（未编号，或使用方的事务尚未提交），此时逐次加倍地重试，**不要增加“有没有新消息”的单独查询**
-- 发送后立即退出的进程，退出前须调用 `Producer.Flush`
 
 ## 管理接口
 
@@ -181,21 +183,21 @@ cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 
 ## 监控
 
-- 积压：`seq > last_consumed_seq` 与未编号的消息数，见 `internal/query/lag.go`（seq 有空洞，不能直接相减）
-- 未编号的批次：`SELECT COUNT(*) FROM mq_message_batches WHERE last_seq IS NULL`，持续增长说明没有 Coordinator 在运行
+- 积压：`seq > last_consumed_seq` 的消息数，见 `internal/query/lag.go`（seq 有空洞，不能直接相减），不含尚未转发的
+- 待转发的消息：`SELECT COUNT(*) FROM mq_inbox WHERE pending = 1`，持续增长说明没有协调器在运行，或其中有 Topic 不存在的消息
 - 默认日志级别为 Debug，上线前应调高
 
 ## 消费者一直没有消息
 
 1. 是否有 Coordinator 在运行：`SELECT * FROM mq_coordinator_leader_lock`
 2. 是否分到分区：`SELECT consumer_id, generation_id, assigned_partitions, last_heartbeat FROM mq_consumer_heartbeats WHERE group_id = 'x'`。`generation_id` 应大于 0；其中若有旧版实例，分给它的分区会一直积压
-3. 消息是否已编号：见上面的监控
+3. 消息是否已转发：见上面的监控
 
 ## 修改与清空
 
 - 分区数创建后不能修改。保留时间用 SQL 修改（毫秒）：先执行 `SET SESSION innodb_lock_wait_timeout = 1`，再 `UPDATE mq_topics SET configs = JSON_SET(configs, '$.retention_ms', 86400000) WHERE topic_name = 'x'`
 - 清空个别 Topic：用 `AdminClient.DeleteTopics` 删除后重建
-- 全部清空：停止所有服务，同时清空 `mq_messages` 与 `mq_message_batches`，**不要清空 `mq_message_sequence`**
+- 全部清空：停止所有服务，同时清空 `mq_inbox`、`mq_messages` 与 `mq_message_batches`，**不要清空 `mq_message_sequence`**
 - 重新消费：先停止该消费组，再用 SQL 改小 `mq_consumer_group_progress.last_consumed_seq`
 - 名称含 `/` 的 Topic 和消费组无法通过 HTTP 接口管理，用 `AdminClient`
 
@@ -207,11 +209,11 @@ cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 2. `DBMQ_MYSQL_DSN='user:pass@tcp(host:3306)/dbname' go run ./cmd/dbmq-migrate up`，中断后重跑即可
 3. 部署并启动新版
 
-回滚：停止所有服务，执行 `go run ./cmd/dbmq-migrate down`，再启动旧版。
+回滚：停止所有服务，执行 `go run ./cmd/dbmq-migrate down`，再启动旧版。收件箱中的消息会先全部转发；账号还需要 LOCK TABLES 权限。
 
 - 会重建消息表，空闲磁盘须不少于其 3 倍；先结束长查询和备份
 - 每 5 秒输出一次百分比与预计剩余时间，同时写入当前目录的 `dbmq-migrate.log`（`-log` 可修改）。重建时的百分比需要 `performance_schema` 的 SELECT 权限，没有时只显示已用时间
 - 账号需要这些表的 SELECT、INSERT、UPDATE、DELETE、CREATE、ALTER、DROP 权限；按表授权的，还须为服务账号授予新表的读写权限
-- 工具会检查未停止的消费者与协调器，但**查不到生产者**，也查不到使用自定义 `LockTable` 的协调器，须人工确认
+- 工具会检查未停止的消费者与协调器，但升级时**查不到生产者**，也查不到使用自定义 `LockTable` 的协调器，须人工确认
 - 引用了 `mq_messages.body` 的触发器、视图需自行修改
 - 用 Ctrl-C 或 SIGTERM 中断，不要用 `kill -9`：语句会继续执行，须等它结束才能重跑

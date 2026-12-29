@@ -9,7 +9,7 @@ import (
 	"weak"
 )
 
-// ErrBadSession 会话设置会使消费者与编号器漏读消息：READ UNCOMMITTED 下会先读到较大的 seq；sql_select_limit 会截断查询结果而不报错
+// ErrBadSession 会话设置会使消费者漏读消息：READ UNCOMMITTED 下会先读到较大的 seq；sql_select_limit 会截断查询结果而不报错
 var ErrBadSession = errors.New("dbmq: database connections use transaction isolation READ-UNCOMMITTED or sql_select_limit, which would lose messages: " +
 	"use READ-COMMITTED or REPEATABLE-READ, and add sql_select_limit=18446744073709551615 to the DSN if it is set globally")
 

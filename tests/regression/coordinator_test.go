@@ -247,7 +247,7 @@ func TestCleanup_ReturnsError(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	send(t, newProducer(t, db), "t", 1)
-	assignAll(t, db)
+	relayAll(t, db)
 	backdate(t, db, 30)
 	c := newCoordinator(db)
 	canceled, cancel := context.WithCancel(bg)
@@ -315,4 +315,30 @@ func TestRebalance_SpareMemberRestart(t *testing.T) {
 		require.False(t, c.IsReady())
 		c.Close()
 	}
+}
+
+// 删除消费组后，恢复连接的旧消费者可能以旧代际写回进度。新一代消费者的提交不得因此被忽略。
+func TestGroup_DeletedThenStaleCommit(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	groups, progress := consumergrouprepo.New(db), consumerprogressrepo.New(db)
+	p := types.PartitionInfo{Topic: "t", Partition: 0}
+	var stale uint
+	for range 7 {
+		var err error
+		stale, err = groups.IncrementGenerationID(bg, "g")
+		require.NoError(t, err)
+	}
+	require.NoError(t, groups.Delete(bg, "g"))
+	require.NoError(t, commitAt(bg, progress, "g", 7, p, 10)) // 升级前的代际从 1 开始计数
+	fresh, err := groups.IncrementGenerationID(bg, "g")
+	require.NoError(t, err)
+	require.NoError(t, commitAt(bg, progress, "g", fresh, p, 20))
+	var seq int64
+	require.NoError(t, db.Raw("SELECT last_consumed_seq FROM mq_consumer_group_progress WHERE group_id = 'g'").Scan(&seq).Error)
+	assert.EqualValues(t, 20, seq)
+	next, err := groups.IncrementGenerationID(bg, "g")
+	require.NoError(t, err)
+	assert.Greater(t, next, fresh)
+	assert.Greater(t, fresh+7, stale)
 }

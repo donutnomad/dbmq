@@ -29,7 +29,7 @@ import (
 
 var bg = context.Background()
 
-// 自增 ID 在 INSERT 时分配、COMMIT 时才可见。小 ID 晚提交时，消费者已越过它，消息永久丢失。
+// 自增 ID 在 INSERT 时分配、COMMIT 时才可见。小 ID 晚提交时，消费者不得越过它，否则消息永久丢失。
 func TestLoss_LowerIDCommittedLater(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
@@ -40,41 +40,15 @@ func TestLoss_LowerIDCommittedLater(t *testing.T) {
 
 	tx := db.Begin()
 	require.NoError(t, tx.Error)
-	late := send(t, newProducer(t, tx), "t", 1)[0]
+	defer tx.Rollback()
+	late := send(t, newProducer(t, tx), "t", 1)
+	early := send(t, newProducer(t, db), "t", 1)
 
-	// 在独立 goroutine 中发送：若修复方案是按分区串行化写入，该 Send 会等待 tx 提交后才返回。
-	p := newProducer(t, db)
-	type sendResult struct {
-		id  int64
-		err error
-	}
-	sent := make(chan sendResult, 1)
-	go func() {
-		r, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(`{}`)})
-		if err != nil {
-			sent <- sendResult{err: err}
-			return
-		}
-		sent <- sendResult{id: r.Offset}
-	}()
-
-	got := map[int64]bool{}
-	drain := func(d time.Duration) {
-		for end := time.Now().Add(d); time.Now().Before(end); {
-			for _, m := range poll(t, c) {
-				got[m.ID] = true
-				require.NoError(t, c.CommitMessage(bg, m))
-			}
-		}
-	}
-	drain(time.Second)
+	ms := pollBatch(t, c, 1)
+	assert.Equal(t, early, numbersOf(ms))
+	require.NoError(t, c.CommitMessages(bg, ms...))
 	require.NoError(t, tx.Commit().Error)
-	other := <-sent
-	require.NoError(t, other.err)
-	drain(3 * time.Second)
-
-	assert.True(t, got[other.id])
-	assert.True(t, got[late], "消息 %d 已提交入库但从未投递", late)
+	assert.Equal(t, late, numbersOf(pollBatch(t, c, 1)), "已提交的消息从未投递")
 }
 
 // 同一问题的自然复现：不使用外部事务，仅多个 goroutine 并发 Send。属概率性用例，通过不代表已修复。
@@ -95,7 +69,7 @@ func TestLoss_ConcurrentProducersStress(t *testing.T) {
 		_ = c.PollLoop(ctx, 2*time.Millisecond, func(ms []dbmq.ConsumerMessage) {
 			mu.Lock()
 			for _, m := range ms {
-				got[m.ID] = true
+				got[numberOf(m.Value)] = true
 			}
 			mu.Unlock()
 			c.Acknowledge(ms...)
@@ -105,26 +79,29 @@ func TestLoss_ConcurrentProducersStress(t *testing.T) {
 	defer func() { cancel(); <-loopDone }()
 
 	p := newProducer(t, db)
-	body := []byte(`{"p":"` + strings.Repeat("x", 2048) + `"}`)
+	padding := strings.Repeat("x", 2048)
 	var wg sync.WaitGroup
 	for range 7 {
 		wg.Go(func() {
 			for end := time.Now().Add(12 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
-				r, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: body})
-				if err != nil {
+				m := numbered("t", 1)[0]
+				n := numberOf(m.Value)
+				m.Value = fmt.Appendf(nil, `{"n":%d,"p":"%s"}`, n, padding)
+				if _, err := p.Send(bg, m); err != nil {
 					continue
 				}
 				mu.Lock()
-				sent[r.Offset] = true
+				sent[n] = true
 				mu.Unlock()
 			}
 		})
 	}
 	wg.Wait()
 
+	waitRelayed(t, db)
 	require.Eventually(t, func() bool {
 		var remaining int64
-		err := db.Table("mq_message_batches").Where("last_seq IS NULL OR last_seq > ?", committed(t, db, "g", "t", 0)).Count(&remaining).Error
+		err := db.Table("mq_message_batches").Where("last_seq > ?", committed(t, db, "g", "t", 0)).Count(&remaining).Error
 		return err == nil && remaining == 0
 	}, readyTimeout, 100*time.Millisecond)
 	time.Sleep(time.Second)
@@ -190,7 +167,7 @@ func TestAutoCommit_AcknowledgedNotRedelivered(t *testing.T) {
 	defer cancel()
 	_ = c.PollLoop(ctx, pollWait, func(ms []dbmq.ConsumerMessage) {
 		for _, m := range ms {
-			deliveries[m.ID]++
+			deliveries[numberOf(m.Value)]++
 		}
 		c.Acknowledge(ms...)
 	})
@@ -218,13 +195,9 @@ func TestConsumer_RestartWithFewerTopics(t *testing.T) {
 	p := newProducer(t, db)
 	want := send(t, p, "a", 1)
 	send(t, p, "b", 1)
-	assignAll(t, db)
+	relayAll(t, db)
 	for range 3 {
-		var got []int64
-		for _, m := range poll(t, c) {
-			got = append(got, m.ID)
-		}
-		assert.Equal(t, want, got)
+		assert.Equal(t, want, numbersOf(poll(t, c)))
 	}
 }
 
@@ -315,6 +288,7 @@ func TestRetention_HoursIsHonored(t *testing.T) {
 	p := newProducer(t, db)
 	send(t, p, "hours", 5)
 	send(t, p, "millis", 5)
+	relayAll(t, db)
 	backdate(t, db, 8)
 	require.NoError(t, newCoordinator(db).CleanupExpiredMessages(bg))
 
@@ -333,14 +307,13 @@ func TestLatest_SkipsHistory(t *testing.T) {
 	p := newProducer(t, db)
 	send(t, p, "t", 5)
 	startCoordinator(t, db)
+	waitRelayed(t, db)
 	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g", ClientID: "c", ConsumeStrategy: dbmq.ConsumeFromLatest}, "t")
 	waitReady(t, c)
 	assert.Empty(t, poll(t, c), "投递了历史消息")
 
-	fresh := send(t, p, "t", 1)[0]
-	ms := pollBatch(t, c, 1)
-	require.Len(t, ms, 1)
-	assert.Equal(t, fresh, ms[0].ID)
+	fresh := send(t, p, "t", 1)
+	assert.Equal(t, fresh, numbersOf(pollBatch(t, c, 1)))
 }
 
 // 消息体必须无损往返；大整数/高精度小数不得被静默改写。
@@ -350,9 +323,9 @@ func TestBody_NumbersRoundTrip(t *testing.T) {
 	createTopic(t, db, "t", 1, nil)
 	p := newProducer(t, db)
 	for _, number := range []string{"123456789012345678901234567890", "0.12345678901234567890"} {
-		r, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(`{"v":` + number + `}`)})
+		_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(`{"v":` + number + `}`)})
 		require.NoError(t, err)
-		msg, err := query.NewMessageQuery(db).GetByID(bg, r.Offset)
+		msg, err := query.NewMessageQuery(db).GetByID(bg, lastID(t, db))
 		require.NoError(t, err)
 		assert.Contains(t, string(msg.Body), number)
 	}
@@ -417,11 +390,11 @@ func TestHeaders_CallerMapNotMutated(t *testing.T) {
 	createTopic(t, db, "t", 1, nil)
 	headers := map[string]string{"app": "demo"}
 	want := maps.Clone(headers)
-	r, err := newProducer(t, db).Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(`{}`), Headers: headers})
+	_, err := newProducer(t, db).Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(`{}`), Headers: headers})
 	require.NoError(t, err)
 	assert.Equal(t, want, headers)
 
-	msg, err := query.NewMessageQuery(db).GetByID(bg, r.Offset)
+	msg, err := query.NewMessageQuery(db).GetByID(bg, lastID(t, db))
 	require.NoError(t, err)
 	assert.Equal(t, "demo", msg.Headers["app"])
 	assert.NotEmpty(t, msg.Headers["traceparent"], "追踪上下文仍应随消息发送")
@@ -475,7 +448,7 @@ func TestQuery_LagIsPerGroup(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	send(t, newProducer(t, db), "t", 10)
-	assignAll(t, db)
+	relayAll(t, db)
 	seqs := seqsOf(t, db, "t", 0)
 	progress, groups := consumerprogressrepo.New(db), consumergrouprepo.New(db)
 	for group, offset := range map[string]int64{"caught-up": seqs[9], "lagging": seqs[1]} {
@@ -568,12 +541,11 @@ func TestNotification_WakesIdleConsumerEveryTime(t *testing.T) {
 	t.Cleanup(func() { _ = rdb.Close() })
 	topic := fmt.Sprintf("regression-%d", time.Now().UnixNano()) // 避免与 Redis 中已有键冲突
 	createTopic(t, db, topic, 1, nil)
-	startCoordinator(t, db)
+	startCoordinatorRedis(t, db, rdb)
 	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: true, GroupID: "g", ClientID: "c"}, topic)
 	waitReady(t, c)
 	time.Sleep(time.Second) // 等待订阅生效
-	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: true})
-	require.NoError(t, err)
+	p := newProducer(t, db)
 
 	for i := range 2 {
 		type result struct {
@@ -609,20 +581,19 @@ func TestNotification_NoMissedWakeupNoSpin(t *testing.T) {
 	t.Cleanup(func() { _ = rdb.Close() })
 	topic := fmt.Sprintf("regression-spin-%d", time.Now().UnixNano())
 	createTopic(t, db, topic, 1, nil)
-	startCoordinator(t, db)
+	startCoordinatorRedis(t, db, rdb)
 	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, Redis: rdb, NotificationEnabled: true, GroupID: "g", ClientID: "c"}, topic)
 	waitReady(t, c)
 	time.Sleep(time.Second) // 等待订阅生效
 
-	p, err := dbmq.NewProducer(dbmq.ProducerConfig{DB: db, Redis: rdb, NotificationEnabled: true})
-	require.NoError(t, err)
+	p := newProducer(t, db)
 	for range 3 {
-		sent := send(t, p, topic, 1)[0]
+		sent := send(t, p, topic, 1)
 		start := time.Now()
 		ms, err := c.Poll(bg, 6*time.Second)
 		require.NoError(t, err)
 		require.Len(t, ms, 1)
-		assert.Equal(t, sent, ms[0].ID)
+		assert.Equal(t, sent, numbersOf(ms))
 		assert.Less(t, time.Since(start), 2*time.Second, "等待前已存在的消息未被及时投递")
 		require.NoError(t, c.CommitMessage(bg, ms[0]))
 	}
@@ -657,9 +628,7 @@ func TestPoll_DrainsBacklogWithoutNotification(t *testing.T) {
 		if start.IsZero() {
 			start = time.Now()
 		}
-		for _, m := range ms {
-			got = append(got, m.ID)
-		}
+		got = append(got, numbersOf(ms)...)
 		c.Acknowledge(ms...)
 		if err := c.CommitSync(bg); err != nil {
 			t.Errorf("CommitSync: %v", err)
@@ -673,16 +642,16 @@ func TestPoll_DrainsBacklogWithoutNotification(t *testing.T) {
 	assert.Less(t, end.Sub(start), timeout, "有积压时仍在等待 timeout")
 }
 
-// 等待前的检查不得使 Poll 空转：已投递未提交的消息、因此占满单次拉取上限的积压，以及没有 Coordinator 时一直未编号的消息。
+// 等待前的检查不得使 Poll 空转：已投递未提交的消息、因此占满单次拉取上限的积压，以及没有 Coordinator 时一直未转发的消息。
 func TestPoll_NoSpinWithoutNotification(t *testing.T) {
 	t.Parallel()
 	const timeout, minWait = 1000 * time.Millisecond, 900 * time.Millisecond
 
-	for name, tc := range map[string]struct{ sequenced, unsequenced, want int }{
-		"未提交":          {sequenced: 3, want: 3},
-		"未提交的消息占满拉取上限": {sequenced: 30, want: 10},
-		"未编号":          {unsequenced: 5, want: 0},
-		"未提交且其后的消息未编号": {sequenced: 3, unsequenced: 5, want: 3},
+	for name, tc := range map[string]struct{ relayed, pending, want int }{
+		"未提交":          {relayed: 3, want: 3},
+		"未提交的消息占满拉取上限": {relayed: 30, want: 10},
+		"未转发":          {pending: 5, want: 0},
+		"未提交且其后的消息未转发": {relayed: 3, pending: 5, want: 3},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -695,13 +664,13 @@ func TestPoll_NoSpinWithoutNotification(t *testing.T) {
 			coord.Stop()
 
 			p := newProducer(t, db)
-			send(t, p, "t", tc.sequenced)
-			assignAll(t, db)
+			send(t, p, "t", tc.relayed)
+			relayAll(t, db)
 			ms, err := c.Poll(bg, 0)
 			require.NoError(t, err)
 			require.Len(t, ms, tc.want)
 			delivered := time.Now() // 从上次投递算起，其间的发送也计入
-			send(t, p, "t", tc.unsequenced)
+			send(t, p, "t", tc.pending)
 
 			for i := range 3 {
 				ms, err := c.Poll(bg, timeout)
@@ -712,11 +681,11 @@ func TestPoll_NoSpinWithoutNotification(t *testing.T) {
 				assert.GreaterOrEqual(t, elapsed, minWait, "第 %d 次 Poll 空转", i+1)
 			}
 
-			// 恢复提交与编号后，应立即拉取后续消息
+			// 恢复提交与转发后，应立即拉取后续消息
 			c.Acknowledge(ms...)
 			require.NoError(t, c.CommitSync(bg))
-			assignAll(t, db)
-			if rest := tc.sequenced + tc.unsequenced - tc.want; rest > 0 {
+			relayAll(t, db)
+			if rest := tc.relayed + tc.pending - tc.want; rest > 0 {
 				start := time.Now()
 				ms, err := c.Poll(bg, 6*time.Second)
 				require.NoError(t, err)
@@ -744,7 +713,7 @@ func TestPoll_OverdueTail(t *testing.T) {
 			_, err := p.Send(bg, dbmq.ProducerMessage{Topic: topic, Value: body})
 			require.NoError(t, err)
 		}
-		waitNumbered(t, db)
+		waitRelayed(t, db)
 		ms, err := c.Poll(bg, timeout)
 		require.NoError(t, err)
 		require.Len(t, ms, 7)

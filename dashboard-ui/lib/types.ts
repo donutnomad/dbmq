@@ -273,8 +273,6 @@ export interface ResendMessagesRequest {
 export interface ResendResult {
   originalMessageId: number;
   success: boolean;
-  newMessageId?: number;
-  newOffset?: number;
   error?: string;
 }
 
