@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/interfaces"
+	"github.com/donutnomad/dbmq/internal/repo/inboxrepo"
 	"github.com/donutnomad/dbmq/internal/repo/messagerepo"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
 	"gorm.io/gorm"
@@ -26,6 +27,7 @@ type ClusterQuery interface {
 type clusterQueryMySQL struct {
 	db       interfaces.DB
 	messages cached[int64] // 消息总数
+	pending  cached[int64] // 待转发的消息数
 }
 
 const topicSummaryStatsSelectSQL = "COUNT(*) AS topic_count, COALESCE(SUM(partition_count), 0) AS partition_count"
@@ -102,6 +104,14 @@ func (q *clusterQueryMySQL) GetClusterMetrics(ctx context.Context) (*ClusterMetr
 		return nil, err
 	}
 
+	pending, err := q.pending.get(ctx, 50, time.Minute, func() (n int64, err error) {
+		err = q.db.WithContext(ctx).Model(&inboxrepo.InboxPO{}).Where("`pending` = 1").Count(&n).Error
+		return n, err
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	groups, err := q.GetConsumerGroupCount(ctx)
 	if err != nil {
 		return nil, err
@@ -117,5 +127,6 @@ func (q *clusterQueryMySQL) GetClusterMetrics(ctx context.Context) (*ClusterMetr
 		MessageCount:   messages,
 		SizeBytes:      table.TotalBytes,
 		ConsumerGroups: groups,
+		Pending:        pending,
 	}, nil
 }

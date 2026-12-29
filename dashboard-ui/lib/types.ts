@@ -194,6 +194,7 @@ export interface ClusterMetricsDetail {
   consumerGroupCount: number;
   totalMessages: number;
   totalSizeBytes: number;
+  pendingMessages: number;
 }
 
 export interface BrokerInfo {

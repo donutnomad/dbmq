@@ -230,4 +230,5 @@ type ClusterMetrics struct {
 	MessageCount   int64 `json:"messageCount"`
 	SizeBytes      int64 `json:"sizeBytes"` // 消息表的数据与索引大小
 	ConsumerGroups int   `json:"consumerGroups"`
+	Pending        int64 `json:"pending"` // 收件箱中待转发的消息数，持续增长说明没有协调器在运行
 }

@@ -375,10 +375,12 @@ func TestAPI_LagWithoutProgress(t *testing.T) {
 		assert.EqualValues(t, -1, detail.PartitionLags[0].CurrentOffset, group)
 	}
 
+	send(t, p, "t", 2) // 尚未转发
 	var cluster dbmqapi.ClusterMetricsResp
 	require.Equal(t, http.StatusOK, call("GET", "/clusters/dbmq-cluster/metrics", "", &cluster))
 	assert.Equal(t, 2, cluster.ConsumerGroupCount)
 	assert.EqualValues(t, 20, cluster.TotalMessages)
+	assert.EqualValues(t, 2, cluster.PendingMessages)
 	assert.Positive(t, cluster.TotalSizeBytes)
 }
 

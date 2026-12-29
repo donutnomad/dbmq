@@ -206,7 +206,7 @@ export default function ClustersPage() {
 
       <main className="page-shell py-4">
         {/* 集群概览统计 */}
-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 mb-4">
+        <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-3 mb-4">
           <StatCard
             title="集群数"
             value={clusters.length}
@@ -236,6 +236,12 @@ export default function ClustersPage() {
             value={formatNumber(clusterMetrics?.totalMessages || dbmqStats?.cluster?.totalMessages || 0)}
             icon={<MessageSquare className="h-5 w-5 text-rose-500" />}
             className="bg-rose-50 border-none"
+          />
+          <StatCard
+            title="待转发消息"
+            value={formatNumber(clusterMetrics?.pendingMessages || 0)}
+            icon={<Activity className="h-5 w-5 text-teal-500" />}
+            className="bg-teal-50 border-none"
           />
           <StatCard
             title="系统运行时间"

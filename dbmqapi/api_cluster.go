@@ -54,6 +54,7 @@ func (a *clusterAPI) GetMetrics(ctx context.Context, clusterId string) (ClusterM
 		ConsumerGroupCount: metrics.ConsumerGroups,
 		TotalMessages:      metrics.MessageCount,
 		TotalSizeBytes:     metrics.SizeBytes,
+		PendingMessages:    metrics.Pending,
 	}, nil
 }
 

@@ -62,6 +62,7 @@ type ClusterMetricsResp struct {
 	ConsumerGroupCount int   `json:"consumerGroupCount"`
 	TotalMessages      int64 `json:"totalMessages"`
 	TotalSizeBytes     int64 `json:"totalSizeBytes"`
+	PendingMessages    int64 `json:"pendingMessages"` // 收件箱中待转发的消息数
 }
 
 // BrokerResp Broker 信息响应
