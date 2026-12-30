@@ -196,10 +196,10 @@ func TestServer_FetchFromLaggingServer(t *testing.T) {
 	lagging, updated := messagerepo.NewRecent(interfaces.Plain(db)), messagerepo.NewRecent(interfaces.Plain(db))
 	laggingCtx, stop := context.WithCancel(ctx)
 	go lagging.Run(laggingCtx)
-	go updated.Run(ctx)
 	p := newProducer(t, db)
 	send(t, p, "t", 1)
 	relayAll(t, db)
+	go updated.Run(ctx) // 从第一条消息之后开始，否则下面可能只等到第一条的通知
 	after, _, _, err := updated.Wait(ctx, messagerepo.Cursor{}, partition)
 	require.NoError(t, err)
 	fetch := func(known messagerepo.Cursor, afterSeq int64) []*message.Message {
