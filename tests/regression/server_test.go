@@ -3,25 +3,16 @@
 package regression
 
 import (
+	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
 	"fmt"
 	"io"
-	"math/big"
 	mathrand "math/rand/v2"
 	"net"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"slices"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -38,15 +29,11 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/resolver"
-	"google.golang.org/grpc/resolver/manual"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
-// startServer 启动 dbmqserver，返回其地址与停止它的函数
+// startServer 启动 dbmqserver，经由 HTTP 提供服务，返回其地址与停止它的函数
 func startServer(t *testing.T, cfg dbmqserver.Config) (addr string, stop func()) {
 	t.Helper()
 	cfg.Coordinator.HeartbeatTimeout, cfg.Coordinator.RebalanceInterval = 5*time.Second, time.Second
@@ -54,30 +41,60 @@ func startServer(t *testing.T, cfg dbmqserver.Config) (addr string, stop func())
 	require.NoError(t, err)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
+	web := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		request, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write(server.Handle(r.Context(), request))
+	})}
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- server.Serve(ctx, listener) }()
+	done := make(chan struct{})
+	go func() { defer close(done); server.Run(ctx) }()
+	go func() { _ = web.Serve(listener) }()
 	stop = sync.OnceFunc(func() {
 		cancel()
-		assert.NoError(t, <-done)
+		timeout, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		assert.NoError(t, web.Shutdown(timeout), "停止时，等待通知的请求应立即返回")
+		<-done
 	})
 	t.Cleanup(stop)
 	return listener.Addr().String(), stop
 }
 
-func newClient(t *testing.T, cfg dbmqclient.Config) *dbmqclient.Client {
-	t.Helper()
-	client, err := dbmqclient.New(cfg)
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, client.Close()) })
-	return client
+// overHTTP 每个请求随机使用其中一个 server，失败时换另一个，与经由负载均衡访问相同
+func overHTTP(t *testing.T, addrs ...string) dbmqclient.Transport {
+	client := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 100}}
+	t.Cleanup(client.CloseIdleConnections)
+	post := func(ctx context.Context, addr string, request []byte) ([]byte, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr, bytes.NewReader(request))
+		if err != nil {
+			return nil, err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		return io.ReadAll(resp.Body)
+	}
+	return func(ctx context.Context, request []byte) (response []byte, err error) {
+		for _, i := range mathrand.Perm(len(addrs)) {
+			if response, err = post(ctx, addrs[i], request); err == nil {
+				break
+			}
+		}
+		return response, err
+	}
 }
 
 // startRemote 启动经由 server 消费的消费者
-func startRemote(t *testing.T, client *dbmqclient.Client, cfg dbmq.ConsumerConfig, topics ...string) *dbmq.Consumer {
+func startRemote(t *testing.T, transport dbmqclient.Transport, cfg dbmq.ConsumerConfig, topics ...string) *dbmq.Consumer {
 	t.Helper()
 	cfg.HeartbeatInterval = 500 * time.Millisecond
-	c, err := client.NewConsumer(cfg)
+	c, err := dbmqclient.NewConsumer(transport, cfg)
 	require.NoError(t, err)
 	t.Cleanup(c.Close)
 	c.SubscribeTopics(topics...)
@@ -130,7 +147,7 @@ func TestServer_ReadsEachMessageOnce(t *testing.T) {
 		}
 	}}})
 	addr, _ := startServer(t, dbmqserver.Config{DB: hooked})
-	client := newClient(t, dbmqclient.Config{Addrs: []string{addr}})
+	client := overHTTP(t, addr)
 
 	const groups = 20
 	var consumers []*dbmq.Consumer
@@ -168,14 +185,59 @@ func TestServer_ReadsEachMessageOnce(t *testing.T) {
 	}
 }
 
-// 停止其中一个 server 时，消费者自动改用其他的，不丢失消息。
+// 从一个 server 收到通知后，向尚未读取到新消息的另一个拉取时也能得到。
+func TestServer_FetchFromLaggingServer(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	partition := []types.PartitionInfo{{Topic: "t"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lagging, updated := messagerepo.NewRecent(interfaces.Plain(db)), messagerepo.NewRecent(interfaces.Plain(db))
+	laggingCtx, stop := context.WithCancel(ctx)
+	go lagging.Run(laggingCtx)
+	go updated.Run(ctx)
+	p := newProducer(t, db)
+	send(t, p, "t", 1)
+	relayAll(t, db)
+	after, _, _, err := updated.Wait(ctx, messagerepo.Cursor{}, partition)
+	require.NoError(t, err)
+	fetch := func(known messagerepo.Cursor, afterSeq int64) []*message.Message {
+		messages, _, err := lagging.FetchBatch(ctx, after.ServerID, known, []message.FetchRequest{{Topic: "t", AfterSeq: afterSeq, Limit: 10}})
+		require.NoError(t, err)
+		return messages
+	}
+	_, _, _, err = lagging.Wait(ctx, messagerepo.Cursor{}, partition)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return len(fetch(messagerepo.Cursor{}, 0)) == 1 }, 5*time.Second, 20*time.Millisecond)
+	last := seqsOf(t, db, "t", 0)[0]
+	require.Empty(t, fetch(messagerepo.Cursor{}, last))
+
+	stop() // 此后不再读取新消息
+	send(t, p, "t", 1)
+	relayAll(t, db)
+	next, changed, _, err := updated.Wait(ctx, after, partition)
+	require.NoError(t, err)
+	require.Equal(t, partition, changed)
+	require.Len(t, fetch(next, last), 1)
+
+	// 数据库丢失了已通知过的批次时，不能一直等待
+	timeout, cancelWait := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancelWait()
+	got, _, all, err := updated.Wait(timeout, messagerepo.Cursor{ServerID: next.ServerID, ID: next.ID + 100}, partition)
+	require.NoError(t, err)
+	require.True(t, all)
+	require.Equal(t, next, got)
+}
+
+// 停止其中一个或全部 server 后恢复，不丢失消息。
 func TestServer_SwitchesToAnother(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	createTopic(t, db, "t", 2, nil)
 	first, stopFirst := startServer(t, dbmqserver.Config{DB: db})
 	second, stopSecond := startServer(t, dbmqserver.Config{DB: db})
-	client := newClient(t, dbmqclient.Config{Addrs: []string{first, second}})
+	client := overHTTP(t, first, second)
 	c := startRemote(t, client, dbmq.ConsumerConfig{GroupID: "g"}, "t")
 	received := collect(t, c)
 	waitReady(t, c)
@@ -197,13 +259,14 @@ func TestServer_SwitchesToAnother(t *testing.T) {
 	require.Eventually(t, func() bool { return len(received.missing(sent)) == 0 }, 30*time.Second, 50*time.Millisecond)
 }
 
-// 通知与拉取须经由同一个 server：各 server 读到新消息的时刻略有先后，否则可能收到通知却拉取不到，要等到下一次空闲检查。
-func TestServer_NotifiedByTheSameServer(t *testing.T) {
+// 各请求由不同的 server 处理时，新消息仍能及时收到：各 server 读到新消息的时刻略有先后，
+// 从其中一个收到通知后，另一个可能尚未读取到。
+func TestServer_AnyServer(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	addrs := lo.Times(3, func(int) string { addr, _ := startServer(t, dbmqserver.Config{DB: db}); return addr })
-	client := newClient(t, dbmqclient.Config{Addrs: addrs})
+	client := overHTTP(t, addrs...)
 	c := startRemote(t, client, dbmq.ConsumerConfig{GroupID: "g"}, "t")
 	received := collect(t, c)
 	waitReady(t, c)
@@ -231,7 +294,7 @@ func TestServer_Hangs(t *testing.T) {
 	proxy, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	freeze := forward(t, proxy, first)
-	client := newClient(t, dbmqclient.Config{Addrs: []string{proxy.Addr().String(), second}})
+	client := overHTTP(t, proxy.Addr().String(), second)
 	c := startRemote(t, client, dbmq.ConsumerConfig{GroupID: "g"}, "t")
 	received := collect(t, c)
 	waitReady(t, c)
@@ -251,46 +314,6 @@ func TestServer_Hangs(t *testing.T) {
 		require.Eventually(t, func() bool { return len(received.missing(sent)) == 0 }, 40*time.Second, 20*time.Millisecond)
 		t.Logf("延迟 %.2f 秒", time.Since(start).Seconds())
 	}
-}
-
-// 使用方自己建立连接、由注册中心提供地址时，地址变化后通知与拉取都改用新的 server，即使原来的仍在运行。
-func TestServer_ExistingConn(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 2, nil)
-	first, _ := startServer(t, dbmqserver.Config{DB: db, Token: "secret"})
-	second, _ := startServer(t, dbmqserver.Config{DB: db, Token: "secret"})
-	proxy, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	freeze := forward(t, proxy, first)
-
-	registry := manual.NewBuilderWithScheme("registry")
-	registry.InitialState(resolver.State{Addresses: []resolver.Address{{Addr: proxy.Addr().String()}}})
-	conn, err := grpc.NewClient("registry:///dbmq", append(dbmqclient.DialOptions(),
-		grpc.WithResolvers(registry), grpc.WithTransportCredentials(insecure.NewCredentials()))...)
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, conn.Close(), "Client.Close 不应关闭使用方的连接") })
-	c := startRemote(t, newClient(t, dbmqclient.Config{Conn: conn, Token: "secret"}), dbmq.ConsumerConfig{GroupID: "g"}, "t")
-	received := collect(t, c)
-	waitReady(t, c)
-	p := newProducer(t, db)
-	sent := send(t, p, "t", 10)
-	require.Eventually(t, func() bool { return len(received.missing(sent)) == 0 }, 20*time.Second, 50*time.Millisecond)
-
-	registry.UpdateState(resolver.State{Addresses: []resolver.Address{{Addr: second}}})
-	time.Sleep(2 * time.Second)
-	freeze() // 若仍在接收原来的 server 的通知，此后要等到空闲检查才发现新消息
-	slow := 0
-	for range 5 {
-		start := time.Now()
-		sent = append(sent, send(t, p, "t", 1)...)
-		require.Eventually(t, func() bool { return len(received.missing(sent)) == 0 }, 20*time.Second, 10*time.Millisecond)
-		if took := time.Since(start); took > 1500*time.Millisecond {
-			slow++
-			t.Logf("延迟 %s", took)
-		}
-	}
-	assert.LessOrEqual(t, slow, 1, "没有改为接收新 server 的通知") // 数据库偶尔停顿
 }
 
 // 从任意位置拉取时，经由内存得到的消息与直接查询数据库的相同。
@@ -328,7 +351,7 @@ func TestServer_RecentMatchesDatabase(t *testing.T) {
 		for _, partition := range partitions {
 			requests = append(requests, message.FetchRequest{Topic: partition.Topic, Partition: partition.Partition, AfterSeq: from(seqsOf(t, db, partition.Topic, partition.Partition)), Limit: 1 + mathrand.IntN(100)})
 		}
-		got, unread, err := recent.FetchBatch(ctx, server, requests)
+		got, unread, err := recent.FetchBatch(ctx, server, messagerepo.Cursor{}, requests)
 		require.NoError(t, err)
 		want, wantUnread, err := direct.FetchBatch(ctx, server, requests)
 		require.NoError(t, err)
@@ -367,7 +390,7 @@ func TestServer_RecentMatchesDatabase(t *testing.T) {
 		require.Zero(t, check(anywhere)+check(newest), "转发完成后应与数据库完全一致")
 	}
 
-	_, _, err := recent.FetchBatch(ctx, "another-server", []message.FetchRequest{{Topic: "Order", Limit: 1}})
+	_, _, err := recent.FetchBatch(ctx, "another-server", messagerepo.Cursor{}, []message.FetchRequest{{Topic: "Order", Limit: 1}})
 	require.ErrorIs(t, err, message.ErrServerChanged)
 }
 
@@ -377,7 +400,7 @@ func TestServer_LastBatchesLost(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	addr, _ := startServer(t, dbmqserver.Config{DB: db})
-	client := newClient(t, dbmqclient.Config{Addrs: []string{addr}})
+	client := overHTTP(t, addr)
 	c := startRemote(t, client, dbmq.ConsumerConfig{GroupID: "g"}, "t")
 	received := collect(t, c)
 	waitReady(t, c)
@@ -402,10 +425,9 @@ func TestServer_SlowDatabaseNetwork(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); recent.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
-	watcher := recent.Watch([]types.PartitionInfo{{Topic: "last"}})
-	defer watcher.Close()
-	<-watcher.C() // 已开始读取
-	watcher.Take()
+	next, _, all, err := recent.Wait(ctx, messagerepo.Cursor{}, nil) // 已开始读取
+	require.NoError(t, err)
+	require.True(t, all)
 
 	p := newProducer(t, db)
 	for range 10 {
@@ -417,11 +439,12 @@ func TestServer_SlowDatabaseNetwork(t *testing.T) {
 	createTopic(t, db, "last", 1, nil)
 	send(t, p, "last", 1)
 	relayAll(t, db)
-	select {
-	case <-watcher.C():
-	case <-time.After(30 * time.Second): // 10MB 约需 10 秒
-		t.Fatal("一直没有读到最后的消息")
-	}
+	waitCtx, cancelWait := context.WithTimeout(ctx, 30*time.Second) // 10MB 约需 10 秒
+	defer cancelWait()
+	last := types.PartitionInfo{Topic: "last"}
+	_, changed, _, err := recent.Wait(waitCtx, next, []types.PartitionInfo{last})
+	require.NoError(t, err)
+	require.Equal(t, []types.PartitionInfo{last}, changed, "一直没有读到最后的消息")
 }
 
 // throttle 转发到 addr，各连接合计每秒最多返回 rate 字节
@@ -463,13 +486,13 @@ func throttle(t *testing.T, addr string, rate int) string {
 	return proxy.Addr().String()
 }
 
-// 大于 gRPC 默认上限（4MB）与内存中单次读取上限的消息也能消费，不影响其他消息。
+// 大于内存中单次读取上限的消息也能消费，不影响其他消息。
 func TestServer_LargeMessages(t *testing.T) {
 	t.Parallel()
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	addr, _ := startServer(t, dbmqserver.Config{DB: db})
-	client := newClient(t, dbmqclient.Config{Addrs: []string{addr}})
+	client := overHTTP(t, addr)
 	c := startRemote(t, client, dbmq.ConsumerConfig{GroupID: "g", PollFetchTimeout: 30 * time.Second}, "t")
 	received := collect(t, c)
 	waitReady(t, c)
@@ -516,63 +539,4 @@ func TestServer_CommitGroups(t *testing.T) {
 	repo.CommitGroups(ctx, "another-server", []*consumerprogress.GroupCommit{other})
 	assert.ErrorIs(t, other.Err, consumerprogress.ErrLost)
 	assert.Equal(t, int64(20), committed(t, db, "ok", "t", 0))
-}
-
-// 独立运行的程序：创建表、收发消息，收到 SIGTERM 后正常退出。
-func TestServerCmd(t *testing.T) {
-	t.Parallel()
-	db := newEmptyDB(t)
-	bin := filepath.Join(t.TempDir(), "dbmq-server")
-	built, err := exec.Command("go", "build", "-o", bin, "../../cmd/dbmq-server").CombinedOutput()
-	require.NoError(t, err, string(built))
-	cfg, err := mysqldriver.ParseDSN(os.Getenv(envMySQLDSN))
-	require.NoError(t, err)
-	require.NoError(t, db.Raw("SELECT DATABASE()").Scan(&cfg.DBName).Error)
-	reserved, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := reserved.Addr().String()
-	require.NoError(t, reserved.Close())
-
-	cmd, out := exec.Command(bin, "-init", "-listen", addr, "-conns", "8"), new(output)
-	cmd.Env = append(os.Environ(), "DBMQ_MYSQL_DSN="+cfg.FormatDSN(), "DBMQ_TOKEN=secret")
-	cmd.Stdout, cmd.Stderr = out, out
-	require.NoError(t, cmd.Start())
-	t.Cleanup(func() { _ = cmd.Process.Kill() })
-	require.Eventually(t, func() bool { return strings.Contains(out.String(), "开始服务") }, 20*time.Second, 50*time.Millisecond)
-	createTopic(t, db, "t", 1, nil)
-	c := startRemote(t, newClient(t, dbmqclient.Config{Addrs: []string{addr}, Token: "secret"}), dbmq.ConsumerConfig{GroupID: "g"}, "t")
-	received := collect(t, c)
-	waitReady(t, c)
-	sent := send(t, newProducer(t, db), "t", 3)
-	require.Eventually(t, func() bool { return len(received.missing(sent)) == 0 }, 20*time.Second, 50*time.Millisecond)
-	require.NoError(t, cmd.Process.Signal(syscall.SIGTERM))
-	require.NoError(t, cmd.Wait(), out.String())
-}
-
-// 令牌不符的不能使用；TLS 可以正常收发。
-func TestServer_TokenAndTLS(t *testing.T) {
-	t.Parallel()
-	db := newDB(t)
-	createTopic(t, db, "t", 1, nil)
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	require.NoError(t, err)
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour), IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, IsCA: true, BasicConstraintsValid: true}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	require.NoError(t, err)
-	cert, err := x509.ParseCertificate(der)
-	require.NoError(t, err)
-	roots := x509.NewCertPool()
-	roots.AddCert(cert)
-
-	addr, _ := startServer(t, dbmqserver.Config{DB: db, Token: "secret", TLS: &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}})
-	good := startRemote(t, newClient(t, dbmqclient.Config{Addrs: []string{addr}, Token: "secret", TLS: &tls.Config{RootCAs: roots}}), dbmq.ConsumerConfig{GroupID: "good"}, "t")
-	bad := startRemote(t, newClient(t, dbmqclient.Config{Addrs: []string{addr}, Token: "wrong", TLS: &tls.Config{RootCAs: roots}}), dbmq.ConsumerConfig{GroupID: "bad"}, "t")
-	received := collect(t, good)
-	waitReady(t, good)
-	sent := send(t, newProducer(t, db), "t", 3)
-	require.Eventually(t, func() bool { return len(received.missing(sent)) == 0 }, 20*time.Second, 50*time.Millisecond)
-	assert.False(t, bad.IsReady())
-	var groups []string
-	require.NoError(t, db.Raw("SELECT DISTINCT group_id FROM mq_consumer_heartbeats").Scan(&groups).Error)
-	assert.Equal(t, []string{"good"}, slices.Compact(groups))
 }

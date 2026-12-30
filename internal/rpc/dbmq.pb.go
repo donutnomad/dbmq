@@ -4,8 +4,9 @@
 // 	protoc        v7.36.2
 // source: dbmq.proto
 
-// dbmqserver 与 dbmqclient 之间的协议。所有调用都可以安全地重试。
-// 与消费者直接连接数据库时的仓储接口一一对应，语义见 internal/domain 中各 Repo 的说明
+// dbmqclient 与 dbmqserver 之间的协议，由使用方的 gRPC、HTTP 等接口传输。
+// 所有请求都可以安全地重试，也可以由任意一个 server 处理。
+// 与消费者直接连接数据库时的仓储接口对应，语义见 internal/domain 中各 Repo 的说明
 
 package rpc
 
@@ -24,6 +25,260 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type Response_Status int32
+
+const (
+	Response_UNSPECIFIED Response_Status = 0 // 不是 server 的响应，如空的内容
+	Response_OK          Response_Status = 1
+	Response_FAILED      Response_Status = 2
+	Response_LOST        Response_Status = 3 // 数据库实例已变化或进度已回退，消费者须重新读取进度
+)
+
+// Enum value maps for Response_Status.
+var (
+	Response_Status_name = map[int32]string{
+		0: "UNSPECIFIED",
+		1: "OK",
+		2: "FAILED",
+		3: "LOST",
+	}
+	Response_Status_value = map[string]int32{
+		"UNSPECIFIED": 0,
+		"OK":          1,
+		"FAILED":      2,
+		"LOST":        3,
+	}
+)
+
+func (x Response_Status) Enum() *Response_Status {
+	p := new(Response_Status)
+	*p = x
+	return p
+}
+
+func (x Response_Status) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (Response_Status) Descriptor() protoreflect.EnumDescriptor {
+	return file_dbmq_proto_enumTypes[0].Descriptor()
+}
+
+func (Response_Status) Type() protoreflect.EnumType {
+	return &file_dbmq_proto_enumTypes[0]
+}
+
+func (x Response_Status) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use Response_Status.Descriptor instead.
+func (Response_Status) EnumDescriptor() ([]byte, []int) {
+	return file_dbmq_proto_rawDescGZIP(), []int{1, 0}
+}
+
+// 只设置其中一个
+type Request struct {
+	state         protoimpl.MessageState   `protogen:"open.v1"`
+	Heartbeat     *HeartbeatRequest        `protobuf:"bytes,1,opt,name=heartbeat,proto3" json:"heartbeat,omitempty"`
+	Leave         *LeaveRequest            `protobuf:"bytes,2,opt,name=leave,proto3" json:"leave,omitempty"`
+	Progress      *GetProgressRequest      `protobuf:"bytes,3,opt,name=progress,proto3" json:"progress,omitempty"`
+	Register      *RegisterProgressRequest `protobuf:"bytes,4,opt,name=register,proto3" json:"register,omitempty"` // 登记尚无进度的分区的起始位置
+	Commit        *CommitRequest           `protobuf:"bytes,5,opt,name=commit,proto3" json:"commit,omitempty"`
+	Latest        *GetLatestSeqsRequest    `protobuf:"bytes,6,opt,name=latest,proto3" json:"latest,omitempty"`
+	Fetch         *FetchRequest            `protobuf:"bytes,7,opt,name=fetch,proto3" json:"fetch,omitempty"`
+	Wait          *WaitRequest             `protobuf:"bytes,8,opt,name=wait,proto3" json:"wait,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Request) Reset() {
+	*x = Request{}
+	mi := &file_dbmq_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Request) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Request) ProtoMessage() {}
+
+func (x *Request) ProtoReflect() protoreflect.Message {
+	mi := &file_dbmq_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Request.ProtoReflect.Descriptor instead.
+func (*Request) Descriptor() ([]byte, []int) {
+	return file_dbmq_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *Request) GetHeartbeat() *HeartbeatRequest {
+	if x != nil {
+		return x.Heartbeat
+	}
+	return nil
+}
+
+func (x *Request) GetLeave() *LeaveRequest {
+	if x != nil {
+		return x.Leave
+	}
+	return nil
+}
+
+func (x *Request) GetProgress() *GetProgressRequest {
+	if x != nil {
+		return x.Progress
+	}
+	return nil
+}
+
+func (x *Request) GetRegister() *RegisterProgressRequest {
+	if x != nil {
+		return x.Register
+	}
+	return nil
+}
+
+func (x *Request) GetCommit() *CommitRequest {
+	if x != nil {
+		return x.Commit
+	}
+	return nil
+}
+
+func (x *Request) GetLatest() *GetLatestSeqsRequest {
+	if x != nil {
+		return x.Latest
+	}
+	return nil
+}
+
+func (x *Request) GetFetch() *FetchRequest {
+	if x != nil {
+		return x.Fetch
+	}
+	return nil
+}
+
+func (x *Request) GetWait() *WaitRequest {
+	if x != nil {
+		return x.Wait
+	}
+	return nil
+}
+
+// 只设置与请求对应的一个；没有内容的不设置
+type Response struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Status        Response_Status        `protobuf:"varint,1,opt,name=status,proto3,enum=dbmq.v1.Response_Status" json:"status,omitempty"`
+	Error         string                 `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
+	Heartbeat     *HeartbeatResponse     `protobuf:"bytes,3,opt,name=heartbeat,proto3" json:"heartbeat,omitempty"`
+	Progress      *GetProgressResponse   `protobuf:"bytes,4,opt,name=progress,proto3" json:"progress,omitempty"`
+	Commit        *CommitResponse        `protobuf:"bytes,5,opt,name=commit,proto3" json:"commit,omitempty"`
+	Latest        *GetLatestSeqsResponse `protobuf:"bytes,6,opt,name=latest,proto3" json:"latest,omitempty"`
+	Fetch         *FetchResponse         `protobuf:"bytes,7,opt,name=fetch,proto3" json:"fetch,omitempty"`
+	Wait          *WaitResponse          `protobuf:"bytes,8,opt,name=wait,proto3" json:"wait,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Response) Reset() {
+	*x = Response{}
+	mi := &file_dbmq_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Response) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Response) ProtoMessage() {}
+
+func (x *Response) ProtoReflect() protoreflect.Message {
+	mi := &file_dbmq_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Response.ProtoReflect.Descriptor instead.
+func (*Response) Descriptor() ([]byte, []int) {
+	return file_dbmq_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *Response) GetStatus() Response_Status {
+	if x != nil {
+		return x.Status
+	}
+	return Response_UNSPECIFIED
+}
+
+func (x *Response) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+func (x *Response) GetHeartbeat() *HeartbeatResponse {
+	if x != nil {
+		return x.Heartbeat
+	}
+	return nil
+}
+
+func (x *Response) GetProgress() *GetProgressResponse {
+	if x != nil {
+		return x.Progress
+	}
+	return nil
+}
+
+func (x *Response) GetCommit() *CommitResponse {
+	if x != nil {
+		return x.Commit
+	}
+	return nil
+}
+
+func (x *Response) GetLatest() *GetLatestSeqsResponse {
+	if x != nil {
+		return x.Latest
+	}
+	return nil
+}
+
+func (x *Response) GetFetch() *FetchResponse {
+	if x != nil {
+		return x.Fetch
+	}
+	return nil
+}
+
+func (x *Response) GetWait() *WaitResponse {
+	if x != nil {
+		return x.Wait
+	}
+	return nil
+}
+
 type Partition struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Topic         string                 `protobuf:"bytes,1,opt,name=topic,proto3" json:"topic,omitempty"`
@@ -34,7 +289,7 @@ type Partition struct {
 
 func (x *Partition) Reset() {
 	*x = Partition{}
-	mi := &file_dbmq_proto_msgTypes[0]
+	mi := &file_dbmq_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -46,7 +301,7 @@ func (x *Partition) String() string {
 func (*Partition) ProtoMessage() {}
 
 func (x *Partition) ProtoReflect() protoreflect.Message {
-	mi := &file_dbmq_proto_msgTypes[0]
+	mi := &file_dbmq_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -59,7 +314,7 @@ func (x *Partition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Partition.ProtoReflect.Descriptor instead.
 func (*Partition) Descriptor() ([]byte, []int) {
-	return file_dbmq_proto_rawDescGZIP(), []int{0}
+	return file_dbmq_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *Partition) GetTopic() string {
@@ -88,7 +343,7 @@ type HeartbeatRequest struct {
 
 func (x *HeartbeatRequest) Reset() {
 	*x = HeartbeatRequest{}
-	mi := &file_dbmq_proto_msgTypes[1]
+	mi := &file_dbmq_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -100,7 +355,7 @@ func (x *HeartbeatRequest) String() string {
 func (*HeartbeatRequest) ProtoMessage() {}
 
 func (x *HeartbeatRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_dbmq_proto_msgTypes[1]
+	mi := &file_dbmq_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -113,7 +368,7 @@ func (x *HeartbeatRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatRequest.ProtoReflect.Descriptor instead.
 func (*HeartbeatRequest) Descriptor() ([]byte, []int) {
-	return file_dbmq_proto_rawDescGZIP(), []int{1}
+	return file_dbmq_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *HeartbeatRequest) GetGroupId() string {
@@ -156,7 +411,7 @@ type HeartbeatResponse struct {
 
 func (x *HeartbeatResponse) Reset() {
 	*x = HeartbeatResponse{}
-	mi := &file_dbmq_proto_msgTypes[2]
+	mi := &file_dbmq_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -168,7 +423,7 @@ func (x *HeartbeatResponse) String() string {
 func (*HeartbeatResponse) ProtoMessage() {}
 
 func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_dbmq_proto_msgTypes[2]
+	mi := &file_dbmq_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -181,7 +436,7 @@ func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatResponse.ProtoReflect.Descriptor instead.
 func (*HeartbeatResponse) Descriptor() ([]byte, []int) {
-	return file_dbmq_proto_rawDescGZIP(), []int{2}
+	return file_dbmq_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *HeartbeatResponse) GetFound() bool {
@@ -222,7 +477,7 @@ type LeaveRequest struct {
 
 func (x *LeaveRequest) Reset() {
 	*x = LeaveRequest{}
-	mi := &file_dbmq_proto_msgTypes[3]
+	mi := &file_dbmq_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -234,7 +489,7 @@ func (x *LeaveRequest) String() string {
 func (*LeaveRequest) ProtoMessage() {}
 
 func (x *LeaveRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_dbmq_proto_msgTypes[3]
+	mi := &file_dbmq_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -247,7 +502,7 @@ func (x *LeaveRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LeaveRequest.ProtoReflect.Descriptor instead.
 func (*LeaveRequest) Descriptor() ([]byte, []int) {
-	return file_dbmq_proto_rawDescGZIP(), []int{3}
+	return file_dbmq_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *LeaveRequest) GetGroupId() string {
@@ -264,42 +519,6 @@ func (x *LeaveRequest) GetConsumerId() string {
 	return ""
 }
 
-type LeaveResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *LeaveResponse) Reset() {
-	*x = LeaveResponse{}
-	mi := &file_dbmq_proto_msgTypes[4]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *LeaveResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*LeaveResponse) ProtoMessage() {}
-
-func (x *LeaveResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_dbmq_proto_msgTypes[4]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use LeaveResponse.ProtoReflect.Descriptor instead.
-func (*LeaveResponse) Descriptor() ([]byte, []int) {
-	return file_dbmq_proto_rawDescGZIP(), []int{4}
-}
-
 type GetProgressRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	GroupId       string                 `protobuf:"bytes,1,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
@@ -310,7 +529,7 @@ type GetProgressRequest struct {
 
 func (x *GetProgressRequest) Reset() {
 	*x = GetProgressRequest{}
-	mi := &file_dbmq_proto_msgTypes[5]
+	mi := &file_dbmq_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -322,7 +541,7 @@ func (x *GetProgressRequest) String() string {
 func (*GetProgressRequest) ProtoMessage() {}
 
 func (x *GetProgressRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_dbmq_proto_msgTypes[5]
+	mi := &file_dbmq_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -335,7 +554,7 @@ func (x *GetProgressRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetProgressRequest.ProtoReflect.Descriptor instead.
 func (*GetProgressRequest) Descriptor() ([]byte, []int) {
-	return file_dbmq_proto_rawDescGZIP(), []int{5}
+	return file_dbmq_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *GetProgressRequest) GetGroupId() string {
@@ -363,7 +582,7 @@ type Progress struct {
 
 func (x *Progress) Reset() {
 	*x = Progress{}
-	mi := &file_dbmq_proto_msgTypes[6]
+	mi := &file_dbmq_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -375,7 +594,7 @@ func (x *Progress) String() string {
 func (*Progress) ProtoMessage() {}
 
 func (x *Progress) ProtoReflect() protoreflect.Message {
-	mi := &file_dbmq_proto_msgTypes[6]
+	mi := &file_dbmq_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -388,7 +607,7 @@ func (x *Progress) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Progress.ProtoReflect.Descriptor instead.
 func (*Progress) Descriptor() ([]byte, []int) {
-	return file_dbmq_proto_rawDescGZIP(), []int{6}
+	return file_dbmq_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *Progress) GetPartition() *Partition {
@@ -422,7 +641,7 @@ type GetProgressResponse struct {
 
 func (x *GetProgressResponse) Reset() {
 	*x = GetProgressResponse{}
-	mi := &file_dbmq_proto_msgTypes[7]
+	mi := &file_dbmq_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -434,7 +653,7 @@ func (x *GetProgressResponse) String() string {
 func (*GetProgressResponse) ProtoMessage() {}
 
 func (x *GetProgressResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_dbmq_proto_msgTypes[7]
+	mi := &file_dbmq_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -447,7 +666,7 @@ func (x *GetProgressResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetProgressResponse.ProtoReflect.Descriptor instead.
 func (*GetProgressResponse) Descriptor() ([]byte, []int) {
-	return file_dbmq_proto_rawDescGZIP(), []int{7}
+	return file_dbmq_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *GetProgressResponse) GetProgress() []*Progress {
@@ -475,7 +694,7 @@ type RegisterProgressRequest struct {
 
 func (x *RegisterProgressRequest) Reset() {
 	*x = RegisterProgressRequest{}
-	mi := &file_dbmq_proto_msgTypes[8]
+	mi := &file_dbmq_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -487,7 +706,7 @@ func (x *RegisterProgressRequest) String() string {
 func (*RegisterProgressRequest) ProtoMessage() {}
 
 func (x *RegisterProgressRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_dbmq_proto_msgTypes[8]
+	mi := &file_dbmq_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -500,7 +719,7 @@ func (x *RegisterProgressRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterProgressRequest.ProtoReflect.Descriptor instead.
 func (*RegisterProgressRequest) Descriptor() ([]byte, []int) {
-	return file_dbmq_proto_rawDescGZIP(), []int{8}
+	return file_dbmq_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *RegisterProgressRequest) GetGroupId() string {
@@ -522,42 +741,6 @@ func (x *RegisterProgressRequest) GetProgress() []*Progress {
 		return x.Progress
 	}
 	return nil
-}
-
-type RegisterProgressResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *RegisterProgressResponse) Reset() {
-	*x = RegisterProgressResponse{}
-	mi := &file_dbmq_proto_msgTypes[9]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *RegisterProgressResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*RegisterProgressResponse) ProtoMessage() {}
-
-func (x *RegisterProgressResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_dbmq_proto_msgTypes[9]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use RegisterProgressResponse.ProtoReflect.Descriptor instead.
-func (*RegisterProgressResponse) Descriptor() ([]byte, []int) {
-	return file_dbmq_proto_rawDescGZIP(), []int{9}
 }
 
 type CommitRequest struct {
@@ -764,6 +947,7 @@ type FetchRequest struct {
 	state         protoimpl.MessageState   `protogen:"open.v1"`
 	ServerId      string                   `protobuf:"bytes,1,opt,name=server_id,json=serverId,proto3" json:"server_id,omitempty"`
 	Positions     []*FetchRequest_Position `protobuf:"bytes,2,rep,name=positions,proto3" json:"positions,omitempty"`
+	Known         *Cursor                  `protobuf:"bytes,3,opt,name=known,proto3" json:"known,omitempty"` // 最近一次 WaitResponse.next：server 尚未读取到此处时直接查询数据库
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -808,6 +992,13 @@ func (x *FetchRequest) GetServerId() string {
 func (x *FetchRequest) GetPositions() []*FetchRequest_Position {
 	if x != nil {
 		return x.Positions
+	}
+	return nil
+}
+
+func (x *FetchRequest) GetKnown() *Cursor {
+	if x != nil {
+		return x.Known
 	}
 	return nil
 }
@@ -956,27 +1147,29 @@ func (x *FetchResponse) GetUnread() bool {
 	return false
 }
 
-type WatchRequest struct {
+// 已读取到的批次。批次的 ID 由数据库分配，因此各个 server 通用
+type Cursor struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Partitions    []*Partition           `protobuf:"bytes,1,rep,name=partitions,proto3" json:"partitions,omitempty"`
+	ServerId      string                 `protobuf:"bytes,1,opt,name=server_id,json=serverId,proto3" json:"server_id,omitempty"`
+	BatchId       int64                  `protobuf:"varint,2,opt,name=batch_id,json=batchId,proto3" json:"batch_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *WatchRequest) Reset() {
-	*x = WatchRequest{}
+func (x *Cursor) Reset() {
+	*x = Cursor{}
 	mi := &file_dbmq_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *WatchRequest) String() string {
+func (x *Cursor) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*WatchRequest) ProtoMessage() {}
+func (*Cursor) ProtoMessage() {}
 
-func (x *WatchRequest) ProtoReflect() protoreflect.Message {
+func (x *Cursor) ProtoReflect() protoreflect.Message {
 	mi := &file_dbmq_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -988,40 +1181,102 @@ func (x *WatchRequest) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use WatchRequest.ProtoReflect.Descriptor instead.
-func (*WatchRequest) Descriptor() ([]byte, []int) {
+// Deprecated: Use Cursor.ProtoReflect.Descriptor instead.
+func (*Cursor) Descriptor() ([]byte, []int) {
 	return file_dbmq_proto_rawDescGZIP(), []int{17}
 }
 
-func (x *WatchRequest) GetPartitions() []*Partition {
+func (x *Cursor) GetServerId() string {
+	if x != nil {
+		return x.ServerId
+	}
+	return ""
+}
+
+func (x *Cursor) GetBatchId() int64 {
+	if x != nil {
+		return x.BatchId
+	}
+	return 0
+}
+
+// 等待分区在 after 之后有新消息，一段时间内没有时返回空的响应
+type WaitRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	After         *Cursor                `protobuf:"bytes,1,opt,name=after,proto3" json:"after,omitempty"` // 上次的 next，首次为空
+	Partitions    []*Partition           `protobuf:"bytes,2,rep,name=partitions,proto3" json:"partitions,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WaitRequest) Reset() {
+	*x = WaitRequest{}
+	mi := &file_dbmq_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WaitRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WaitRequest) ProtoMessage() {}
+
+func (x *WaitRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dbmq_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WaitRequest.ProtoReflect.Descriptor instead.
+func (*WaitRequest) Descriptor() ([]byte, []int) {
+	return file_dbmq_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *WaitRequest) GetAfter() *Cursor {
+	if x != nil {
+		return x.After
+	}
+	return nil
+}
+
+func (x *WaitRequest) GetPartitions() []*Partition {
 	if x != nil {
 		return x.Partitions
 	}
 	return nil
 }
 
-type WatchResponse struct {
+type WaitResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Partitions    []*Partition           `protobuf:"bytes,1,rep,name=partitions,proto3" json:"partitions,omitempty"`
+	Next          *Cursor                `protobuf:"bytes,1,opt,name=next,proto3" json:"next,omitempty"`
+	All           bool                   `protobuf:"varint,2,opt,name=all,proto3" json:"all,omitempty"` // 不确定哪些分区有新消息，须全部检查
+	Changed       []*Partition           `protobuf:"bytes,3,rep,name=changed,proto3" json:"changed,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *WatchResponse) Reset() {
-	*x = WatchResponse{}
-	mi := &file_dbmq_proto_msgTypes[18]
+func (x *WaitResponse) Reset() {
+	*x = WaitResponse{}
+	mi := &file_dbmq_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *WatchResponse) String() string {
+func (x *WaitResponse) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*WatchResponse) ProtoMessage() {}
+func (*WaitResponse) ProtoMessage() {}
 
-func (x *WatchResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_dbmq_proto_msgTypes[18]
+func (x *WaitResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_dbmq_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1032,14 +1287,28 @@ func (x *WatchResponse) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use WatchResponse.ProtoReflect.Descriptor instead.
-func (*WatchResponse) Descriptor() ([]byte, []int) {
-	return file_dbmq_proto_rawDescGZIP(), []int{18}
+// Deprecated: Use WaitResponse.ProtoReflect.Descriptor instead.
+func (*WaitResponse) Descriptor() ([]byte, []int) {
+	return file_dbmq_proto_rawDescGZIP(), []int{19}
 }
 
-func (x *WatchResponse) GetPartitions() []*Partition {
+func (x *WaitResponse) GetNext() *Cursor {
 	if x != nil {
-		return x.Partitions
+		return x.Next
+	}
+	return nil
+}
+
+func (x *WaitResponse) GetAll() bool {
+	if x != nil {
+		return x.All
+	}
+	return false
+}
+
+func (x *WaitResponse) GetChanged() []*Partition {
+	if x != nil {
+		return x.Changed
 	}
 	return nil
 }
@@ -1055,7 +1324,7 @@ type CommitRequest_Offset struct {
 
 func (x *CommitRequest_Offset) Reset() {
 	*x = CommitRequest_Offset{}
-	mi := &file_dbmq_proto_msgTypes[19]
+	mi := &file_dbmq_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1067,7 +1336,7 @@ func (x *CommitRequest_Offset) String() string {
 func (*CommitRequest_Offset) ProtoMessage() {}
 
 func (x *CommitRequest_Offset) ProtoReflect() protoreflect.Message {
-	mi := &file_dbmq_proto_msgTypes[19]
+	mi := &file_dbmq_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1114,7 +1383,7 @@ type GetLatestSeqsResponse_Latest struct {
 
 func (x *GetLatestSeqsResponse_Latest) Reset() {
 	*x = GetLatestSeqsResponse_Latest{}
-	mi := &file_dbmq_proto_msgTypes[20]
+	mi := &file_dbmq_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1126,7 +1395,7 @@ func (x *GetLatestSeqsResponse_Latest) String() string {
 func (*GetLatestSeqsResponse_Latest) ProtoMessage() {}
 
 func (x *GetLatestSeqsResponse_Latest) ProtoReflect() protoreflect.Message {
-	mi := &file_dbmq_proto_msgTypes[20]
+	mi := &file_dbmq_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1167,7 +1436,7 @@ type FetchRequest_Position struct {
 
 func (x *FetchRequest_Position) Reset() {
 	*x = FetchRequest_Position{}
-	mi := &file_dbmq_proto_msgTypes[21]
+	mi := &file_dbmq_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1179,7 +1448,7 @@ func (x *FetchRequest_Position) String() string {
 func (*FetchRequest_Position) ProtoMessage() {}
 
 func (x *FetchRequest_Position) ProtoReflect() protoreflect.Message {
-	mi := &file_dbmq_proto_msgTypes[21]
+	mi := &file_dbmq_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1221,7 +1490,31 @@ var File_dbmq_proto protoreflect.FileDescriptor
 const file_dbmq_proto_rawDesc = "" +
 	"\n" +
 	"\n" +
-	"dbmq.proto\x12\adbmq.v1\"?\n" +
+	"dbmq.proto\x12\adbmq.v1\"\xa4\x03\n" +
+	"\aRequest\x127\n" +
+	"\theartbeat\x18\x01 \x01(\v2\x19.dbmq.v1.HeartbeatRequestR\theartbeat\x12+\n" +
+	"\x05leave\x18\x02 \x01(\v2\x15.dbmq.v1.LeaveRequestR\x05leave\x127\n" +
+	"\bprogress\x18\x03 \x01(\v2\x1b.dbmq.v1.GetProgressRequestR\bprogress\x12<\n" +
+	"\bregister\x18\x04 \x01(\v2 .dbmq.v1.RegisterProgressRequestR\bregister\x12.\n" +
+	"\x06commit\x18\x05 \x01(\v2\x16.dbmq.v1.CommitRequestR\x06commit\x125\n" +
+	"\x06latest\x18\x06 \x01(\v2\x1d.dbmq.v1.GetLatestSeqsRequestR\x06latest\x12+\n" +
+	"\x05fetch\x18\a \x01(\v2\x15.dbmq.v1.FetchRequestR\x05fetch\x12(\n" +
+	"\x04wait\x18\b \x01(\v2\x14.dbmq.v1.WaitRequestR\x04wait\"\xc1\x03\n" +
+	"\bResponse\x120\n" +
+	"\x06status\x18\x01 \x01(\x0e2\x18.dbmq.v1.Response.StatusR\x06status\x12\x14\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\x128\n" +
+	"\theartbeat\x18\x03 \x01(\v2\x1a.dbmq.v1.HeartbeatResponseR\theartbeat\x128\n" +
+	"\bprogress\x18\x04 \x01(\v2\x1c.dbmq.v1.GetProgressResponseR\bprogress\x12/\n" +
+	"\x06commit\x18\x05 \x01(\v2\x17.dbmq.v1.CommitResponseR\x06commit\x126\n" +
+	"\x06latest\x18\x06 \x01(\v2\x1e.dbmq.v1.GetLatestSeqsResponseR\x06latest\x12,\n" +
+	"\x05fetch\x18\a \x01(\v2\x16.dbmq.v1.FetchResponseR\x05fetch\x12)\n" +
+	"\x04wait\x18\b \x01(\v2\x15.dbmq.v1.WaitResponseR\x04wait\"7\n" +
+	"\x06Status\x12\x0f\n" +
+	"\vUNSPECIFIED\x10\x00\x12\x06\n" +
+	"\x02OK\x10\x01\x12\n" +
+	"\n" +
+	"\x06FAILED\x10\x02\x12\b\n" +
+	"\x04LOST\x10\x03\"?\n" +
 	"\tPartition\x12\x14\n" +
 	"\x05topic\x18\x01 \x01(\tR\x05topic\x12\x1c\n" +
 	"\tpartition\x18\x02 \x01(\rR\tpartition\"\x82\x01\n" +
@@ -1239,8 +1532,7 @@ const file_dbmq_proto_rawDesc = "" +
 	"\fLeaveRequest\x12\x19\n" +
 	"\bgroup_id\x18\x01 \x01(\tR\agroupId\x12\x1f\n" +
 	"\vconsumer_id\x18\x02 \x01(\tR\n" +
-	"consumerId\"\x0f\n" +
-	"\rLeaveResponse\"c\n" +
+	"consumerId\"c\n" +
 	"\x12GetProgressRequest\x12\x19\n" +
 	"\bgroup_id\x18\x01 \x01(\tR\agroupId\x122\n" +
 	"\n" +
@@ -1256,8 +1548,7 @@ const file_dbmq_proto_rawDesc = "" +
 	"\x17RegisterProgressRequest\x12\x19\n" +
 	"\bgroup_id\x18\x01 \x01(\tR\agroupId\x12#\n" +
 	"\rgeneration_id\x18\x02 \x01(\rR\fgenerationId\x12-\n" +
-	"\bprogress\x18\x03 \x03(\v2\x11.dbmq.v1.ProgressR\bprogress\"\x1a\n" +
-	"\x18RegisterProgressResponse\"\x89\x02\n" +
+	"\bprogress\x18\x03 \x03(\v2\x11.dbmq.v1.ProgressR\bprogress\"\x89\x02\n" +
 	"\rCommitRequest\x12\x19\n" +
 	"\bgroup_id\x18\x01 \x01(\tR\agroupId\x12#\n" +
 	"\rgeneration_id\x18\x02 \x01(\rR\fgenerationId\x12\x1b\n" +
@@ -1277,10 +1568,11 @@ const file_dbmq_proto_rawDesc = "" +
 	"\x06latest\x18\x01 \x03(\v2%.dbmq.v1.GetLatestSeqsResponse.LatestR\x06latest\x1aL\n" +
 	"\x06Latest\x120\n" +
 	"\tpartition\x18\x01 \x01(\v2\x12.dbmq.v1.PartitionR\tpartition\x12\x10\n" +
-	"\x03seq\x18\x02 \x01(\x03R\x03seq\"\xda\x01\n" +
+	"\x03seq\x18\x02 \x01(\x03R\x03seq\"\x81\x02\n" +
 	"\fFetchRequest\x12\x1b\n" +
 	"\tserver_id\x18\x01 \x01(\tR\bserverId\x12<\n" +
-	"\tpositions\x18\x02 \x03(\v2\x1e.dbmq.v1.FetchRequest.PositionR\tpositions\x1ao\n" +
+	"\tpositions\x18\x02 \x03(\v2\x1e.dbmq.v1.FetchRequest.PositionR\tpositions\x12%\n" +
+	"\x05known\x18\x03 \x01(\v2\x0f.dbmq.v1.CursorR\x05known\x1ao\n" +
 	"\bPosition\x120\n" +
 	"\tpartition\x18\x01 \x01(\v2\x12.dbmq.v1.PartitionR\tpartition\x12\x1b\n" +
 	"\tafter_seq\x18\x02 \x01(\x03R\bafterSeq\x12\x14\n" +
@@ -1298,24 +1590,19 @@ const file_dbmq_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"U\n" +
 	"\rFetchResponse\x12,\n" +
 	"\bmessages\x18\x01 \x03(\v2\x10.dbmq.v1.MessageR\bmessages\x12\x16\n" +
-	"\x06unread\x18\x02 \x01(\bR\x06unread\"B\n" +
-	"\fWatchRequest\x122\n" +
+	"\x06unread\x18\x02 \x01(\bR\x06unread\"@\n" +
+	"\x06Cursor\x12\x1b\n" +
+	"\tserver_id\x18\x01 \x01(\tR\bserverId\x12\x19\n" +
+	"\bbatch_id\x18\x02 \x01(\x03R\abatchId\"h\n" +
+	"\vWaitRequest\x12%\n" +
+	"\x05after\x18\x01 \x01(\v2\x0f.dbmq.v1.CursorR\x05after\x122\n" +
 	"\n" +
-	"partitions\x18\x01 \x03(\v2\x12.dbmq.v1.PartitionR\n" +
-	"partitions\"C\n" +
-	"\rWatchResponse\x122\n" +
-	"\n" +
-	"partitions\x18\x01 \x03(\v2\x12.dbmq.v1.PartitionR\n" +
-	"partitions2\xa4\x04\n" +
-	"\x06Broker\x12B\n" +
-	"\tHeartbeat\x12\x19.dbmq.v1.HeartbeatRequest\x1a\x1a.dbmq.v1.HeartbeatResponse\x126\n" +
-	"\x05Leave\x12\x15.dbmq.v1.LeaveRequest\x1a\x16.dbmq.v1.LeaveResponse\x12H\n" +
-	"\vGetProgress\x12\x1b.dbmq.v1.GetProgressRequest\x1a\x1c.dbmq.v1.GetProgressResponse\x12W\n" +
-	"\x10RegisterProgress\x12 .dbmq.v1.RegisterProgressRequest\x1a!.dbmq.v1.RegisterProgressResponse\x129\n" +
-	"\x06Commit\x12\x16.dbmq.v1.CommitRequest\x1a\x17.dbmq.v1.CommitResponse\x12N\n" +
-	"\rGetLatestSeqs\x12\x1d.dbmq.v1.GetLatestSeqsRequest\x1a\x1e.dbmq.v1.GetLatestSeqsResponse\x126\n" +
-	"\x05Fetch\x12\x15.dbmq.v1.FetchRequest\x1a\x16.dbmq.v1.FetchResponse\x128\n" +
-	"\x05Watch\x12\x15.dbmq.v1.WatchRequest\x1a\x16.dbmq.v1.WatchResponse0\x01B)Z'github.com/donutnomad/dbmq/internal/rpcb\x06proto3"
+	"partitions\x18\x02 \x03(\v2\x12.dbmq.v1.PartitionR\n" +
+	"partitions\"s\n" +
+	"\fWaitResponse\x12#\n" +
+	"\x04next\x18\x01 \x01(\v2\x0f.dbmq.v1.CursorR\x04next\x12\x10\n" +
+	"\x03all\x18\x02 \x01(\bR\x03all\x12,\n" +
+	"\achanged\x18\x03 \x03(\v2\x12.dbmq.v1.PartitionR\achangedB)Z'github.com/donutnomad/dbmq/internal/rpcb\x06proto3"
 
 var (
 	file_dbmq_proto_rawDescOnce sync.Once
@@ -1329,72 +1616,77 @@ func file_dbmq_proto_rawDescGZIP() []byte {
 	return file_dbmq_proto_rawDescData
 }
 
-var file_dbmq_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
+var file_dbmq_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_dbmq_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
 var file_dbmq_proto_goTypes = []any{
-	(*Partition)(nil),                    // 0: dbmq.v1.Partition
-	(*HeartbeatRequest)(nil),             // 1: dbmq.v1.HeartbeatRequest
-	(*HeartbeatResponse)(nil),            // 2: dbmq.v1.HeartbeatResponse
-	(*LeaveRequest)(nil),                 // 3: dbmq.v1.LeaveRequest
-	(*LeaveResponse)(nil),                // 4: dbmq.v1.LeaveResponse
-	(*GetProgressRequest)(nil),           // 5: dbmq.v1.GetProgressRequest
-	(*Progress)(nil),                     // 6: dbmq.v1.Progress
-	(*GetProgressResponse)(nil),          // 7: dbmq.v1.GetProgressResponse
-	(*RegisterProgressRequest)(nil),      // 8: dbmq.v1.RegisterProgressRequest
-	(*RegisterProgressResponse)(nil),     // 9: dbmq.v1.RegisterProgressResponse
-	(*CommitRequest)(nil),                // 10: dbmq.v1.CommitRequest
-	(*CommitResponse)(nil),               // 11: dbmq.v1.CommitResponse
-	(*GetLatestSeqsRequest)(nil),         // 12: dbmq.v1.GetLatestSeqsRequest
-	(*GetLatestSeqsResponse)(nil),        // 13: dbmq.v1.GetLatestSeqsResponse
-	(*FetchRequest)(nil),                 // 14: dbmq.v1.FetchRequest
-	(*Message)(nil),                      // 15: dbmq.v1.Message
-	(*FetchResponse)(nil),                // 16: dbmq.v1.FetchResponse
-	(*WatchRequest)(nil),                 // 17: dbmq.v1.WatchRequest
-	(*WatchResponse)(nil),                // 18: dbmq.v1.WatchResponse
-	(*CommitRequest_Offset)(nil),         // 19: dbmq.v1.CommitRequest.Offset
-	(*GetLatestSeqsResponse_Latest)(nil), // 20: dbmq.v1.GetLatestSeqsResponse.Latest
-	(*FetchRequest_Position)(nil),        // 21: dbmq.v1.FetchRequest.Position
-	nil,                                  // 22: dbmq.v1.Message.HeadersEntry
+	(Response_Status)(0),                 // 0: dbmq.v1.Response.Status
+	(*Request)(nil),                      // 1: dbmq.v1.Request
+	(*Response)(nil),                     // 2: dbmq.v1.Response
+	(*Partition)(nil),                    // 3: dbmq.v1.Partition
+	(*HeartbeatRequest)(nil),             // 4: dbmq.v1.HeartbeatRequest
+	(*HeartbeatResponse)(nil),            // 5: dbmq.v1.HeartbeatResponse
+	(*LeaveRequest)(nil),                 // 6: dbmq.v1.LeaveRequest
+	(*GetProgressRequest)(nil),           // 7: dbmq.v1.GetProgressRequest
+	(*Progress)(nil),                     // 8: dbmq.v1.Progress
+	(*GetProgressResponse)(nil),          // 9: dbmq.v1.GetProgressResponse
+	(*RegisterProgressRequest)(nil),      // 10: dbmq.v1.RegisterProgressRequest
+	(*CommitRequest)(nil),                // 11: dbmq.v1.CommitRequest
+	(*CommitResponse)(nil),               // 12: dbmq.v1.CommitResponse
+	(*GetLatestSeqsRequest)(nil),         // 13: dbmq.v1.GetLatestSeqsRequest
+	(*GetLatestSeqsResponse)(nil),        // 14: dbmq.v1.GetLatestSeqsResponse
+	(*FetchRequest)(nil),                 // 15: dbmq.v1.FetchRequest
+	(*Message)(nil),                      // 16: dbmq.v1.Message
+	(*FetchResponse)(nil),                // 17: dbmq.v1.FetchResponse
+	(*Cursor)(nil),                       // 18: dbmq.v1.Cursor
+	(*WaitRequest)(nil),                  // 19: dbmq.v1.WaitRequest
+	(*WaitResponse)(nil),                 // 20: dbmq.v1.WaitResponse
+	(*CommitRequest_Offset)(nil),         // 21: dbmq.v1.CommitRequest.Offset
+	(*GetLatestSeqsResponse_Latest)(nil), // 22: dbmq.v1.GetLatestSeqsResponse.Latest
+	(*FetchRequest_Position)(nil),        // 23: dbmq.v1.FetchRequest.Position
+	nil,                                  // 24: dbmq.v1.Message.HeadersEntry
 }
 var file_dbmq_proto_depIdxs = []int32{
-	0,  // 0: dbmq.v1.HeartbeatResponse.assigned:type_name -> dbmq.v1.Partition
-	0,  // 1: dbmq.v1.GetProgressRequest.partitions:type_name -> dbmq.v1.Partition
-	0,  // 2: dbmq.v1.Progress.partition:type_name -> dbmq.v1.Partition
-	6,  // 3: dbmq.v1.GetProgressResponse.progress:type_name -> dbmq.v1.Progress
-	6,  // 4: dbmq.v1.RegisterProgressRequest.progress:type_name -> dbmq.v1.Progress
-	19, // 5: dbmq.v1.CommitRequest.offsets:type_name -> dbmq.v1.CommitRequest.Offset
-	0,  // 6: dbmq.v1.CommitResponse.stale:type_name -> dbmq.v1.Partition
-	0,  // 7: dbmq.v1.GetLatestSeqsRequest.partitions:type_name -> dbmq.v1.Partition
-	20, // 8: dbmq.v1.GetLatestSeqsResponse.latest:type_name -> dbmq.v1.GetLatestSeqsResponse.Latest
-	21, // 9: dbmq.v1.FetchRequest.positions:type_name -> dbmq.v1.FetchRequest.Position
-	0,  // 10: dbmq.v1.Message.partition:type_name -> dbmq.v1.Partition
-	22, // 11: dbmq.v1.Message.headers:type_name -> dbmq.v1.Message.HeadersEntry
-	15, // 12: dbmq.v1.FetchResponse.messages:type_name -> dbmq.v1.Message
-	0,  // 13: dbmq.v1.WatchRequest.partitions:type_name -> dbmq.v1.Partition
-	0,  // 14: dbmq.v1.WatchResponse.partitions:type_name -> dbmq.v1.Partition
-	0,  // 15: dbmq.v1.CommitRequest.Offset.partition:type_name -> dbmq.v1.Partition
-	0,  // 16: dbmq.v1.GetLatestSeqsResponse.Latest.partition:type_name -> dbmq.v1.Partition
-	0,  // 17: dbmq.v1.FetchRequest.Position.partition:type_name -> dbmq.v1.Partition
-	1,  // 18: dbmq.v1.Broker.Heartbeat:input_type -> dbmq.v1.HeartbeatRequest
-	3,  // 19: dbmq.v1.Broker.Leave:input_type -> dbmq.v1.LeaveRequest
-	5,  // 20: dbmq.v1.Broker.GetProgress:input_type -> dbmq.v1.GetProgressRequest
-	8,  // 21: dbmq.v1.Broker.RegisterProgress:input_type -> dbmq.v1.RegisterProgressRequest
-	10, // 22: dbmq.v1.Broker.Commit:input_type -> dbmq.v1.CommitRequest
-	12, // 23: dbmq.v1.Broker.GetLatestSeqs:input_type -> dbmq.v1.GetLatestSeqsRequest
-	14, // 24: dbmq.v1.Broker.Fetch:input_type -> dbmq.v1.FetchRequest
-	17, // 25: dbmq.v1.Broker.Watch:input_type -> dbmq.v1.WatchRequest
-	2,  // 26: dbmq.v1.Broker.Heartbeat:output_type -> dbmq.v1.HeartbeatResponse
-	4,  // 27: dbmq.v1.Broker.Leave:output_type -> dbmq.v1.LeaveResponse
-	7,  // 28: dbmq.v1.Broker.GetProgress:output_type -> dbmq.v1.GetProgressResponse
-	9,  // 29: dbmq.v1.Broker.RegisterProgress:output_type -> dbmq.v1.RegisterProgressResponse
-	11, // 30: dbmq.v1.Broker.Commit:output_type -> dbmq.v1.CommitResponse
-	13, // 31: dbmq.v1.Broker.GetLatestSeqs:output_type -> dbmq.v1.GetLatestSeqsResponse
-	16, // 32: dbmq.v1.Broker.Fetch:output_type -> dbmq.v1.FetchResponse
-	18, // 33: dbmq.v1.Broker.Watch:output_type -> dbmq.v1.WatchResponse
-	26, // [26:34] is the sub-list for method output_type
-	18, // [18:26] is the sub-list for method input_type
-	18, // [18:18] is the sub-list for extension type_name
-	18, // [18:18] is the sub-list for extension extendee
-	0,  // [0:18] is the sub-list for field type_name
+	4,  // 0: dbmq.v1.Request.heartbeat:type_name -> dbmq.v1.HeartbeatRequest
+	6,  // 1: dbmq.v1.Request.leave:type_name -> dbmq.v1.LeaveRequest
+	7,  // 2: dbmq.v1.Request.progress:type_name -> dbmq.v1.GetProgressRequest
+	10, // 3: dbmq.v1.Request.register:type_name -> dbmq.v1.RegisterProgressRequest
+	11, // 4: dbmq.v1.Request.commit:type_name -> dbmq.v1.CommitRequest
+	13, // 5: dbmq.v1.Request.latest:type_name -> dbmq.v1.GetLatestSeqsRequest
+	15, // 6: dbmq.v1.Request.fetch:type_name -> dbmq.v1.FetchRequest
+	19, // 7: dbmq.v1.Request.wait:type_name -> dbmq.v1.WaitRequest
+	0,  // 8: dbmq.v1.Response.status:type_name -> dbmq.v1.Response.Status
+	5,  // 9: dbmq.v1.Response.heartbeat:type_name -> dbmq.v1.HeartbeatResponse
+	9,  // 10: dbmq.v1.Response.progress:type_name -> dbmq.v1.GetProgressResponse
+	12, // 11: dbmq.v1.Response.commit:type_name -> dbmq.v1.CommitResponse
+	14, // 12: dbmq.v1.Response.latest:type_name -> dbmq.v1.GetLatestSeqsResponse
+	17, // 13: dbmq.v1.Response.fetch:type_name -> dbmq.v1.FetchResponse
+	20, // 14: dbmq.v1.Response.wait:type_name -> dbmq.v1.WaitResponse
+	3,  // 15: dbmq.v1.HeartbeatResponse.assigned:type_name -> dbmq.v1.Partition
+	3,  // 16: dbmq.v1.GetProgressRequest.partitions:type_name -> dbmq.v1.Partition
+	3,  // 17: dbmq.v1.Progress.partition:type_name -> dbmq.v1.Partition
+	8,  // 18: dbmq.v1.GetProgressResponse.progress:type_name -> dbmq.v1.Progress
+	8,  // 19: dbmq.v1.RegisterProgressRequest.progress:type_name -> dbmq.v1.Progress
+	21, // 20: dbmq.v1.CommitRequest.offsets:type_name -> dbmq.v1.CommitRequest.Offset
+	3,  // 21: dbmq.v1.CommitResponse.stale:type_name -> dbmq.v1.Partition
+	3,  // 22: dbmq.v1.GetLatestSeqsRequest.partitions:type_name -> dbmq.v1.Partition
+	22, // 23: dbmq.v1.GetLatestSeqsResponse.latest:type_name -> dbmq.v1.GetLatestSeqsResponse.Latest
+	23, // 24: dbmq.v1.FetchRequest.positions:type_name -> dbmq.v1.FetchRequest.Position
+	18, // 25: dbmq.v1.FetchRequest.known:type_name -> dbmq.v1.Cursor
+	3,  // 26: dbmq.v1.Message.partition:type_name -> dbmq.v1.Partition
+	24, // 27: dbmq.v1.Message.headers:type_name -> dbmq.v1.Message.HeadersEntry
+	16, // 28: dbmq.v1.FetchResponse.messages:type_name -> dbmq.v1.Message
+	18, // 29: dbmq.v1.WaitRequest.after:type_name -> dbmq.v1.Cursor
+	3,  // 30: dbmq.v1.WaitRequest.partitions:type_name -> dbmq.v1.Partition
+	18, // 31: dbmq.v1.WaitResponse.next:type_name -> dbmq.v1.Cursor
+	3,  // 32: dbmq.v1.WaitResponse.changed:type_name -> dbmq.v1.Partition
+	3,  // 33: dbmq.v1.CommitRequest.Offset.partition:type_name -> dbmq.v1.Partition
+	3,  // 34: dbmq.v1.GetLatestSeqsResponse.Latest.partition:type_name -> dbmq.v1.Partition
+	3,  // 35: dbmq.v1.FetchRequest.Position.partition:type_name -> dbmq.v1.Partition
+	36, // [36:36] is the sub-list for method output_type
+	36, // [36:36] is the sub-list for method input_type
+	36, // [36:36] is the sub-list for extension type_name
+	36, // [36:36] is the sub-list for extension extendee
+	0,  // [0:36] is the sub-list for field type_name
 }
 
 func init() { file_dbmq_proto_init() }
@@ -1407,13 +1699,14 @@ func file_dbmq_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_dbmq_proto_rawDesc), len(file_dbmq_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   23,
+			NumEnums:      1,
+			NumMessages:   24,
 			NumExtensions: 0,
-			NumServices:   1,
+			NumServices:   0,
 		},
 		GoTypes:           file_dbmq_proto_goTypes,
 		DependencyIndexes: file_dbmq_proto_depIdxs,
+		EnumInfos:         file_dbmq_proto_enumTypes,
 		MessageInfos:      file_dbmq_proto_msgTypes,
 	}.Build()
 	File_dbmq_proto = out.File

@@ -58,7 +58,7 @@ DBMQ_TEST_MYSQL_DSN='user:pass@tcp(host:3306)/' DBMQ_TEST_REDIS_ADDR='host:6379'
 # 部分用例有时间上限，机器或数据库繁忙（写入停顿 1 秒以上）时会误报，须空闲时重跑确认
 # 另设 DBMQ_TEST_REDIS_CLUSTER_ADDRS='host:7000,host:7001' 可运行 Redis Cluster 用例
 
-(cd internal/rpc && go generate ./...)   # 修改 dbmq.proto 后重新生成，须先安装 protoc、protoc-gen-go@v1.36.11 与 protoc-gen-go-grpc@v1.6.2
+(cd internal/rpc && go generate ./...)   # 修改 dbmq.proto 后重新生成，须先安装 protoc 与 protoc-gen-go@v1.36.11
 cd dbmqapi && go tool gogen ./...        # 修改 dbmqapi/*.go 的 @GET/@POST 注解或接口签名后重新生成
 cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 ./build-single-html.sh                   # 修改前端后重新构建内嵌页面并提交
@@ -77,7 +77,7 @@ cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 | `producer.go` | `dbmq.Send(ctx, tx, …)` 把消息写入收件箱 `mq_inbox`，可在使用方的事务中 |
 | `consumer*.go` | 消费者。`ConsumerActor` 的状态只在主循环中修改；拉取与提交在调用者 goroutine 中访问数据库 |
 | `coordinator*.go` | 把收件箱中的消息转发到消息表并通知消费者（每个实例都运行）；分区分配，收件箱、消息与心跳的清理（只在 Leader 上运行） |
-| `dbmqserver`、`dbmqclient` | 使消费者经由 gRPC 消费，不访问数据库。协议见 `internal/rpc/dbmq.proto` |
+| `dbmqserver`、`dbmqclient` | 使消费者经由 server 消费，不访问数据库。只提供 SDK：接口由使用方用自己的 gRPC、HTTP 等框架实现，原样传递字节。内容见 `internal/rpc/dbmq.proto` |
 | `internal/domain`、`internal/repo` | 单表读写：接口在 domain，实现在 repo，返回领域实体 |
 | `internal/query` | 跨表与统计查询，只读，直接返回 DTO |
 | `internal/interfaces` | 数据库连接的封装 |
@@ -125,14 +125,13 @@ cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 ## 经由 dbmqserver 消费
 
 - 目的是减少数据库的负担：每条消息只读取一次，放在内存中供所有消费组使用（`messagerepo.Recent`）；各消费组的提交合并写入（`committer`）。100 个消费组、每秒 50 条消息时，每秒的语句由约 1800 条降为 500 条
-- 消费者仍是 `ConsumerActor`，只是把仓储与通知换成 gRPC 实现。server 不保存消费者的状态，可以运行多个。**不要在 server 中另外实现分区分配、重新投递等逻辑**
+- 消费者仍是 `ConsumerActor`，只是把仓储与通知换成对 server 的请求。server 不保存消费者的状态，可以运行多个。**不要在 server 中另外实现分区分配、重新投递等逻辑**
 - 发送不经过 server：消息须与业务数据在同一个事务中写入收件箱
 - `Recent` 按批次的 ID 读取新批次：它在持有计数行的锁期间分配，顺序就是提交的顺序。每次都核对上次读到的最后一个批次是否还在，否则清空内存重新开始：主库切换或断电丢失最近的事务后，新批次的 ID 可能更小，不核对会漏掉它们
 - 每个分区的 `floor` 之后的消息都在内存中，从更早的位置拉取时查询数据库。超过 2 秒没有读到最新的消息时也直接查询，不能当作没有新消息
 - 合并的提交与读取的一页都有大小上限，**不要去掉或明显调大**：在时限内完不成时会整批重来，一直没有进展
-- 客户端只使用其中一个 server（`pick_first`），**不要改为轮流使用**：各 server 读到新消息的时刻略有先后，收到通知后可能拉取不到，要多等一次空闲检查
-- 客户端须设置重连间隔的上限与接收消息的大小：gRPC 默认最长等 2 分钟才重连，默认拒收大于 4MB 的响应
-- 地址变化而换用其他 server 时，gRPC 会保留原连接上的流，因此 `Client.watch` 在连接状态变化时须主动结束监听，否则收到的一直是原来的 server 的通知
+- **不要在本库中加入监听端口、地址、负载均衡、鉴权、TLS 等**：对外只有 `Server.Handle` 与 `dbmqclient.Transport`，其余由使用方决定。因此每个请求都可能由不同的 server 处理，不能依赖前后两次是同一个
+- 通知使用长轮询（`Recent.Wait`），以批次的 ID 为游标：它由数据库分配，各 server 通用，换用其他 server 也不会漏掉。拉取时须带上已收到通知的游标，server 尚未读取到该处时直接查询数据库，否则要多等一次空闲检查
 
 ## 主库故障切换
 
@@ -197,14 +196,14 @@ cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 
 ## dbmqserver
 
-- 消费组较多时使用：`cmd/dbmq-server` 可独立运行，也可以在自己的程序中使用 `dbmqserver` 包。自带协调器，不需要另外部署；至少运行两个
-- 消费者用 `dbmqclient.New` 与 `Client.NewConsumer` 代替 `dbmq.NewConsumer`，其余代码不变。可以逐个服务切换，与直接连接数据库的消费者可同时存在；后者启用了 Redis 通知的，`Config.Coordinator.Redis` 也须设置
-- `dbmqclient.Config` 的 `Addrs` 与 `Conn` 二选一。地址来自 Nacos 等注册中心时，自行用 `grpc.NewClient` 建立连接并传入 `Conn`，须带上 `dbmqclient.DialOptions()`，且不能使用轮询等负载均衡。`dbmq-server` 不会自动注册，须自行登记，或在自己的程序中使用 `dbmqserver` 包并注册
-- server 正常停止时，消费者立即改用其他的；server 所在主机断电时约需 15 秒，因此 `HeartbeatTimeout` 不要小于默认值
-- 某个 server 自己连不上数据库而进程仍在运行时，连着它的消费者不会改用其他的，要等它恢复、停止它或从注册中心中去掉它
+- 消费组较多时使用。在自己的程序中创建 `dbmqserver.New` 并运行 `Run`，再用自己的 gRPC、HTTP 等接口把请求原样交给 `Handle`，示例见包注释。自带协调器，不需要另外部署；至少运行两个
+- 消费者用 `dbmqclient.NewConsumer` 代替 `dbmq.NewConsumer`，并传入发送请求的函数，其余代码不变。地址来源（如 Nacos）与负载均衡由使用方决定，可以轮询。可以逐个服务切换，与直接连接数据库的消费者可同时存在；后者启用了 Redis 通知的，`Config.Coordinator.Redis` 也须设置
+- **接口须自行鉴权**：能访问它的，就能消费所有消息
+- 接口与中间代理的超时不要短于 30 秒（许多框架默认 1～2 秒）：没有新消息时，等待通知的请求约 10 秒才返回，提前中断会使新消息延迟。gRPC 客户端须调大 `MaxCallRecvMsgSize`，默认收不到大于 4MB 的消息
+- 停止时同时取消 `Run` 的 ctx 与停止接口，等待中的请求会立即返回
+- 某个 server 断电、没有响应或连不上数据库时，发给它的请求会失败，由使用方的负载均衡避开它
 - 各消费组的提交合并写入，其中一个消费组的进度行被长时间锁住时（如手工修改后没有提交事务），同一 server 上的其他消费组也无法提交，释放后自行恢复
 - 消费者不连接数据库，在业务事务中提交进度时不会报错：须先提交业务事务，再提交进度
-- 不加密时令牌以明文传输，经过不可信的网络时须设置 TLS
 
 ## 监控
 

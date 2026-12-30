@@ -50,11 +50,12 @@ func (c *committer) commit(ctx context.Context, serverID string, commit *consume
 	}
 }
 
+// run 写入收到的提交。ctx 取消后，把已收到的再写入一次才退出。只能调用一次
 func (c *committer) run(ctx context.Context) {
 	defer close(c.stopped)
 	ticker := time.NewTicker(commitInterval)
 	defer ticker.Stop()
-	for {
+	for last := false; !last; {
 		var requests []*commitRequest
 		rows := 0
 		add := func(req *commitRequest) {
@@ -66,24 +67,20 @@ func (c *committer) run(ctx context.Context) {
 		case req := <-c.requests:
 			add(req)
 		case <-ctx.Done():
-			return
 		}
+		last = ctx.Err() != nil
 		for len(c.requests) > 0 && rows < commitRows {
 			add(<-c.requests)
 		}
 		// 各消费者读取进度时所在的数据库实例通常相同，主库切换期间可能不同
 		for serverID, requests := range lo.GroupBy(requests, func(r *commitRequest) string { return r.serverID }) {
-			writeCtx, cancel := context.WithTimeout(ctx, commitTimeout)
+			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
 			c.repo.CommitGroups(writeCtx, serverID, lo.Map(requests, func(r *commitRequest, _ int) *consumerprogress.GroupCommit { return r.GroupCommit }))
 			cancel()
 			for _, r := range requests {
 				close(r.done)
 			}
 		}
-		select {
-		case <-ticker.C:
-		case <-ctx.Done():
-			return
-		}
+		<-ticker.C
 	}
 }

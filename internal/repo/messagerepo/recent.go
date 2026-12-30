@@ -3,6 +3,7 @@ package messagerepo
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -44,7 +45,16 @@ type Recent struct {
 	partitions map[types.PartitionInfo]*recentPartition
 	loaded     []recentBatch // 在内存中的批次，按读取的顺序
 	bytes      int64
-	watchers   map[*Watcher]struct{}
+	evicted    int64         // 此 ID 及之前的批次不在 loaded 中
+	updated    chan struct{} // 有新批次或 reset 时关闭并重建
+
+	stopped chan struct{} // Run 退出后关闭
+}
+
+// Cursor 已读取到的批次。批次的 ID 由数据库分配，因此各个 server 通用
+type Cursor struct {
+	ServerID string
+	ID       int64
 }
 
 type position struct {
@@ -59,6 +69,8 @@ type recentPartition struct {
 }
 
 type recentBatch struct {
+	id        int64
+	key       types.PartitionInfo
 	partition *recentPartition
 	lastSeq   int64
 	count     int
@@ -67,7 +79,7 @@ type recentBatch struct {
 }
 
 func NewRecent(db interfaces.DB) *Recent {
-	return &Recent{mysqlRepo: &mysqlRepo{db: db}, partitions: make(map[types.PartitionInfo]*recentPartition), watchers: make(map[*Watcher]struct{})}
+	return &Recent{mysqlRepo: &mysqlRepo{db: db}, partitions: make(map[types.PartitionInfo]*recentPartition), updated: make(chan struct{}), stopped: make(chan struct{})}
 }
 
 // recentKey 数据库按不区分大小写匹配 Topic，此处保持一致
@@ -75,8 +87,9 @@ func recentKey(topic string, partition uint) types.PartitionInfo {
 	return types.PartitionInfo{Topic: utils.FoldCase(topic), Partition: partition}
 }
 
-// Run 持续读取新转发的消息，直到 ctx 取消
+// Run 持续读取新转发的消息，直到 ctx 取消。只能调用一次
 func (r *Recent) Run(ctx context.Context) {
+	defer close(r.stopped)
 	failed := false
 	for ctx.Err() == nil {
 		start := time.Now()
@@ -141,8 +154,8 @@ func (r *Recent) load(ctx context.Context) (more bool, err error) {
 	}
 	r.loadedAt = start
 	r.evict(start)
-	for w := range r.watchers {
-		w.notify(batches)
+	if len(batches) > 0 {
+		r.wake()
 	}
 	return more, nil
 }
@@ -188,10 +201,8 @@ func (r *Recent) reset(ctx context.Context, start time.Time) error {
 	r.last, r.loadedAt = last, start
 	r.resets++
 	r.partitions = make(map[types.PartitionInfo]*recentPartition)
-	r.loaded, r.bytes = nil, 0
-	for w := range r.watchers {
-		w.notifyAll()
-	}
+	r.loaded, r.bytes, r.evicted = nil, 0, last.ID
+	r.wake()
 	return nil
 }
 
@@ -203,13 +214,14 @@ func (r *Recent) add(b BatchPO, messages []*message.Message, now time.Time) {
 		p = &recentPartition{floor: b.LastSeq - (b.LastID - b.FirstID) - 1}
 		r.partitions[key] = p
 	}
-	if loadSize(b) > recentMaxLoad {
+	size := loadSize(b)
+	if size > recentMaxLoad {
 		p.floor = max(p.floor, b.LastSeq)
-		return
+		size = 0
 	}
 	p.messages = append(p.messages, messages...)
-	r.loaded = append(r.loaded, recentBatch{partition: p, lastSeq: b.LastSeq, count: len(messages), bytes: loadSize(b), at: now})
-	r.bytes += loadSize(b)
+	r.loaded = append(r.loaded, recentBatch{id: b.ID, key: key, partition: p, lastSeq: b.LastSeq, count: len(messages), bytes: size, at: now})
+	r.bytes += size
 }
 
 // evict 移除过期或超出总量的批次。调用时须持有 mu
@@ -220,12 +232,15 @@ func (r *Recent) evict(now time.Time) {
 		b.partition.messages = slices.Delete(b.partition.messages, 0, b.count)
 		b.partition.floor = max(b.partition.floor, b.lastSeq)
 		r.bytes -= b.bytes
+		r.evicted = b.id
 	}
 	r.loaded = slices.Delete(r.loaded, 0, n)
 }
 
-func (r *Recent) FetchBatch(ctx context.Context, serverID string, requests []message.FetchRequest) (messages []*message.Message, unread bool, err error) {
-	messages, unread, before := r.fetch(serverID, requests)
+// FetchBatch 同 message.Repo 的 FetchBatch。known 为消费者已收到通知的位置，可能来自其他 server：此处尚未读取到时须查询数据库，
+// 否则消费者以为没有新消息，要等到下一次空闲检查
+func (r *Recent) FetchBatch(ctx context.Context, serverID string, known Cursor, requests []message.FetchRequest) (messages []*message.Message, unread bool, err error) {
+	messages, unread, before := r.fetch(serverID, known, requests)
 	if before == nil {
 		return messages, unread, nil
 	}
@@ -243,11 +258,11 @@ type floors struct {
 }
 
 // fetch 从内存中拉取。需要查询数据库时 before 不为空
-func (r *Recent) fetch(serverID string, requests []message.FetchRequest) (messages []*message.Message, unread bool, before *floors) {
+func (r *Recent) fetch(serverID string, known Cursor, requests []message.FetchRequest) (messages []*message.Message, unread bool, before *floors) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	hit := serverID == r.last.ServerID && time.Since(r.loadedAt) < recentStale
+	hit := serverID == r.last.ServerID && time.Since(r.loadedAt) < recentStale && (known.ServerID != serverID || known.ID <= r.last.ID)
 	before = &floors{resets: r.resets, known: make(map[types.PartitionInfo]int64, len(requests))}
 	pages, refs := make([][]*message.Message, len(requests)), make([][]messageRef, len(requests))
 	for i, req := range requests {
@@ -313,68 +328,39 @@ func (r *Recent) learn(serverID string, before *floors, requests []message.Fetch
 	}
 }
 
-// Watcher 接收若干分区的新消息通知
-type Watcher struct {
-	r          *Recent
-	partitions map[types.PartitionInfo]types.PartitionInfo // 键为 recentKey
+// Wait 等待 partitions 在 after 之后有新消息，直到 ctx 到期。next 用于下次调用，可以换用其他 server。
+// all 表示不确定哪些分区有新消息：首次调用、after 之后的批次已不在内存中，或数据库实例已变化、丢失了最近的批次
+func (r *Recent) Wait(ctx context.Context, after Cursor, partitions []types.PartitionInfo) (next Cursor, changed []types.PartitionInfo, all bool, err error) {
+	wanted := lo.KeyBy(partitions, func(p types.PartitionInfo) types.PartitionInfo { return recentKey(p.Topic, p.Partition) })
+	for resets := -1; ; {
+		r.mu.Lock()
+		next = Cursor{ServerID: r.last.ServerID, ID: r.last.ID}
+		all = after.ServerID != next.ServerID || after.ID < r.evicted || resets >= 0 && resets != r.resets
+		for i := len(r.loaded) - 1; i >= 0 && r.loaded[i].id > after.ID; i-- {
+			if p, ok := wanted[r.loaded[i].key]; ok {
+				changed = append(changed, p)
+			}
+		}
+		updated := r.updated
+		resets = r.resets
+		r.mu.Unlock()
 
-	ch      chan struct{}
-	pending map[types.PartitionInfo]struct{} // 由 Recent.mu 保护
-	all     bool                             // 同上
-}
-
-// Watch 开始监听，不再使用时须 Close
-func (r *Recent) Watch(partitions []types.PartitionInfo) *Watcher {
-	w := &Watcher{
-		r:          r,
-		partitions: lo.KeyBy(partitions, func(p types.PartitionInfo) types.PartitionInfo { return recentKey(p.Topic, p.Partition) }),
-		ch:         make(chan struct{}, 1),
-		pending:    make(map[types.PartitionInfo]struct{}),
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.watchers[w] = struct{}{}
-	return w
-}
-
-// C 有通知时可读，之后调用 Take
-func (w *Watcher) C() <-chan struct{} { return w.ch }
-
-// Take 返回上次调用之后有新消息的分区；为空表示不确定是哪些
-func (w *Watcher) Take() []types.PartitionInfo {
-	w.r.mu.Lock()
-	defer w.r.mu.Unlock()
-	partitions, all := lo.Keys(w.pending), w.all
-	clear(w.pending)
-	if w.all = false; all {
-		return nil
-	}
-	return partitions
-}
-
-func (w *Watcher) Close() {
-	w.r.mu.Lock()
-	defer w.r.mu.Unlock()
-	delete(w.r.watchers, w)
-}
-
-func (w *Watcher) notify(batches []BatchPO) {
-	for _, b := range batches {
-		if p, ok := w.partitions[recentKey(b.Topic, b.Partition)]; ok {
-			w.pending[p] = struct{}{}
-			w.wake()
+		if next.ServerID != "" && (all || len(changed) > 0) {
+			return next, lo.Uniq(changed), all, nil
+		}
+		select {
+		case <-updated:
+		case <-r.stopped:
+			return next, nil, false, errors.New("the server is stopping")
+		case <-ctx.Done():
+			// 其他 server 读到的批次，这里一直没有读到：最近的批次已丢失
+			return next, nil, next.ID < after.ID, nil
 		}
 	}
 }
 
-func (w *Watcher) notifyAll() {
-	w.all = true
-	w.wake()
-}
-
-func (w *Watcher) wake() {
-	select {
-	case w.ch <- struct{}{}:
-	default:
-	}
+// wake 唤醒 Wait。调用时须持有 mu
+func (r *Recent) wake() {
+	close(r.updated)
+	r.updated = make(chan struct{})
 }

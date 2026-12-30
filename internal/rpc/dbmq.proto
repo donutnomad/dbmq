@@ -1,24 +1,40 @@
 syntax = "proto3";
 
-// dbmqserver 与 dbmqclient 之间的协议。所有调用都可以安全地重试。
-// 与消费者直接连接数据库时的仓储接口一一对应，语义见 internal/domain 中各 Repo 的说明
+// dbmqclient 与 dbmqserver 之间的协议，由使用方的 gRPC、HTTP 等接口传输。
+// 所有请求都可以安全地重试，也可以由任意一个 server 处理。
+// 与消费者直接连接数据库时的仓储接口对应，语义见 internal/domain 中各 Repo 的说明
 package dbmq.v1;
 
 option go_package = "github.com/donutnomad/dbmq/internal/rpc";
 
-service Broker {
-  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
-  rpc Leave(LeaveRequest) returns (LeaveResponse);
-  rpc GetProgress(GetProgressRequest) returns (GetProgressResponse);
-  // 登记尚无进度的分区的起始位置
-  rpc RegisterProgress(RegisterProgressRequest) returns (RegisterProgressResponse);
-  // 数据库实例已变化或进度已回退时返回 ABORTED，消费者须重新读取进度
-  rpc Commit(CommitRequest) returns (CommitResponse);
-  rpc GetLatestSeqs(GetLatestSeqsRequest) returns (GetLatestSeqsResponse);
-  // 数据库实例已变化时返回 ABORTED，消费者须重新读取进度
-  rpc Fetch(FetchRequest) returns (FetchResponse);
-  // 持续返回有新消息的分区。第一个响应为空，表示已开始监听，之前到达的消息不会通知
-  rpc Watch(WatchRequest) returns (stream WatchResponse);
+// 只设置其中一个
+message Request {
+  HeartbeatRequest heartbeat = 1;
+  LeaveRequest leave = 2;
+  GetProgressRequest progress = 3;
+  RegisterProgressRequest register = 4; // 登记尚无进度的分区的起始位置
+  CommitRequest commit = 5;
+  GetLatestSeqsRequest latest = 6;
+  FetchRequest fetch = 7;
+  WaitRequest wait = 8;
+}
+
+// 只设置与请求对应的一个；没有内容的不设置
+message Response {
+  enum Status {
+    UNSPECIFIED = 0; // 不是 server 的响应，如空的内容
+    OK = 1;
+    FAILED = 2;
+    LOST = 3; // 数据库实例已变化或进度已回退，消费者须重新读取进度
+  }
+  Status status = 1;
+  string error = 2;
+  HeartbeatResponse heartbeat = 3;
+  GetProgressResponse progress = 4;
+  CommitResponse commit = 5;
+  GetLatestSeqsResponse latest = 6;
+  FetchResponse fetch = 7;
+  WaitResponse wait = 8;
 }
 
 message Partition {
@@ -45,8 +61,6 @@ message LeaveRequest {
   string consumer_id = 2;
 }
 
-message LeaveResponse {}
-
 message GetProgressRequest {
   string group_id = 1;
   repeated Partition partitions = 2;
@@ -68,8 +82,6 @@ message RegisterProgressRequest {
   uint32 generation_id = 2;
   repeated Progress progress = 3;
 }
-
-message RegisterProgressResponse {}
 
 message CommitRequest {
   message Offset {
@@ -107,6 +119,7 @@ message FetchRequest {
   }
   string server_id = 1;
   repeated Position positions = 2;
+  Cursor known = 3; // 最近一次 WaitResponse.next：server 尚未读取到此处时直接查询数据库
 }
 
 message Message {
@@ -124,10 +137,20 @@ message FetchResponse {
   bool unread = 2; // 还有没读完的
 }
 
-message WatchRequest {
-  repeated Partition partitions = 1;
+// 已读取到的批次。批次的 ID 由数据库分配，因此各个 server 通用
+message Cursor {
+  string server_id = 1;
+  int64 batch_id = 2;
 }
 
-message WatchResponse {
-  repeated Partition partitions = 1;
+// 等待分区在 after 之后有新消息，一段时间内没有时返回空的响应
+message WaitRequest {
+  Cursor after = 1; // 上次的 next，首次为空
+  repeated Partition partitions = 2;
+}
+
+message WaitResponse {
+  Cursor next = 1;
+  bool all = 2; // 不确定哪些分区有新消息，须全部检查
+  repeated Partition changed = 3;
 }
