@@ -38,6 +38,10 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/resolver"
+	"google.golang.org/grpc/resolver/manual"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -247,6 +251,46 @@ func TestServer_Hangs(t *testing.T) {
 		require.Eventually(t, func() bool { return len(received.missing(sent)) == 0 }, 40*time.Second, 20*time.Millisecond)
 		t.Logf("延迟 %.2f 秒", time.Since(start).Seconds())
 	}
+}
+
+// 使用方自己建立连接、由注册中心提供地址时，地址变化后通知与拉取都改用新的 server，即使原来的仍在运行。
+func TestServer_ExistingConn(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 2, nil)
+	first, _ := startServer(t, dbmqserver.Config{DB: db, Token: "secret"})
+	second, _ := startServer(t, dbmqserver.Config{DB: db, Token: "secret"})
+	proxy, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	freeze := forward(t, proxy, first)
+
+	registry := manual.NewBuilderWithScheme("registry")
+	registry.InitialState(resolver.State{Addresses: []resolver.Address{{Addr: proxy.Addr().String()}}})
+	conn, err := grpc.NewClient("registry:///dbmq", append(dbmqclient.DialOptions(),
+		grpc.WithResolvers(registry), grpc.WithTransportCredentials(insecure.NewCredentials()))...)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, conn.Close(), "Client.Close 不应关闭使用方的连接") })
+	c := startRemote(t, newClient(t, dbmqclient.Config{Conn: conn, Token: "secret"}), dbmq.ConsumerConfig{GroupID: "g"}, "t")
+	received := collect(t, c)
+	waitReady(t, c)
+	p := newProducer(t, db)
+	sent := send(t, p, "t", 10)
+	require.Eventually(t, func() bool { return len(received.missing(sent)) == 0 }, 20*time.Second, 50*time.Millisecond)
+
+	registry.UpdateState(resolver.State{Addresses: []resolver.Address{{Addr: second}}})
+	time.Sleep(2 * time.Second)
+	freeze() // 若仍在接收原来的 server 的通知，此后要等到空闲检查才发现新消息
+	slow := 0
+	for range 5 {
+		start := time.Now()
+		sent = append(sent, send(t, p, "t", 1)...)
+		require.Eventually(t, func() bool { return len(received.missing(sent)) == 0 }, 20*time.Second, 10*time.Millisecond)
+		if took := time.Since(start); took > 1500*time.Millisecond {
+			slow++
+			t.Logf("延迟 %s", took)
+		}
+	}
+	assert.LessOrEqual(t, slow, 1, "没有改为接收新 server 的通知") // 数据库偶尔停顿
 }
 
 // 从任意位置拉取时，经由内存得到的消息与直接查询数据库的相同。

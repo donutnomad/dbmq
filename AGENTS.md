@@ -132,6 +132,7 @@ cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 - 合并的提交与读取的一页都有大小上限，**不要去掉或明显调大**：在时限内完不成时会整批重来，一直没有进展
 - 客户端只使用其中一个 server（`pick_first`），**不要改为轮流使用**：各 server 读到新消息的时刻略有先后，收到通知后可能拉取不到，要多等一次空闲检查
 - 客户端须设置重连间隔的上限与接收消息的大小：gRPC 默认最长等 2 分钟才重连，默认拒收大于 4MB 的响应
+- 地址变化而换用其他 server 时，gRPC 会保留原连接上的流，因此 `Client.watch` 在连接状态变化时须主动结束监听，否则收到的一直是原来的 server 的通知
 
 ## 主库故障切换
 
@@ -198,8 +199,9 @@ cd dashboard-ui && npm run dev           # 前端开发，lint 用 npm run lint
 
 - 消费组较多时使用：`cmd/dbmq-server` 可独立运行，也可以在自己的程序中使用 `dbmqserver` 包。自带协调器，不需要另外部署；至少运行两个
 - 消费者用 `dbmqclient.New` 与 `Client.NewConsumer` 代替 `dbmq.NewConsumer`，其余代码不变。可以逐个服务切换，与直接连接数据库的消费者可同时存在；后者启用了 Redis 通知的，`Config.Coordinator.Redis` 也须设置
+- `dbmqclient.Config` 的 `Addrs` 与 `Conn` 二选一。地址来自 Nacos 等注册中心时，自行用 `grpc.NewClient` 建立连接并传入 `Conn`，须带上 `dbmqclient.DialOptions()`，且不能使用轮询等负载均衡。`dbmq-server` 不会自动注册，须自行登记，或在自己的程序中使用 `dbmqserver` 包并注册
 - server 正常停止时，消费者立即改用其他的；server 所在主机断电时约需 15 秒，因此 `HeartbeatTimeout` 不要小于默认值
-- 某个 server 自己连不上数据库而进程仍在运行时，连着它的消费者不会改用其他的，要等它恢复或停止它
+- 某个 server 自己连不上数据库而进程仍在运行时，连着它的消费者不会改用其他的，要等它恢复、停止它或从注册中心中去掉它
 - 各消费组的提交合并写入，其中一个消费组的进度行被长时间锁住时（如手工修改后没有提交事务），同一 server 上的其他消费组也无法提交，释放后自行恢复
 - 消费者不连接数据库，在业务事务中提交进度时不会报错：须先提交业务事务，再提交进度
 - 不加密时令牌以明文传输，经过不可信的网络时须设置 TLS
