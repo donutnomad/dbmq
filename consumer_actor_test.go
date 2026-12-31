@@ -1288,6 +1288,26 @@ func TestConsumerActor_CommitSync(t *testing.T) {
 	})
 }
 
+// 提交超时返回后，使用方可以复用传入的切片：之后放入的消息尚未处理，不能被当作已确认，否则会丢失
+func TestConsumerActor_CommitMessages_SliceReused(t *testing.T) {
+	mocks := newMockConsumerRepos()
+	actor := NewConsumerActor(ConsumerConfig{GroupID: "test-group"},
+		WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message))
+	actor.assignment = []types.PartitionInfo{{Topic: "test-topic"}}
+
+	batch := []ConsumerMessage{{Topic: "test-topic", ID: 10, Seq: 10}}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, actor.commitMessages(ctx, batch), context.DeadlineExceeded, "主循环尚未运行，应超时")
+	batch[0] = ConsumerMessage{Topic: "test-topic", ID: 20, Seq: 20}
+
+	actor.Start()
+	defer actor.Close()
+	require.NoError(t, actor.CommitSync(context.Background()))
+	require.Len(t, mocks.progress.batchCommitCalls, 1)
+	assert.Equal(t, int64(10), mocks.progress.batchCommitCalls[0].consumedIds[types.PartitionInfo{Topic: "test-topic"}])
+}
+
 func TestConsumerActor_IsReady(t *testing.T) {
 	t.Run("returns false when not in Ready state", func(t *testing.T) {
 		mocks := newMockConsumerRepos()

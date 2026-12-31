@@ -1122,7 +1122,8 @@ func (a *ConsumerActor) commitMessages(ctx context.Context, messages []ConsumerM
 	if a.inUserTx(ctx) {
 		return errInTransaction
 	}
-	if err := a.do(ctx, func() { a.handleUpdateOffsets(ackedOf(messages)) }); err != nil {
+	offsets := ackedOf(messages) // 不能在主循环中读取 messages：ctx 到期后已返回，使用方可能正在复用它
+	if err := a.do(ctx, func() { a.handleUpdateOffsets(offsets) }); err != nil {
 		return err
 	}
 	return a.commit(ctx)
