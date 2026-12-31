@@ -99,7 +99,7 @@ func (b *broker) call(ctx context.Context, req *rpc.Request) (*rpc.Response, err
 // receive 接收新消息通知，见 notify.Receive
 func (b *broker) receive(ctx context.Context, partitions []types.PartitionInfo, ready func(), notify func(types.PartitionInfo)) error {
 	req := &rpc.WaitRequest{Partitions: rpc.ToPartitions(partitions)}
-	for {
+	for ctx.Err() == nil { // transport 可能在取消后仍返回成功
 		waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
 		resp, err := b.call(waitCtx, &rpc.Request{Wait: req})
 		cancel()
@@ -117,4 +117,5 @@ func (b *broker) receive(ctx context.Context, partitions []types.PartitionInfo, 
 		}
 		gt.SleepCtx(ctx, b.interval) // 在此期间消费者也不会再次拉取
 	}
+	return ctx.Err()
 }
