@@ -384,6 +384,32 @@ func openTransactions(t *testing.T, db *gorm.DB) (n int64) {
 	return n
 }
 
+// 批量创建时，其中一部分失败不影响其他的。
+func TestAdmin_CreateTopicsPartialFailure(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "exists", 1, nil)
+	admin := dbmq.NewAdminClient(db)
+	results := admin.CreateTopics(bg, []dbmq.NewTopicRequest{
+		{Name: "a", NumPartitions: 2}, {Name: "exists", NumPartitions: 1}, {Name: "", NumPartitions: 1}, {Name: "b", NumPartitions: 3},
+	}).Results
+	require.Len(t, results, 4)
+	var exists *dbmq.ErrTopicAlreadyExists
+	var invalid *dbmq.ErrInvalidTopic
+	assert.NoError(t, results[0].Error)
+	assert.ErrorAs(t, results[1].Error, &exists)
+	assert.ErrorAs(t, results[2].Error, &invalid)
+	assert.NoError(t, results[3].Error)
+
+	names, err := admin.ListTopics(bg)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"a", "b", "exists"}, names)
+	desc, err := admin.DescribeTopics(bg, []string{"a", "b"})
+	require.NoError(t, err)
+	assert.Equal(t, 2, desc["a"].NumPartitions)
+	assert.Equal(t, 3, desc["b"].NumPartitions)
+}
+
 // 会被其他实例等待的事务空闲过久时，MySQL 必须断开它并释放行锁；正常结束的事务不得改变连接的会话设置。
 func TestGuarded_ReleasesOrphanLocks(t *testing.T) {
 	t.Parallel()

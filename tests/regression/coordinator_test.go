@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/donutnomad/dbmq/internal/types"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -341,4 +343,54 @@ func TestGroup_DeletedThenStaleCommit(t *testing.T) {
 	require.NoError(t, err)
 	assert.Greater(t, next, fresh)
 	assert.Greater(t, fresh+7, stale)
+}
+
+// 消费途中由 1 个消费者扩容到 3 个，再依次停止，所有消息都要收到。
+func TestRebalance_NoLossWhileScaling(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 4, nil)
+	startCoordinator(t, db)
+	var mu sync.Mutex
+	got := map[int64]bool{}
+	start := func(id string) (stop func()) {
+		c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g", ClientID: id}, "t")
+		ctx, cancel := context.WithCancel(bg)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = c.PollLoop(ctx, pollWait, func(ms []dbmq.ConsumerMessage) {
+				mu.Lock()
+				for _, n := range numbersOf(ms) {
+					got[n] = true
+				}
+				mu.Unlock()
+				_ = c.CommitMessages(bg, ms...) // 失败的会再次投递
+			})
+		}()
+		waitReady(t, c)
+		stop = sync.OnceFunc(func() { cancel(); <-done; c.Close() })
+		t.Cleanup(stop)
+		return stop
+	}
+
+	var sent []int64
+	p := newProducer(t, db)
+	sending := func() { sent = append(sent, sendBatch(t, p, "t", 200)...) }
+	sending()
+	stopA := start("a")
+	sending()
+	stopB := start("b")
+	sending()
+	start("c")
+	sending()
+	stopA()
+	sending()
+	stopB()
+	sending()
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return lo.EveryBy(sent, func(n int64) bool { return got[n] })
+	}, readyTimeout, 100*time.Millisecond, "有消息没有收到")
 }

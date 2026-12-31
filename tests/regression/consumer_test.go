@@ -200,6 +200,32 @@ func TestHeartbeat_LocMismatch(t *testing.T) {
 	}
 }
 
+// 心跳行被误删后，消费者重建它，并重新分到分区，之后继续消费。
+func TestHeartbeat_RowDeleted(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 2, nil)
+	startCoordinator(t, db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g", ClientID: "c"}, "t")
+	waitReady(t, c)
+	deleted := db.Exec("DELETE FROM mq_consumer_heartbeats WHERE consumer_id = 'c'")
+	require.NoError(t, deleted.Error)
+	require.EqualValues(t, 1, deleted.RowsAffected)
+
+	require.Eventually(t, func() bool { return !c.IsReady() }, readyTimeout, 5*time.Millisecond, "没有发现心跳行被删除")
+	sent := sendBatch(t, newProducer(t, db), "t", 10)
+	got := map[int64]bool{}
+	require.Eventually(t, func() bool {
+		ms, err := c.Poll(bg, pollWait)
+		if err == nil && c.CommitMessages(bg, ms...) == nil {
+			for _, n := range numbersOf(ms) {
+				got[n] = true
+			}
+		}
+		return len(got) == len(sent)
+	}, readyTimeout, 50*time.Millisecond, "没有恢复消费")
+}
+
 // 单次拉取的消息体总量有上限，否则大消息积压时每次拉取都会超时，永远无法消费。
 func TestFetch_LimitedBySize(t *testing.T) {
 	t.Parallel()

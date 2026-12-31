@@ -561,6 +561,24 @@ func TestAPI_ConsumerWithManyPartitions(t *testing.T) {
 	group, err := q.GetConsumerGroupExtended(bg, "b")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"1", "2"}, lo.Map(group.Members, func(m query.ConsumerMemberExtended, _ int) string { return m.ConsumerID }))
+
+	// 主动下线的不计入成员
+	members := func() (extended, metrics []string, state string) {
+		e, err := q.GetConsumerGroupExtended(bg, "a")
+		require.NoError(t, err)
+		m, err := q.GetConsumerGroupMetrics(bg, "a")
+		require.NoError(t, err)
+		return lo.Map(e.Members, func(m query.ConsumerMemberExtended, _ int) string { return m.ConsumerID }),
+			lo.Map(m.Members, func(m query.ConsumerMemberMetrics, _ int) string { return m.ConsumerID }), m.State
+	}
+	extended, metrics, _ := members()
+	assert.Equal(t, []string{"4"}, extended)
+	assert.Equal(t, []string{"4"}, metrics)
+	require.NoError(t, db.Exec("UPDATE mq_consumer_heartbeats SET offline = 1 WHERE group_id = 'a'").Error)
+	extended, metrics, state := members()
+	assert.Empty(t, extended)
+	assert.Empty(t, metrics)
+	assert.Equal(t, "Dead", state)
 	for _, path := range []string{"/consumers", "/consumer-groups", "/consumer-groups/b/extended", "/dashboard/data"} {
 		assert.Equal(t, http.StatusOK, newAPI(t, db)("GET", path, "", nil), path)
 	}

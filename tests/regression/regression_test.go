@@ -150,6 +150,17 @@ func TestAssignment_ManualPrefixIsExclusiveAndComplete(t *testing.T) {
 
 	all := append(assignment(t, db, "g", "host1:a"), assignment(t, db, "g", "host1:b")...)
 	assert.ElementsMatch(t, []string{"t/0", "t/1", "t/2"}, all, "每个分区应恰好分配给一个消费者")
+
+	// 修改规则后重新分配
+	require.NoError(t, db.Exec("UPDATE mq_manual_partition_assignments SET consumer_id_pattern = 'host1:b'").Error)
+	for i := range uint(2) {
+		require.NoError(t, db.Create(&manualassignmentrepo.AssignmentPO{
+			GroupID: "g", ConsumerIDPattern: "host1:b", Topic: "t", Partition: i + 1, CreatedAt: now, UpdatedAt: now,
+		}).Error)
+	}
+	require.Eventually(t, func() bool {
+		return len(assignment(t, db, "g", "host1:a")) == 0 && len(assignment(t, db, "g", "host1:b")) == 3
+	}, readyTimeout, 100*time.Millisecond)
 }
 
 // 自动提交模式下，已 Acknowledge 的消息不应在下次自动提交前被反复投递。
@@ -347,13 +358,14 @@ func TestBody_DeliveredVerbatim(t *testing.T) {
 
 	want := []string{`{"b": 1,"a":1.10, "a":2}`, ` {"s":"\u4e2d文😀<"} `, `18446744073709551616`, `null`, ``}
 	for _, body := range want {
-		_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Value: []byte(body)})
+		_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Key: "键 k", Value: []byte(body)})
 		require.NoError(t, err)
 	}
 	var got []string
 	require.Eventually(t, func() bool {
 		ms := poll(t, c)
 		for _, m := range ms {
+			assert.Equal(t, "键 k", m.Key)
 			got = append(got, string(m.Value))
 			require.NoError(t, c.CommitMessage(bg, m))
 		}
