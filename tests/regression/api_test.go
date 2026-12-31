@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -214,21 +215,21 @@ func TestAPI_TableStatsNotCached(t *testing.T) {
 	db := newDB(t)
 	createTopic(t, db, "t", 1, nil)
 	stats := query.NewClusterQuery(db)
-	before, err := stats.GetMessageTableStats(bg)
+	before, err := stats.GetClusterMetrics(bg)
 	require.NoError(t, err)
 	p := newProducer(t, db)
 	sendBatch(t, p, "t", 5000)
 	relayAll(t, db)
 	require.Eventually(t, func() bool { // InnoDB 在写入后约 10 秒内重新统计
-		after, err := stats.GetMessageTableStats(bg)
-		return err == nil && after.EstimatedRows > before.EstimatedRows+3000
+		after, err := stats.GetClusterMetrics(bg)
+		return err == nil && after.SizeBytes > before.SizeBytes+200_000
 	}, 30*time.Second, 500*time.Millisecond)
 
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
 	var expiry int
-	_, err = stats.GetMessageTableStats(bg)
+	_, err = stats.GetClusterMetrics(bg)
 	require.NoError(t, err)
 	require.NoError(t, db.Raw("SELECT @@SESSION.information_schema_stats_expiry").Scan(&expiry).Error)
 	assert.Equal(t, 86400, expiry)
@@ -382,6 +383,47 @@ func TestAPI_LagWithoutProgress(t *testing.T) {
 	assert.EqualValues(t, 20, cluster.TotalMessages)
 	assert.EqualValues(t, 2, cluster.PendingMessages)
 	assert.Positive(t, cluster.TotalSizeBytes)
+	var stats dbmqapi.DBMQStatsResp
+	var dashboard dbmqapi.DashboardDataResp
+	require.Equal(t, http.StatusOK, call("GET", "/stats", "", &stats))
+	require.Equal(t, http.StatusOK, call("GET", "/dashboard/data", "", &dashboard))
+	assert.Equal(t, cluster, stats.Cluster)
+	assert.Equal(t, cluster, dashboard.Stats.Cluster)
+}
+
+// 各接口返回的分区统计应当一致，没有消息的分区也要列出。
+func TestAPI_PartitionStats(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 3, nil)
+	createTopic(t, db, "empty", 1, nil)
+	p := newProducer(t, db)
+	for i := range 20 {
+		_, err := p.Send(bg, dbmq.ProducerMessage{Topic: "t", Key: strconv.Itoa(i % 2), Value: []byte("1")})
+		require.NoError(t, err)
+	}
+	relayAll(t, db)
+
+	call := newAPI(t, db)
+	var topics []dbmqapi.TopicResp
+	var topic dbmqapi.TopicResp
+	require.Equal(t, http.StatusOK, call("GET", "/topics?includePartitionStats=true", "", &topics))
+	require.Equal(t, http.StatusOK, call("GET", "/topics/t", "", &topic))
+	byName := lo.KeyBy(topics, func(t dbmqapi.TopicResp) string { return t.Name })
+	assert.Equal(t, topic, byName["t"])
+	assert.Equal(t, []dbmqapi.PartitionStats{{FirstMessageID: -1, LastMessageID: -1}}, byName["empty"].PartitionStats)
+
+	require.Len(t, topic.PartitionStats, 3)
+	assert.EqualValues(t, 20, topic.MessageCount)
+	var messages int64
+	for i, stats := range topic.PartitionStats {
+		var single dbmqapi.PartitionStats
+		require.Equal(t, http.StatusOK, call("GET", fmt.Sprintf("/topics/t/partitions/%d/stats", i), "", &single))
+		assert.Equal(t, stats, single)
+		assert.Equal(t, stats.MessageCount > 0, stats.CreatedAt != "" && stats.UpdatedAt != "", i)
+		messages += stats.MessageCount
+	}
+	assert.EqualValues(t, 20, messages)
 }
 
 // 搜索内容中的 LIKE 通配符与反斜杠须按原样匹配。
@@ -515,25 +557,54 @@ func TestAPI_GroupMembers(t *testing.T) {
 	startCoordinator(t, db)
 	c := startConsumer(t, dbmq.ConsumerConfig{DB: db, GroupID: "g"}, "t")
 	waitReady(t, c)
-	type member struct {
-		MemberID, Status string
-		GenerationID     int
-		SubscribedTopics []string
-		Assignment       map[string][]int
+	c.Close()
+	// 固定心跳时间，否则两次请求之间会变化。crashed 没有下线，但心跳已超时
+	for id, h := range map[string]struct {
+		offline bool
+		age     int
+	}{"online": {false, 0}, "crashed": {false, 600}, "stopped": {true, 0}, "old": {false, 7200}} {
+		require.NoError(t, db.Exec(`INSERT INTO mq_consumer_heartbeats (group_id, consumer_id, generation_id, subscribed_topics, assigned_partitions, offline, last_heartbeat)
+			VALUES ('g', ?, 5, '["t"]', '[{"Topic":"t","Partition":0}]', ?, NOW(3) - INTERVAL ? SECOND)`, id, h.offline, h.age).Error)
 	}
-	type group struct{ Members []member }
-	var groups []group
-	var extended group
+
 	call := newAPI(t, db)
-	call("GET", "/topics/t/consumer-groups", "", &groups)
-	call("GET", "/consumer-groups/g/extended", "", &extended)
-	require.Len(t, groups, 1)
-	require.Len(t, extended.Members, 1)
-	require.Equal(t, extended.Members, groups[0].Members)
-	m := groups[0].Members[0]
-	require.NotZero(t, m.GenerationID)
-	m.GenerationID = 0
-	require.Equal(t, member{MemberID: c.ID(), Status: "online", SubscribedTopics: []string{"t"}, Assignment: map[string][]int{"t": {0}}}, m)
+	var consumers []dbmqapi.ConsumerResp
+	var byTopic, list []dbmqapi.ConsumerGroupResp
+	var group, extended dbmqapi.ConsumerGroupResp
+	require.Equal(t, http.StatusOK, call("GET", "/consumers", "", &consumers))
+	require.Equal(t, http.StatusOK, call("GET", "/topics/t/consumer-groups", "", &byTopic))
+	require.Equal(t, http.StatusOK, call("GET", "/consumer-groups", "", &list))
+	require.Equal(t, http.StatusOK, call("GET", "/consumer-groups/g", "", &group))
+	require.Equal(t, http.StatusOK, call("GET", "/consumer-groups/g/extended", "", &extended))
+	require.Len(t, byTopic, 1)
+	require.Len(t, list, 1)
+	status := func(members []dbmqapi.ConsumerMemberDTO) map[string]string {
+		return lo.SliceToMap(members, func(m dbmqapi.ConsumerMemberDTO) (string, string) { return m.MemberID, m.Status })
+	}
+	all := lo.Map(consumers, func(c dbmqapi.ConsumerResp, _ int) dbmqapi.ConsumerMemberDTO { return c.ConsumerMemberDTO })
+	for _, members := range [][]dbmqapi.ConsumerMemberDTO{all, group.Members, extended.Members, byTopic[0].Members} {
+		for i := range members { // 每次请求都重新校正时钟，精确到秒时可能相差 1 秒
+			assert.NotEmpty(t, members[i].LastHeartbeat)
+			members[i].LastHeartbeat = ""
+		}
+	}
+	assert.Equal(t, map[string]string{c.ID(): "offline", "online": "online", "crashed": "timeout", "stopped": "offline", "old": "timeout"}, status(all))
+	assert.Equal(t, map[string]string{"online": "online", "crashed": "timeout"}, status(group.Members))
+	assert.Equal(t, group, extended)
+	assert.NotEmpty(t, group.LastActivity)
+	assert.Equal(t, map[string]string{"online": "online"}, status(byTopic[0].Members))
+	for _, g := range []dbmqapi.ConsumerGroupResp{group, byTopic[0], list[0]} {
+		assert.Equal(t, "Active", g.State)
+		assert.Equal(t, 1, g.MemberCount)
+	}
+	assert.Equal(t, group.PartitionLags, byTopic[0].PartitionLags)
+
+	online, _ := lo.Find(group.Members, func(m dbmqapi.ConsumerMemberDTO) bool { return m.MemberID == "online" })
+	assert.Equal(t, byTopic[0].Members[0], online)
+	assert.Contains(t, all, online)
+	assert.Equal(t, 5, online.GenerationID)
+	assert.Equal(t, []string{"t"}, online.SubscribedTopics)
+	assert.Equal(t, map[string][]int{"t": {0}}, online.Assignment)
 }
 
 // 单个消费者持有数千个分区时，一行心跳就超过 sort_buffer_size，由数据库排序会报错 1038。
@@ -556,28 +627,22 @@ func TestAPI_ConsumerWithManyPartitions(t *testing.T) {
 	q := query.NewConsumerQuery(interfaces.Plain(db))
 	consumers, err := q.GetAllConsumers(bg)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"4", "1", "2", "3"}, lo.Map(consumers, func(c query.ConsumerMetrics, _ int) string { return c.ConsumerID }))
-	assert.Len(t, consumers[0].Assignment, 8000)
-	group, err := q.GetConsumerGroupExtended(bg, "b")
-	require.NoError(t, err)
-	assert.Equal(t, []string{"1", "2"}, lo.Map(group.Members, func(m query.ConsumerMemberExtended, _ int) string { return m.ConsumerID }))
-
+	assert.Equal(t, []string{"4", "1", "2", "3"}, lo.Map(consumers, func(c query.ConsumerMember, _ int) string { return c.ConsumerID }))
+	assert.Len(t, consumers[0].Assignment["orders-created"], 8000)
 	// 主动下线的不计入成员
-	members := func() (extended, metrics []string, state string) {
-		e, err := q.GetConsumerGroupExtended(bg, "a")
+	members := func(group string) (ids []string, state string) {
+		m, err := q.GetConsumerGroupMetrics(bg, group)
 		require.NoError(t, err)
-		m, err := q.GetConsumerGroupMetrics(bg, "a")
-		require.NoError(t, err)
-		return lo.Map(e.Members, func(m query.ConsumerMemberExtended, _ int) string { return m.ConsumerID }),
-			lo.Map(m.Members, func(m query.ConsumerMemberMetrics, _ int) string { return m.ConsumerID }), m.State
+		return lo.Map(m.Members, func(m query.ConsumerMember, _ int) string { return m.ConsumerID }), m.State
 	}
-	extended, metrics, _ := members()
-	assert.Equal(t, []string{"4"}, extended)
-	assert.Equal(t, []string{"4"}, metrics)
+	ids, _ := members("b")
+	assert.Equal(t, []string{"1", "2"}, ids)
+	ids, state := members("a")
+	assert.Equal(t, []string{"4"}, ids)
+	assert.Equal(t, "Active", state)
 	require.NoError(t, db.Exec("UPDATE mq_consumer_heartbeats SET offline = 1 WHERE group_id = 'a'").Error)
-	extended, metrics, state := members()
-	assert.Empty(t, extended)
-	assert.Empty(t, metrics)
+	ids, state = members("a")
+	assert.Empty(t, ids)
 	assert.Equal(t, "Dead", state)
 	for _, path := range []string{"/consumers", "/consumer-groups", "/consumer-groups/b/extended", "/dashboard/data"} {
 		assert.Equal(t, http.StatusOK, newAPI(t, db)("GET", path, "", nil), path)

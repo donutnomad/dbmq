@@ -8,6 +8,7 @@ import (
 
 	"github.com/donutnomad/dbmq/internal/domain/heartbeat"
 	"github.com/donutnomad/dbmq/internal/query"
+	"github.com/samber/lo"
 )
 
 // defaultStaleDays 默认 stale 判定阈值：已消费消息时间与最新消息时间至少相差多少天。
@@ -51,62 +52,52 @@ func NewConsumerGroupAPI(deps *Deps) ConsumerGroupAPI {
 	return &consumerGroupAPI{deps: deps}
 }
 
-func buildPartitionLagResponses(lags []query.PartitionLagMetrics) []PartitionLagResp {
-	partitionLags := make([]PartitionLagResp, len(lags))
-	for i, lag := range lags {
-		partitionLags[i] = PartitionLagResp{
-			Topic:              lag.Topic,
-			Partition:          lag.Partition,
-			CurrentOffset:      lag.CurrentOffset,
-			LatestOffset:       lag.LatestOffset,
-			Lag:                lag.Lag,
-			ConsumedMessages:   lag.ConsumedMessages,
-			RemainingMessages:  lag.RemainingMessages,
-			ConsumedPercentage: lag.ConsumedPercentage,
-		}
+func buildConsumerGroup(g query.ConsumerGroupMetrics, includeMembers bool) ConsumerGroupResp {
+	resp := ConsumerGroupResp{
+		GroupID:       g.GroupID,
+		State:         g.State,
+		MemberCount:   g.OnlineCount,
+		TotalLag:      g.Lag,
+		PartitionLags: lo.Map(g.PartitionLags, func(l query.PartitionLagMetrics, _ int) PartitionLagResp { return buildPartitionLag(l) }),
+		GenerationID:  g.GenerationID,
 	}
-	return partitionLags
+	if includeMembers {
+		resp.Members = lo.Map(g.Members, func(m query.ConsumerMember, _ int) ConsumerMemberDTO { return buildConsumerMember(m) })
+	}
+	if !g.UpdatedAt.IsZero() {
+		resp.LastActivity = g.UpdatedAt.Format(time.RFC3339)
+	}
+	return resp
 }
 
-func buildConsumerMemberResponses(members []query.ConsumerMemberMetrics, includeMembers bool) []ConsumerMemberDTO {
-	if !includeMembers || len(members) == 0 {
-		return nil
-	}
-
-	result := make([]ConsumerMemberDTO, len(members))
-	for i, member := range members {
-		assignment := make(map[string][]int)
-		for _, part := range member.Assignment {
-			assignment[part.Topic] = append(assignment[part.Topic], int(part.Partition))
-		}
-
-		result[i] = ConsumerMemberDTO{
-			MemberID:         member.ConsumerID,
-			ClientID:         member.ClientID,
-			Host:             member.Host,
-			GenerationID:     member.GenerationID,
-			Status:           member.Status,
-			LastHeartbeat:    member.LastHeartbeat.Format(time.RFC3339),
-			SubscribedTopics: member.SubscribedTopics,
-			Assignment:       assignment,
-		}
-	}
-	return result
+func buildConsumerGroups(groups []query.ConsumerGroupMetrics, includeMembers bool) []ConsumerGroupResp {
+	return lo.Map(groups, func(g query.ConsumerGroupMetrics, _ int) ConsumerGroupResp {
+		return buildConsumerGroup(g, includeMembers)
+	})
 }
 
-func buildConsumerGroupResponses(groups []query.ConsumerGroupMetrics, includeMembers bool) []ConsumerGroupResp {
-	result := make([]ConsumerGroupResp, len(groups))
-	for i, g := range groups {
-		result[i] = ConsumerGroupResp{
-			GroupID:       g.GroupID,
-			State:         g.State,
-			MemberCount:   len(g.Members),
-			TotalLag:      g.Lag,
-			PartitionLags: buildPartitionLagResponses(g.PartitionLags),
-			Members:       buildConsumerMemberResponses(g.Members, includeMembers),
-		}
+func buildPartitionLag(l query.PartitionLagMetrics) PartitionLagResp {
+	resp := PartitionLagResp{
+		Topic:                 l.Topic,
+		Partition:             l.Partition,
+		CurrentOffset:         l.CurrentOffset,
+		LatestOffset:          l.LatestOffset,
+		Lag:                   l.Lag,
+		FirstMessageID:        l.FirstMessageID,
+		LastMessageID:         l.LastMessageID,
+		TotalMessageCount:     l.TotalMessageCount,
+		PartitionSizeBytes:    l.SizeBytes,
+		ConsumedMessages:      l.ConsumedMessages,
+		RemainingMessages:     l.Lag,
+		ConsumedPercentage:    l.ConsumedPercentage,
+		InitialTopicWatermark: l.SubscriptionStartWatermark,
+		Metadata:              l.Metadata,
+		GenerationID:          l.GenerationID,
 	}
-	return result
+	if !l.UpdatedAt.IsZero() {
+		resp.UpdatedAt = l.UpdatedAt.Format(time.RFC3339)
+	}
+	return resp
 }
 
 func (a *consumerGroupAPI) List(ctx context.Context) ([]ConsumerGroupResp, error) {
@@ -115,7 +106,7 @@ func (a *consumerGroupAPI) List(ctx context.Context) ([]ConsumerGroupResp, error
 		return nil, err
 	}
 
-	return buildConsumerGroupResponses(groups, false), nil
+	return buildConsumerGroups(groups, false), nil
 }
 
 func (a *consumerGroupAPI) Get(ctx context.Context, groupId string) (ConsumerGroupResp, error) {
@@ -127,13 +118,7 @@ func (a *consumerGroupAPI) Get(ctx context.Context, groupId string) (ConsumerGro
 		return ConsumerGroupResp{}, err
 	}
 
-	return ConsumerGroupResp{
-		GroupID:       group.GroupID,
-		State:         group.State,
-		MemberCount:   len(group.Members),
-		TotalLag:      group.Lag,
-		PartitionLags: buildPartitionLagResponses(group.PartitionLags),
-	}, nil
+	return buildConsumerGroup(*group, true), nil
 }
 
 func (a *consumerGroupAPI) TriggerRebalance(ctx context.Context, groupId string) (MessageResp, error) {

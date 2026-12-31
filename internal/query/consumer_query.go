@@ -1,10 +1,8 @@
 package query
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
-	"slices"
 	"strings"
 	"time"
 
@@ -13,20 +11,17 @@ import (
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
 	"github.com/samber/lo"
-	"gorm.io/gorm"
 )
 
 // ConsumerQuery 消费组查询接口
 type ConsumerQuery interface {
-	// GetConsumerGroupExtended 获取消费组扩展信息
-	GetConsumerGroupExtended(ctx context.Context, groupID string) (*ConsumerGroupExtended, error)
 	// GroupExists 消费组是否存在：有代际、成员、消费进度或手动分配规则
 	GroupExists(ctx context.Context, groupID string) (exists bool, err error)
-	// GetConsumerGroupMetrics 获取消费组完整监控指标
+	// GetConsumerGroupMetrics 获取单个消费组的成员与各分区的积压。成员含最近一小时内心跳超时的
 	GetConsumerGroupMetrics(ctx context.Context, groupID string) (*ConsumerGroupMetrics, error)
-	// GetAllConsumerGroupsSummary 获取所有消费组摘要信息
+	// GetAllConsumerGroupsSummary 获取所有消费组的在线成员与总积压，不含分区明细
 	GetAllConsumerGroupsSummary(ctx context.Context) ([]ConsumerGroupMetrics, error)
-	// GetConsumerGroupsByTopic 获取消费指定 Topic 的消费组信息
+	// GetConsumerGroupsByTopic 获取消费指定 Topic 的消费组，只含该 Topic 的积压与分配
 	GetConsumerGroupsByTopic(ctx context.Context, topic string) ([]ConsumerGroupMetrics, error)
 	// GetTopicSubscribers 返回订阅了 Topic 的消费组：有在线成员订阅的，以及没有在线成员但有消费进度的
 	GetTopicSubscribers(ctx context.Context, topic string) ([]string, error)
@@ -36,7 +31,7 @@ type ConsumerQuery interface {
 	// GetDetachedProgress 列出孤立残留进度（progress.group_id 在 mq_consumer_group_generations 中已不存在）。
 	GetDetachedProgress(ctx context.Context) ([]DetachedProgressDTO, error)
 	// GetAllConsumers 获取所有消费者信息
-	GetAllConsumers(ctx context.Context) ([]ConsumerMetrics, error)
+	GetAllConsumers(ctx context.Context) ([]ConsumerMember, error)
 }
 
 // consumerQueryMySQL 消费组查询 MySQL 实现
@@ -110,143 +105,12 @@ func (q *consumerQueryMySQL) GetTopicSubscribers(ctx context.Context, topic stri
 	return lo.Uniq(groups), nil
 }
 
-// GetConsumerGroupExtended 获取消费组扩展信息
-func (q *consumerQueryMySQL) GetConsumerGroupExtended(ctx context.Context, groupID string) (*ConsumerGroupExtended, error) {
-	result := &ConsumerGroupExtended{}
-
-	// 获取代际信息
-	var generationInfo struct {
-		GenerationID int       `gorm:"column:generation_id"`
-		LeaderID     string    `gorm:"column:leader_id"`
-		UpdatedAt    time.Time `gorm:"column:updated_at"`
-	}
-	err := q.db.WithContext(ctx).Table("mq_consumer_group_generations").
-		Select("generation_id, leader_id, updated_at").
-		Where("group_id = ?", groupID).
-		First(&generationInfo).Error
-	if err != nil && err != gorm.ErrRecordNotFound {
-		return nil, err
-	}
-	result.GenerationID = generationInfo.GenerationID
-	result.LeaderID = generationInfo.LeaderID
-	result.UpdatedAt = generationInfo.UpdatedAt
-
-	// 获取成员信息
-	var members []ConsumerMemberExtended
-	err = q.db.WithContext(ctx).Table("mq_consumer_heartbeats").
-		Select("consumer_id, generation_id, subscribed_topics, assigned_partitions, offline, last_heartbeat, offline_at").
-		Where("group_id = ?", groupID).
-		Where("offline = FALSE AND last_heartbeat > NOW(3) - INTERVAL 1 HOUR").
-		Find(&members).Error
-	if err != nil {
-		return nil, err
-	}
-	slices.SortFunc(members, func(a, b ConsumerMemberExtended) int { // 不用 ORDER BY，见 GetAllConsumers
-		return cmp.Or(b.LastHeartbeat.Compare(a.LastHeartbeat), cmp.Compare(a.ConsumerID, b.ConsumerID))
-	})
-	offset, err := heartbeatrepo.ClockOffset(ctx, q.db)
-	if err != nil {
-		return nil, err
-	}
-	for i := range members {
-		members[i].LastHeartbeat = members[i].LastHeartbeat.Add(offset)
-	}
-	result.Members = members
-
-	// 获取消费进度
-	var progress []struct {
-		Topic                      string        `gorm:"column:topic"`
-		Partition                  int           `gorm:"column:partition"`
-		CommittedOffset            int64         `gorm:"column:committed_offset"`
-		GenerationID               int           `gorm:"column:generation_id"`
-		Metadata                   string        `gorm:"column:metadata"`
-		UpdatedAt                  time.Time     `gorm:"column:updated_at"`
-		SubscriptionStartWatermark sql.NullInt64 `gorm:"column:subscription_start_watermark"`
-	}
-	err = q.db.WithContext(ctx).Table("mq_consumer_group_progress").
-		Select("topic, `partition`, last_consumed_seq as committed_offset, generation_id, metadata, updated_at, subscription_start_watermark").
-		Where("group_id = ?", groupID).
-		Find(&progress).Error
-	if err != nil {
-		return nil, err
-	}
-
-	result.SubscribedProgress = make([]SubscribedProgress, len(progress))
-	for i, p := range progress {
-		sp := SubscribedProgress{
-			Topic:           p.Topic,
-			Partition:       p.Partition,
-			CommittedOffset: p.CommittedOffset,
-			GenerationID:    p.GenerationID,
-			Metadata:        p.Metadata,
-			UpdatedAt:       p.UpdatedAt,
-		}
-		if p.SubscriptionStartWatermark.Valid {
-			w := p.SubscriptionStartWatermark.Int64
-			sp.SubscriptionStartWatermark = &w
-		}
-		result.SubscribedProgress[i] = sp
-	}
-
-	return result, nil
-}
-
-func (q *consumerQueryMySQL) GetAllConsumers(ctx context.Context) ([]ConsumerMetrics, error) {
+func (q *consumerQueryMySQL) GetAllConsumers(ctx context.Context) ([]ConsumerMember, error) {
 	var heartbeats []heartbeatrepo.HeartbeatPO
 	if err := q.db.WithContext(ctx).Find(&heartbeats).Error; err != nil {
 		return nil, err
 	}
-	// 不能用 ORDER BY：每行含有分配到的全部分区，分区达数千个时一行就超过 sort_buffer_size，数据库会报错 1038
-	slices.SortFunc(heartbeats, func(a, b heartbeatrepo.HeartbeatPO) int {
-		if a.Offline != b.Offline {
-			return lo.Ternary(a.Offline, 1, -1)
-		}
-		return cmp.Or(cmp.Compare(a.GroupID, b.GroupID), cmp.Compare(a.ConsumerID, b.ConsumerID))
-	})
-
-	offset, err := heartbeatrepo.ClockOffset(ctx, q.db)
-	if err != nil {
-		return nil, err
-	}
-	timeoutCutoff := time.Now().Add(-consumerHeartbeatTimeout)
-	result := make([]ConsumerMetrics, 0, len(heartbeats))
-	for _, hb := range heartbeats {
-		hb.LastHeartbeat = hb.LastHeartbeat.Add(offset)
-		if hb.OfflineAt != nil {
-			hb.OfflineAt = lo.ToPtr(hb.OfflineAt.Add(offset))
-		}
-		assignment := make([]PartitionInfo, 0, len(hb.AssignedPartitions))
-		for _, part := range hb.AssignedPartitions {
-			assignment = append(assignment, PartitionInfo{
-				Topic:     part.Topic,
-				Partition: part.Partition,
-			})
-		}
-
-		status := "online"
-		switch {
-		case hb.Offline:
-			status = "offline"
-		case hb.LastHeartbeat.Before(timeoutCutoff):
-			status = "timeout"
-		}
-
-		result = append(result, ConsumerMetrics{
-			GroupID:          hb.GroupID,
-			ConsumerID:       hb.ConsumerID,
-			ClientID:         hb.ConsumerID,
-			Host:             "localhost",
-			GenerationID:     int(hb.GenerationID),
-			Offline:          hb.Offline,
-			Status:           status,
-			LastHeartbeat:    hb.LastHeartbeat,
-			OfflineAt:        hb.OfflineAt,
-			SubscribedTopics: append([]string{}, hb.SubscribedTopics...),
-			Assignment:       assignment,
-		})
-	}
-
-	return result, nil
+	return newMembers(ctx, q.db, heartbeats)
 }
 
 // GetDetachedProgress 列出孤立残留进度行。

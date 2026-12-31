@@ -1,9 +1,7 @@
 package query
 
 import (
-	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -12,29 +10,28 @@ import (
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/pkg/utils"
 	"github.com/donutnomad/dbmq/internal/repo/topicrepo"
+	"github.com/samber/lo"
+	"gorm.io/gorm"
 )
 
 // TopicQuery Topic 查询接口
 type TopicQuery interface {
 	// GetPartitionStats 获取指定分区的统计信息
 	GetPartitionStats(ctx context.Context, topicName string, partition uint) (*PartitionStats, error)
-	// GetTopicStats 获取 Topic 的统计信息 (包含所有分区)
-	GetTopicStats(ctx context.Context, topicName string, partitionCount uint) (*TopicStats, error)
-	// GetTopicMetrics 获取 Topic 完整监控指标
+	// GetTopicMetrics 获取 Topic 的统计，含每个分区的明细
 	GetTopicMetrics(ctx context.Context, topicName string) (*TopicMetrics, error)
-	// GetAllTopicsMetrics 获取所有 Topic 监控指标
-	GetAllTopicsMetrics(ctx context.Context) ([]TopicMetrics, error)
-	// GetAllTopicPartitionStats 获取所有 Topic 的分区统计，键为 utils.FoldCase 处理后的 Topic 名
-	GetAllTopicPartitionStats(ctx context.Context) (map[string][]PartitionStats, error)
+	// GetAllTopicsMetrics 获取所有 Topic 的统计。withPartitions 为 false 时不含分区明细，开销较小
+	GetAllTopicsMetrics(ctx context.Context, withPartitions bool) ([]TopicMetrics, error)
 }
 
 // topicQueryMySQL Topic 查询 MySQL 实现
 type topicQueryMySQL struct {
 	db interfaces.DB
 
-	// 各 Topic 统计的缓存，键为 utils.FoldCase 处理后的 Topic 名，见 topicTotals
-	totals cached[map[string]TopicStats]
+	totals cached[map[string]topicTotal] // 见 topicTotals
 }
+
+type topicTotal struct{ messages, size int64 }
 
 // NewTopicQuery 创建 Topic 查询实例
 func NewTopicQuery(db interfaces.DB) TopicQuery {
@@ -56,86 +53,21 @@ func (q *topicQueryMySQL) GetPartitionStats(ctx context.Context, topicName strin
 	return &stats, nil
 }
 
-// GetTopicStats 获取 Topic 的统计信息 (包含所有分区)
-func (q *topicQueryMySQL) GetTopicStats(ctx context.Context, topicName string, partitionCount uint) (*TopicStats, error) {
-	batches, err := loadBatchStats(q.db.WithContext(ctx), "topic = ?", topicName)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get topic stats: %w", err)
-	}
-	keys := make([]lagLookupKey, partitionCount)
-	for i := range keys {
-		keys[i] = lagLookupKey{topicName, uint(i)}
-	}
-	times, err := loadPartitionTimes(q.db.WithContext(ctx), keys)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get topic stats: %w", err)
-	}
-
-	stats := &TopicStats{Partitions: make([]PartitionStats, partitionCount)}
-	for i := range partitionCount {
-		partition := batches.get(topicName, i).partitionStats(times[keys[i]])
-		stats.Partitions[i] = partition
-		stats.TotalMessages += partition.MessageCount
-		stats.TotalSize += partition.SizeBytes
-		stats.LatestOffset = max(stats.LatestOffset, partition.LastMessageID)
-	}
-	return stats, nil
-}
-
-// GetTopicMetrics 获取 Topic 完整监控指标
+// GetTopicMetrics 获取 Topic 的统计，含每个分区的明细
 func (q *topicQueryMySQL) GetTopicMetrics(ctx context.Context, topicName string) (*TopicMetrics, error) {
-	// 获取 Topic 基本信息
-	var topicPO topicrepo.TopicPO
-	if err := q.db.WithContext(ctx).Where("topic_name = ?", topicName).First(&topicPO).Error; err != nil {
+	var topic topicrepo.TopicPO
+	if err := q.db.WithContext(ctx).Where("topic_name = ?", topicName).First(&topic).Error; err != nil {
 		return nil, fmt.Errorf("failed to get topic %s: %w", topicName, err)
 	}
-
-	metrics := &TopicMetrics{
-		TopicName:      topicPO.TopicName,
-		PartitionCount: int(topicPO.PartitionCount),
-		CreatedAt:      topicPO.CreatedAt,
-		Config:         make(map[string]string),
-	}
-
-	// 解析 Topic 配置
-	configMap := topicPO.Configs
-	if len(configMap) > 0 {
-		var config map[string]any
-		if err := json.Unmarshal(configMap, &config); err == nil {
-			for k, v := range config {
-				metrics.Config[k] = fmt.Sprintf("%v", v)
-			}
-		}
-	}
-
-	// 获取 Topic 统计信息
-	topicStats, err := q.GetTopicStats(ctx, topicName, topicPO.PartitionCount)
+	metrics, err := loadTopicMetrics(q.db.WithContext(ctx), []topicrepo.TopicPO{topic}, "topic = ?", topicName)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get topic stats: %w", err)
+		return nil, err
 	}
-
-	// 转换分区信息
-	partitions := make([]PartitionMetricsDTO, len(topicStats.Partitions))
-	for i, p := range topicStats.Partitions {
-		partitions[i] = PartitionMetricsDTO{
-			Partition:      int(p.Partition),
-			FirstMessageID: p.FirstMessageID,
-			LatestOffset:   p.LastMessageID,
-			MessageCount:   p.MessageCount,
-			SizeBytes:      p.SizeBytes,
-		}
-	}
-
-	metrics.Partitions = partitions
-	metrics.MessageCount = topicStats.TotalMessages
-	metrics.SizeBytes = topicStats.TotalSize
-	metrics.LatestOffset = topicStats.LatestOffset
-
-	return metrics, nil
+	return &metrics[0], nil
 }
 
-// GetAllTopicsMetrics 获取所有 Topic 监控指标
-func (q *topicQueryMySQL) GetAllTopicsMetrics(ctx context.Context) ([]TopicMetrics, error) {
+// GetAllTopicsMetrics 获取所有 Topic 的统计
+func (q *topicQueryMySQL) GetAllTopicsMetrics(ctx context.Context, withPartitions bool) ([]TopicMetrics, error) {
 	var topics []topicrepo.TopicPO
 	if err := q.db.WithContext(ctx).Find(&topics).Error; err != nil {
 		return nil, fmt.Errorf("failed to get all topics: %w", err)
@@ -143,82 +75,65 @@ func (q *topicQueryMySQL) GetAllTopicsMetrics(ctx context.Context) ([]TopicMetri
 	if len(topics) == 0 {
 		return nil, nil
 	}
+	if withPartitions {
+		return loadTopicMetrics(q.db.WithContext(ctx), topics, "")
+	}
 
 	totals, err := q.topicTotals(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get topic stats: %w", err)
 	}
-
-	metricsSlice := make([]TopicMetrics, 0, len(topics))
-	for _, t := range topics {
-		metrics := TopicMetrics{
-			TopicName:      t.TopicName,
-			PartitionCount: int(t.PartitionCount),
-			MessageCount:   totals[utils.FoldCase(t.TopicName)].TotalMessages,
-			SizeBytes:      totals[utils.FoldCase(t.TopicName)].TotalSize,
-			LatestOffset:   totals[utils.FoldCase(t.TopicName)].LatestOffset,
-			CreatedAt:      t.CreatedAt,
-			Config:         make(map[string]string),
-		}
-
-		// 解析 Topic 配置
-		if len(t.Configs) > 0 {
-			var config map[string]any
-			if err := json.Unmarshal(t.Configs, &config); err == nil {
-				for k, v := range config {
-					metrics.Config[k] = fmt.Sprintf("%v", v)
-				}
-			}
-		}
-
-		partitions := make([]PartitionMetricsDTO, t.PartitionCount)
-		for i := range t.PartitionCount {
-			partitions[i] = PartitionMetricsDTO{Partition: int(i), FirstMessageID: -1, LatestOffset: -1}
-		}
-		metrics.Partitions = partitions
-		metricsSlice = append(metricsSlice, metrics)
-	}
-
-	return metricsSlice, nil
+	return lo.Map(topics, func(t topicrepo.TopicPO, _ int) TopicMetrics {
+		m := newTopicMetrics(t)
+		total := totals[utils.FoldCase(t.TopicName)]
+		m.MessageCount, m.SizeBytes = total.messages, total.size
+		return m
+	}), nil
 }
 
-// topicTotals 返回各 Topic 的消息总数与大小（不含分区明细），键为 utils.FoldCase 处理后的 Topic 名。
+func newTopicMetrics(t topicrepo.TopicPO) TopicMetrics {
+	return TopicMetrics{TopicName: t.TopicName, PartitionCount: int(t.PartitionCount), CreatedAt: t.CreatedAt}
+}
+
+// loadTopicMetrics 统计 topics 的每个分区，返回值与 topics 一一对应。where 限定读取批次表的范围，见 loadBatchStats
+func loadTopicMetrics(tx *gorm.DB, topics []topicrepo.TopicPO, where string, args ...any) ([]TopicMetrics, error) {
+	batches, err := loadBatchStats(tx, where, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get topic stats: %w", err)
+	}
+	times, err := loadPartitionTimes(tx, slices.Collect(maps.Keys(batches.exact)))
+	if err != nil {
+		return nil, fmt.Errorf("failed to get topic stats: %w", err)
+	}
+	return lo.Map(topics, func(t topicrepo.TopicPO, _ int) TopicMetrics {
+		m := newTopicMetrics(t)
+		m.Partitions = make([]PartitionStats, t.PartitionCount)
+		for i := range m.Partitions {
+			batch := batches.get(t.TopicName, uint(i))
+			m.Partitions[i] = batch.partitionStats(times[lagLookupKey{batch.Topic, batch.Partition}])
+			m.MessageCount += batch.MessageCount
+			m.SizeBytes += batch.SizeBytes
+		}
+		return m
+	}), nil
+}
+
+// topicTotals 返回各 Topic 的消息总数与大小，键为 utils.FoldCase 处理后的 Topic 名。
 // 需要扫描整个批次表，而仪表板每隔几秒刷新一次，因此缓存结果
-func (q *topicQueryMySQL) topicTotals(ctx context.Context) (map[string]TopicStats, error) {
-	return q.totals.get(ctx, 50, time.Minute, func() (map[string]TopicStats, error) {
+func (q *topicQueryMySQL) topicTotals(ctx context.Context) (map[string]topicTotal, error) {
+	return q.totals.get(ctx, 50, time.Minute, func() (map[string]topicTotal, error) {
 		batches, err := loadBatchStats(q.db.WithContext(ctx), "")
 		if err != nil {
 			return nil, err
 		}
-		totals := make(map[string]TopicStats)
+		totals := make(map[string]topicTotal)
 		for _, row := range batches.exact {
 			name := utils.FoldCase(row.Topic)
 			t := totals[name]
-			t.TotalMessages += row.MessageCount
-			t.TotalSize += row.SizeBytes
-			t.LatestOffset = max(t.LatestOffset, row.LastSeq)
+			t.messages += row.MessageCount
+			t.size += row.SizeBytes
 			totals[name] = t
 		}
 		return totals, nil
 	})
-}
-
-func (q *topicQueryMySQL) GetAllTopicPartitionStats(ctx context.Context) (map[string][]PartitionStats, error) {
-	batches, err := loadBatchStats(q.db.WithContext(ctx), "")
-	if err != nil {
-		return nil, fmt.Errorf("failed to get partition stats: %w", err)
-	}
-	times, err := loadPartitionTimes(q.db.WithContext(ctx), slices.Collect(maps.Keys(batches.exact)))
-	if err != nil {
-		return nil, fmt.Errorf("failed to get partition stats: %w", err)
-	}
-	statsByTopic := make(map[string][]PartitionStats)
-	for key, row := range batches.exact {
-		name := utils.FoldCase(row.Topic)
-		statsByTopic[name] = append(statsByTopic[name], row.partitionStats(times[key]))
-	}
-	for _, partitions := range statsByTopic {
-		slices.SortFunc(partitions, func(a, b PartitionStats) int { return cmp.Compare(a.Partition, b.Partition) })
-	}
-	return statsByTopic, nil
 }

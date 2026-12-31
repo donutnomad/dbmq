@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/pkg/utils"
 	"github.com/donutnomad/dbmq/internal/repo/consumerprogressrepo"
 	"github.com/donutnomad/dbmq/internal/repo/heartbeatrepo"
@@ -17,28 +18,51 @@ import (
 )
 
 type groupGeneration struct {
-	GroupID      string `gorm:"column:group_id"`
-	GenerationID int64  `gorm:"column:generation_id"`
+	GroupID      string    `gorm:"column:group_id"`
+	GenerationID int64     `gorm:"column:generation_id"`
+	UpdatedAt    time.Time `gorm:"column:updated_at"`
 }
 
-// GetConsumerGroupMetrics 获取消费组完整监控指标
+// recentMemberWindow 查看单个消费组时，也列出心跳已超时、但在此时间内有过心跳的成员
+const recentMemberWindow = time.Hour
+
+// GetConsumerGroupMetrics 获取单个消费组的成员与各分区的积压
 func (q *consumerQueryMySQL) GetConsumerGroupMetrics(ctx context.Context, groupID string) (*ConsumerGroupMetrics, error) {
-	var metrics []ConsumerGroupMetrics
+	var metrics ConsumerGroupMetrics
 	err := readSnapshot(ctx, q.db, func(tx *gorm.DB) error {
 		groups, err := loadGenerations(tx.Where("group_id = ?", groupID))
 		if err != nil {
 			return err
 		}
-		if len(groups) == 0 {
-			groups = []groupGeneration{{GroupID: groupID}}
+		group := groupGeneration{GroupID: groupID}
+		if len(groups) > 0 {
+			group = groups[0]
 		}
-		metrics, err = loadGroupMetrics(tx, groups)
-		return err
+		members, err := loadMembers(tx, []string{groupID}, recentMemberWindow)
+		if err != nil {
+			return err
+		}
+		metrics = newGroupMetrics(group, members[utils.FoldCase(groupID)])
+
+		var progress []consumerprogressrepo.ProgressPO
+		if err := tx.Where("group_id = ?", groupID).Find(&progress).Error; err != nil {
+			return err
+		}
+		if progress, err = withCurrent(tx, progress); err != nil || len(progress) == 0 {
+			return err
+		}
+		topics := lo.Uniq(lo.Map(progress, func(p consumerprogressrepo.ProgressPO, _ int) string { return p.Topic }))
+		lags, err := loadPartitionLags(tx, progress, "topic IN ?", topics)
+		if err != nil {
+			return err
+		}
+		metrics.addLags(lags)
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &metrics[0], nil
+	return &metrics, nil
 }
 
 // GetAllConsumerGroupsSummary 获取所有消费组摘要信息，不含分区明细
@@ -53,13 +77,12 @@ func (q *consumerQueryMySQL) GetAllConsumerGroupsSummary(ctx context.Context) ([
 		if err != nil || len(groups) == 0 {
 			return err
 		}
-		heartbeats, err := loadHeartbeats(tx, lo.Map(groups, func(g groupGeneration, _ int) string { return g.GroupID }))
+		members, err := loadMembers(tx, lo.Map(groups, func(g groupGeneration, _ int) string { return g.GroupID }), consumerHeartbeatTimeout)
 		if err != nil {
 			return err
 		}
 		for _, g := range groups {
-			m := newGroupMetrics(g.GroupID, heartbeats[utils.FoldCase(g.GroupID)], "")
-			m.GenerationID = g.GenerationID
+			m := newGroupMetrics(g, members[utils.FoldCase(g.GroupID)])
 			m.Lag = lags[utils.FoldCase(g.GroupID)]
 			metrics = append(metrics, m)
 		}
@@ -95,129 +118,64 @@ func (q *consumerQueryMySQL) groupLags(ctx context.Context) (map[string]int64, e
 	})
 }
 
-// GetConsumerGroupsByTopic 获取消费指定 Topic 的消费组信息
+// GetConsumerGroupsByTopic 获取消费指定 Topic 的消费组，成员只列出该 Topic 的分区
 func (q *consumerQueryMySQL) GetConsumerGroupsByTopic(ctx context.Context, topic string) ([]ConsumerGroupMetrics, error) {
 	var metrics []ConsumerGroupMetrics
 	err := readSnapshot(ctx, q.db, func(tx *gorm.DB) error {
 		var progress []consumerprogressrepo.ProgressPO
-		if err := tx.Where("topic = ?", topic).Order("group_id ASC, `partition` ASC").Find(&progress).Error; err != nil || len(progress) == 0 {
+		if err := tx.Where("topic = ?", topic).Find(&progress).Error; err != nil {
 			return err
 		}
 		progress, err := withCurrent(tx, progress)
+		if err != nil || len(progress) == 0 {
+			return err
+		}
+		lags, err := loadPartitionLags(tx, progress, "topic = ?", topic)
 		if err != nil {
 			return err
 		}
-		// 使同一消费组的分区相邻，消费组的顺序不变
-		order := make(map[string]int)
+		lagsByGroup := make(map[string][]PartitionLagMetrics)
 		for i, p := range progress {
-			if group := utils.FoldCase(p.GroupID); order[group] == 0 {
-				order[group] = i + 1
+			group := utils.FoldCase(p.GroupID)
+			lagsByGroup[group] = append(lagsByGroup[group], lags[i])
+		}
+		groups := lo.UniqBy(lo.Map(progress, func(p consumerprogressrepo.ProgressPO, _ int) string { return p.GroupID }), utils.FoldCase)
+		members, err := loadMembers(tx, groups, consumerHeartbeatTimeout)
+		if err != nil {
+			return err
+		}
+		slices.Sort(groups)
+		for _, group := range groups {
+			m := newGroupMetrics(groupGeneration{GroupID: group}, members[utils.FoldCase(group)])
+			for i := range m.Members {
+				m.Members[i].Assignment = lo.PickBy(m.Members[i].Assignment, func(name string, _ []int) bool { return strings.EqualFold(name, topic) })
 			}
-		}
-		slices.SortStableFunc(progress, func(a, b consumerprogressrepo.ProgressPO) int {
-			return cmp.Or(cmp.Compare(order[utils.FoldCase(a.GroupID)], order[utils.FoldCase(b.GroupID)]), cmp.Compare(a.Partition, b.Partition))
-		})
-		heartbeats, err := loadHeartbeats(tx, lo.Uniq(lo.Map(progress, func(p consumerprogressrepo.ProgressPO, _ int) string { return p.GroupID })))
-		if err != nil {
-			return err
-		}
-		stats, err := loadBatchStats(tx, "topic = ?", topic)
-		if err != nil {
-			return err
-		}
-		counts, err := loadLagCounts(tx, progress, stats)
-		if err != nil {
-			return err
-		}
-		for i := range progress {
-			p := &progress[i]
-			if i == 0 || !strings.EqualFold(p.GroupID, progress[i-1].GroupID) {
-				m := newGroupMetrics(p.GroupID, heartbeats[utils.FoldCase(p.GroupID)], topic)
-				m.AssignedTopics = []string{topic}
-				metrics = append(metrics, m)
-			}
-			m := &metrics[len(metrics)-1]
-			lag := buildPartitionLagMetrics(p.Topic, int(p.Partition), p, stats.get(p.Topic, p.Partition), counts[i])
-			m.PartitionLags = append(m.PartitionLags, lag)
-			m.Lag += lag.Lag
+			m.addLags(lagsByGroup[utils.FoldCase(group)])
+			metrics = append(metrics, m)
 		}
 		return nil
 	})
 	return metrics, err
 }
 
-// loadGroupMetrics 组装各消费组的完整指标，返回值与 groups 一一对应。
-// 每个分区只统计一次，所有消费组共用结果。
-func loadGroupMetrics(tx *gorm.DB, groups []groupGeneration) ([]ConsumerGroupMetrics, error) {
-	groupIDs := lo.Map(groups, func(g groupGeneration, _ int) string { return g.GroupID })
-	heartbeats, err := loadHeartbeats(tx, groupIDs)
+// loadPartitionLags 统计每条进度的积压，返回值与 progress 一一对应。where 限定读取批次表的范围，须包含 progress 的所有 Topic
+func loadPartitionLags(tx *gorm.DB, progress []consumerprogressrepo.ProgressPO, where string, args ...any) ([]PartitionLagMetrics, error) {
+	stats, err := loadBatchStats(tx, where, args...)
 	if err != nil {
 		return nil, err
-	}
-
-	var progress []consumerprogressrepo.ProgressPO
-	if err := tx.Where("group_id IN ?", groupIDs).Find(&progress).Error; err != nil {
-		return nil, err
-	}
-	if progress, err = withCurrent(tx, progress); err != nil {
-		return nil, err
-	}
-	var topics []topicrepo.TopicPO
-	stats := newBatchStatsMap()
-	if len(progress) > 0 {
-		names := lo.Uniq(lo.Map(progress, func(p consumerprogressrepo.ProgressPO, _ int) string { return p.Topic }))
-		if err := tx.Where("topic_name IN ?", names).Find(&topics).Error; err != nil {
-			return nil, err
-		}
-		if stats, err = loadBatchStats(tx, "topic IN ?", names); err != nil {
-			return nil, err
-		}
 	}
 	counts, err := loadLagCounts(tx, progress, stats)
 	if err != nil {
 		return nil, err
 	}
-
-	partitionCounts := newPartitionMap[uint]()
-	for _, t := range topics {
-		partitionCounts.set(t.TopicName, 0, t.PartitionCount)
-	}
-	progressByGroup := make(map[string]map[lagLookupKey]int) // 值为 progress 的下标
-	assignedTopics := make(map[string][]string)
-	for i, p := range progress {
-		group := utils.FoldCase(p.GroupID)
-		if progressByGroup[group] == nil {
-			progressByGroup[group] = make(map[lagLookupKey]int)
-		}
-		progressByGroup[group][lagLookupKey{utils.FoldCase(p.Topic), p.Partition}] = i
-		if !slices.ContainsFunc(assignedTopics[group], func(t string) bool { return strings.EqualFold(t, p.Topic) }) {
-			assignedTopics[group] = append(assignedTopics[group], p.Topic)
-		}
-	}
-
-	metrics := make([]ConsumerGroupMetrics, 0, len(groups))
-	for _, g := range groups {
-		group := utils.FoldCase(g.GroupID)
-		m := newGroupMetrics(g.GroupID, heartbeats[group], "")
-		m.GenerationID = g.GenerationID
-		m.AssignedTopics = append(m.AssignedTopics, assignedTopics[group]...)
-		for _, topic := range assignedTopics[group] {
-			partitionCount, _ := partitionCounts.lookup(topic, 0)
-			for partition := range partitionCount {
-				i := progressByGroup[group][lagLookupKey{utils.FoldCase(topic), partition}] // 见 withCurrent，必定存在
-				lag := buildPartitionLagMetrics(topic, int(partition), &progress[i], stats.get(topic, partition), counts[i])
-				m.PartitionLags = append(m.PartitionLags, lag)
-				m.Lag += lag.Lag
-			}
-		}
-		metrics = append(metrics, m)
-	}
-	return metrics, nil
+	return lo.Map(progress, func(p consumerprogressrepo.ProgressPO, i int) PartitionLagMetrics {
+		return newPartitionLag(p, stats.get(p.Topic, p.Partition), counts[i])
+	}), nil
 }
 
 // withCurrent 使各消费组已有进度的 Topic 恰好包含现有的全部分区。
 //   - 补上没有进度的分区，按未消费计（与清理的低水位线一致），其 UpdatedAt 为零值：手动规则只覆盖部分分区时，其余分区不会被消费，须能看到其积压
-//   - 去掉已不存在的分区：消费组在线时，Topic 以更少的分区重建后，原来的进度仍会保留
+//   - 去掉已不存在的 Topic 与分区：消费组在线时，Topic 以更少的分区重建后，原来的进度仍会保留
 func withCurrent(tx *gorm.DB, progress []consumerprogressrepo.ProgressPO) ([]consumerprogressrepo.ProgressPO, error) {
 	if len(progress) == 0 {
 		return progress, nil
@@ -242,8 +200,8 @@ func withCurrent(tx *gorm.DB, progress []consumerprogressrepo.ProgressPO) ([]con
 		existing[key(p)][p.Partition] = true
 	}
 	result := lo.Filter(progress, func(p consumerprogressrepo.ProgressPO, _ int) bool {
-		count, exists := partitionCounts.lookup(p.Topic, 0)
-		return !exists || p.Partition < count
+		count, _ := partitionCounts.lookup(p.Topic, 0)
+		return p.Partition < count
 	})
 	for _, p := range progress {
 		partitions := existing[key(p)]
@@ -263,70 +221,83 @@ func withCurrent(tx *gorm.DB, progress []consumerprogressrepo.ProgressPO) ([]con
 
 func loadGenerations(tx *gorm.DB) ([]groupGeneration, error) {
 	var groups []groupGeneration
-	if err := tx.Table("mq_consumer_group_generations").Select("group_id, generation_id").Find(&groups).Error; err != nil {
+	if err := tx.Table("mq_consumer_group_generations").Select("group_id, generation_id, updated_at").Find(&groups).Error; err != nil {
 		return nil, fmt.Errorf("failed to get consumer group generations: %w", err)
 	}
 	return groups, nil
 }
 
-// loadHeartbeats 返回各消费组的在线成员，以小写的消费组 ID 为键：数据库比较消费组时不区分大小写
-func loadHeartbeats(tx *gorm.DB, groupIDs []string) (map[string][]heartbeatrepo.HeartbeatPO, error) {
+// loadMembers 返回各消费组中没有下线、且在 window 内有过心跳的成员，以小写的消费组 ID 为键：数据库比较消费组时不区分大小写
+func loadMembers(tx *gorm.DB, groupIDs []string, window time.Duration) (map[string][]ConsumerMember, error) {
 	var heartbeats []heartbeatrepo.HeartbeatPO
-	if err := onlineHeartbeats(tx).Where("group_id IN ?", groupIDs).Find(&heartbeats).Error; err != nil {
+	if err := heartbeatsWithin(tx, window).Where("group_id IN ?", groupIDs).Find(&heartbeats).Error; err != nil {
 		return nil, err
 	}
-	slices.SortFunc(heartbeats, func(a, b heartbeatrepo.HeartbeatPO) int { // 不用 ORDER BY，见 GetAllConsumers
-		return cmp.Compare(a.ConsumerID, b.ConsumerID)
-	})
-	offset, err := heartbeatrepo.ClockOffset(tx.Statement.Context, tx)
+	members, err := newMembers(tx.Statement.Context, tx, heartbeats)
+	return lo.GroupBy(members, func(m ConsumerMember) string { return utils.FoldCase(m.GroupID) }), err
+}
+
+// newMembers 转换心跳记录，已下线的排在最后，其余按消费组与消费者 ID 排序。
+// 不能用 ORDER BY：每行含有分配到的全部分区，分区达数千个时一行就超过 sort_buffer_size，数据库会报错 1038
+func newMembers(ctx context.Context, db interfaces.DB, heartbeats []heartbeatrepo.HeartbeatPO) ([]ConsumerMember, error) {
+	offset, err := heartbeatrepo.ClockOffset(ctx, db)
 	if err != nil {
 		return nil, err
 	}
-	for i := range heartbeats {
-		heartbeats[i].LastHeartbeat = heartbeats[i].LastHeartbeat.Add(offset)
-	}
-	return lo.GroupBy(heartbeats, func(h heartbeatrepo.HeartbeatPO) string { return utils.FoldCase(h.GroupID) }), nil
+	slices.SortFunc(heartbeats, func(a, b heartbeatrepo.HeartbeatPO) int {
+		if a.Offline != b.Offline {
+			return lo.Ternary(a.Offline, 1, -1)
+		}
+		return cmp.Or(cmp.Compare(a.GroupID, b.GroupID), cmp.Compare(a.ConsumerID, b.ConsumerID))
+	})
+	return lo.Map(heartbeats, func(hb heartbeatrepo.HeartbeatPO, _ int) ConsumerMember {
+		m := ConsumerMember{
+			GroupID:          hb.GroupID,
+			ConsumerID:       hb.ConsumerID,
+			GenerationID:     int(hb.GenerationID),
+			Status:           StatusOnline,
+			LastHeartbeat:    hb.LastHeartbeat.Add(offset),
+			SubscribedTopics: hb.SubscribedTopics,
+			Assignment:       make(map[string][]int),
+		}
+		if hb.Offline {
+			m.Status = StatusOffline
+		} else if time.Since(m.LastHeartbeat) > consumerHeartbeatTimeout {
+			m.Status = StatusTimeout
+		}
+		if hb.OfflineAt != nil {
+			m.OfflineAt = lo.ToPtr(hb.OfflineAt.Add(offset))
+		}
+		for _, p := range hb.AssignedPartitions {
+			m.Assignment[p.Topic] = append(m.Assignment[p.Topic], int(p.Partition))
+		}
+		return m
+	}), nil
 }
 
-// onlineHeartbeats 筛选未下线且心跳未超时的消费者。心跳由数据库写入时间，因此也以数据库时间判断
-func onlineHeartbeats(tx *gorm.DB) *gorm.DB {
-	return heartbeatsWithin(tx, consumerHeartbeatTimeout)
-}
-
+// heartbeatsWithin 筛选没有下线、且在 window 内有过心跳的消费者。心跳由数据库写入时间，因此也以数据库时间判断
 func heartbeatsWithin(tx *gorm.DB, timeout time.Duration) *gorm.DB {
 	return tx.Model(&heartbeatrepo.HeartbeatPO{}).
 		Where("offline = FALSE AND last_heartbeat > NOW(3) - INTERVAL ? SECOND", int(timeout.Seconds()))
 }
 
-// newGroupMetrics 根据在线成员的心跳生成消费组的成员与状态。topic 非空时，成员只列出该 Topic 的分区
-func newGroupMetrics(groupID string, heartbeats []heartbeatrepo.HeartbeatPO, topic string) ConsumerGroupMetrics {
-	metrics := ConsumerGroupMetrics{
-		GroupID:        groupID,
-		ProtocolType:   "consumer",
-		State:          "Dead",
-		AssignedTopics: []string{},
-		Members:        make([]ConsumerMemberMetrics, 0, len(heartbeats)),
-		PartitionLags:  []PartitionLagMetrics{},
+func newGroupMetrics(group groupGeneration, members []ConsumerMember) ConsumerGroupMetrics {
+	online := lo.CountBy(members, func(m ConsumerMember) bool { return m.Status == StatusOnline })
+	return ConsumerGroupMetrics{
+		GroupID:      group.GroupID,
+		State:        lo.Ternary(online > 0, "Active", "Dead"),
+		OnlineCount:  online,
+		Members:      members,
+		GenerationID: group.GenerationID,
+		UpdatedAt:    group.UpdatedAt,
 	}
-	for _, item := range heartbeats {
-		var assignment []PartitionInfo
-		for _, p := range item.AssignedPartitions {
-			if topic == "" || strings.EqualFold(p.Topic, topic) {
-				assignment = append(assignment, PartitionInfo{Topic: p.Topic, Partition: p.Partition})
-			}
-		}
-		metrics.Members = append(metrics.Members, ConsumerMemberMetrics{
-			ConsumerID:       item.ConsumerID,
-			ClientID:         item.ConsumerID,
-			Host:             "localhost",
-			GenerationID:     int(item.GenerationID),
-			Status:           "online",
-			LastHeartbeat:    item.LastHeartbeat,
-			SubscribedTopics: item.SubscribedTopics,
-			Assignment:       assignment,
-		})
-		metrics.State = "Active"
-		metrics.LastHeartbeat = item.LastHeartbeat
-	}
-	return metrics
+}
+
+// addLags 填入各分区的积压，按 Topic 与分区排序
+func (m *ConsumerGroupMetrics) addLags(lags []PartitionLagMetrics) {
+	slices.SortStableFunc(lags, func(a, b PartitionLagMetrics) int {
+		return cmp.Or(cmp.Compare(utils.FoldCase(a.Topic), utils.FoldCase(b.Topic)), cmp.Compare(a.Partition, b.Partition))
+	})
+	m.PartitionLags = lags
+	m.Lag = lo.SumBy(lags, func(l PartitionLagMetrics) int64 { return l.Lag })
 }

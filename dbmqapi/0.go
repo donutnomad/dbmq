@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/donutnomad/dbmq"
 	"github.com/donutnomad/dbmq/internal/domain/consumergroup"
@@ -35,6 +36,14 @@ type Deps struct {
 	HeartbeatRepo        heartbeat.Repo
 	ProgressRepo         consumerprogress.Repo
 	StartTime            func() int64 // 返回启动时间戳（秒）
+}
+
+// uptime 返回运行的秒数
+func (d *Deps) uptime() int64 {
+	if d.StartTime == nil {
+		return 0
+	}
+	return time.Now().Unix() - d.StartTime()
 }
 
 // checkGroup 消费组不存在时返回 404，以免写错名称时误以为没有积压或已删除

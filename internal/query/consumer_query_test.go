@@ -8,55 +8,34 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestBuildPartitionLagMetrics(t *testing.T) {
+func TestNewPartitionLag(t *testing.T) {
 	now := time.Unix(1710000000, 0)
-	progress := &consumerprogressrepo.ProgressPO{
-		LastConsumedSeq:            42,
-		SubscriptionStartWatermark: 10,
-		UpdatedAt:                  now,
+	progress := consumerprogressrepo.ProgressPO{
+		Topic: "orders", Partition: 3, LastConsumedSeq: 42, SubscriptionStartWatermark: 10, GenerationID: 7, Metadata: "m", UpdatedAt: now,
 	}
+	stats := batchStats{FirstSeq: 8, LastSeq: 77, MessageCount: 123, SizeBytes: 456}
 
-	metrics := buildPartitionLagMetrics(
-		"orders",
-		3,
-		progress,
-		batchStats{FirstSeq: 8, LastSeq: 77, MessageCount: 123, SizeBytes: 456},
-		partitionLagCounts{ConsumedCount: 12, LagCount: 5},
-	)
+	lag := newPartitionLag(progress, stats, partitionLagCounts{ConsumedCount: 12, LagCount: 5})
+	require.InDelta(t, 70.588235, lag.ConsumedPercentage, 0.0001)
+	lag.ConsumedPercentage = 0
+	require.Equal(t, PartitionLagMetrics{
+		Topic: "orders", Partition: 3, CurrentOffset: 42, LatestOffset: 77, Lag: 5, SubscriptionStartWatermark: 10,
+		TotalMessageCount: 123, FirstMessageID: 8, LastMessageID: 77, SizeBytes: 456, ConsumedMessages: 12,
+		Metadata: "m", GenerationID: 7, UpdatedAt: now,
+	}, lag)
 
-	require.Equal(t, "orders", metrics.Topic)
-	require.Equal(t, 3, metrics.Partition)
-	require.Equal(t, int64(42), metrics.CurrentOffset)
-	require.Equal(t, int64(77), metrics.LatestOffset)
-	require.Equal(t, int64(8), metrics.FirstMessageID)
-	require.Equal(t, int64(456), metrics.SizeBytes)
-	require.Equal(t, int64(5), metrics.Lag)
-	require.Equal(t, int64(10), metrics.SubscriptionStartWatermark)
-	require.Equal(t, int64(123), metrics.TotalMessageCount)
-	require.Equal(t, int64(12), metrics.ConsumedMessages)
-	require.Equal(t, int64(5), metrics.RemainingMessages)
-	require.Equal(t, now.UnixMilli(), metrics.UpdatedAt)
-	require.InDelta(t, 70.588235, metrics.ConsumedPercentage, 0.0001)
+	// 已全部消费并清理
+	lag = newPartitionLag(progress, batchStats{FirstSeq: -1, LastSeq: -1}, partitionLagCounts{})
+	require.EqualValues(t, 42, lag.LatestOffset)
+	require.EqualValues(t, 100, lag.ConsumedPercentage)
 }
 
-func TestBuildPartitionLagMetricsWithoutProgress(t *testing.T) {
-	metrics := buildPartitionLagMetrics(
-		"orders",
-		1,
-		&consumerprogressrepo.ProgressPO{},
-		batchStats{LastSeq: 99, MessageCount: 120},
-		partitionLagCounts{},
-	)
-
-	require.Equal(t, "orders", metrics.Topic)
-	require.Equal(t, 1, metrics.Partition)
-	require.Equal(t, int64(-1), metrics.CurrentOffset)
-	require.Equal(t, int64(99), metrics.LatestOffset)
-	require.Equal(t, int64(0), metrics.Lag)
-	require.Equal(t, int64(0), metrics.ConsumedMessages)
-	require.Equal(t, int64(0), metrics.RemainingMessages)
-	require.Equal(t, float64(0), metrics.ConsumedPercentage)
-	require.Equal(t, int64(0), metrics.UpdatedAt)
+func TestNewPartitionLag_WithoutProgress(t *testing.T) {
+	lag := newPartitionLag(consumerprogressrepo.ProgressPO{Topic: "orders", Partition: 1, LastConsumedSeq: -1},
+		batchStats{FirstSeq: 1, LastSeq: 99, MessageCount: 120}, partitionLagCounts{LagCount: 120})
+	require.Equal(t, PartitionLagMetrics{
+		Topic: "orders", Partition: 1, CurrentOffset: -1, LatestOffset: 99, Lag: 120, TotalMessageCount: 120, FirstMessageID: 1, LastMessageID: 99,
+	}, lag)
 }
 
 func TestDetachedProgressSQLContainsCoreClauses(t *testing.T) {

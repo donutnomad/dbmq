@@ -3,9 +3,9 @@ package dbmqapi
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"github.com/donutnomad/dbmq"
+	"github.com/donutnomad/dbmq/internal/query"
 )
 
 // ClusterAPI 集群管理 API
@@ -47,24 +47,32 @@ func (a *clusterAPI) GetMetrics(ctx context.Context, clusterId string) (ClusterM
 	if err != nil {
 		return ClusterMetricsResp{}, err
 	}
-
-	return ClusterMetricsResp{
-		TopicCount:         metrics.TopicCount,
-		PartitionCount:     metrics.PartitionCount,
-		ConsumerGroupCount: metrics.ConsumerGroups,
-		TotalMessages:      metrics.MessageCount,
-		TotalSizeBytes:     metrics.SizeBytes,
-		PendingMessages:    metrics.Pending,
-	}, nil
+	return buildClusterMetrics(metrics), nil
 }
 
 func (a *clusterAPI) GetBrokers(ctx context.Context, clusterId string) ([]BrokerResp, error) {
-	return []BrokerResp{
-		{
-			Host:    "localhost",
-			Port:    9092,
-			Version: dbmq.Version(),
-			Uptime:  fmt.Sprintf("%ds", time.Now().Unix()-a.deps.StartTime()),
-		},
-	}, nil
+	return []BrokerResp{buildBroker(a.deps.uptime())}, nil
+}
+
+func buildClusterMetrics(m *query.ClusterMetrics) ClusterMetricsResp {
+	return ClusterMetricsResp{
+		TopicCount:         m.TopicCount,
+		PartitionCount:     m.PartitionCount,
+		ConsumerGroupCount: m.ConsumerGroups,
+		TotalMessages:      m.MessageCount,
+		TotalSizeBytes:     m.SizeBytes,
+		PendingMessages:    m.Pending,
+	}
+}
+
+func buildBroker(uptime int64) BrokerResp {
+	return BrokerResp{Host: "localhost", Port: 9092, Version: dbmq.Version(), Uptime: fmt.Sprintf("%ds", uptime)}
+}
+
+func buildStats(m *query.ClusterMetrics, uptime int64) DBMQStatsResp {
+	return DBMQStatsResp{
+		Cluster: buildClusterMetrics(m),
+		Broker:  buildBroker(uptime),
+		System:  SystemInfoResp{Uptime: float64(uptime), Version: dbmq.Version()},
+	}
 }

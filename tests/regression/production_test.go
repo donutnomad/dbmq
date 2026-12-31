@@ -870,11 +870,11 @@ func TestTableStats_RestoresSession(t *testing.T) {
 	require.NoError(t, pool.Raw(expiry).Scan(&before).Error)
 	require.NotZero(t, before)
 	require.NoError(t, pool.Callback().Row().Before("gorm:row").Register("fail", func(tx *gorm.DB) {
-		if strings.Contains(tx.Statement.SQL.String(), "TABLE_ROWS") {
+		if strings.Contains(tx.Statement.SQL.String(), "information_schema.TABLES") {
 			_ = tx.AddError(errors.New("查询失败"))
 		}
 	}))
-	_, err = query.NewClusterQuery(pool).GetMessageTableStats(bg)
+	_, err = query.NewClusterQuery(pool).GetClusterMetrics(bg)
 	require.Error(t, err)
 	require.NoError(t, pool.Raw(expiry).Scan(&after).Error)
 	assert.Equal(t, before, after)

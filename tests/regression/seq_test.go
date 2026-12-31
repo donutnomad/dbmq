@@ -19,7 +19,6 @@ import (
 
 	leader "github.com/donutnomad/dbleader"
 	"github.com/donutnomad/dbmq"
-	"github.com/donutnomad/dbmq/dbmqapi"
 	"github.com/donutnomad/dbmq/internal/domain/message"
 	"github.com/donutnomad/dbmq/internal/query"
 	"github.com/donutnomad/dbmq/internal/repo/consumergrouprepo"
@@ -211,21 +210,15 @@ func TestStats_MatchPerMessageCount(t *testing.T) {
 	assert.EqualValues(t, 36, stats.MessageCount)
 	assertSizesMatchBodies(t, db)
 
-	// 批量接口、扩展信息接口与单组接口结果一致
-	api := dbmqapi.NewDBMQAPI(&dbmqapi.Deps{ConsumerQuery: q})
+	// 批量接口与单组接口结果一致
 	byTopic, err := q.GetConsumerGroupsByTopic(bg, "t")
 	require.NoError(t, err)
 	require.Len(t, byTopic, 5)
-	for i := range byTopic {
-		single, err := q.GetConsumerGroupMetrics(bg, byTopic[i].GroupID)
+	for _, g := range byTopic {
+		single, err := q.GetConsumerGroupMetrics(bg, g.GroupID)
 		require.NoError(t, err)
-		assert.Equal(t, single.PartitionLags, byTopic[i].PartitionLags)
-		assert.Equal(t, single.Lag, byTopic[i].Lag)
-		ext, err := api.GetConsumerGroupExtended(bg, byTopic[i].GroupID)
-		require.NoError(t, err)
-		require.Len(t, ext.PartitionLags, 1)
-		assert.Equal(t, single.PartitionLags[0].ConsumedMessages, ext.PartitionLags[0].ConsumedMessages)
-		assert.Equal(t, single.PartitionLags[0].Lag, ext.PartitionLags[0].RemainingMessages)
+		assert.Equal(t, single.PartitionLags, g.PartitionLags)
+		assert.Equal(t, single.Lag, g.Lag)
 	}
 
 	// g2 停在第 3 个批次中间；最新消息比它新 10 天时应被列为滞后
@@ -274,7 +267,7 @@ func TestStats_ManyPartitionsAndGroups(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, m.PartitionLags, partitions)
 		for _, lag := range m.PartitionLags {
-			if lag.UpdatedAt == 0 {
+			if lag.UpdatedAt.IsZero() {
 				want[m.GroupID] += 12 // 该组在此分区没有进度，全部未消费
 				require.EqualValues(t, 12, lag.Lag)
 				continue
@@ -316,7 +309,7 @@ func TestStats_ConsumedCountIncludesLast(t *testing.T) {
 		require.Len(t, m.PartitionLags, 1)
 		lag := m.PartitionLags[0]
 		assert.Equal(t, consumed, lag.ConsumedMessages)
-		assert.Equal(t, remaining, lag.RemainingMessages)
+		assert.Equal(t, remaining, lag.Lag)
 		assert.InDelta(t, float64(consumed)/float64(consumed+remaining)*100, lag.ConsumedPercentage, 0.001)
 	}
 

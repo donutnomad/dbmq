@@ -117,30 +117,31 @@ func countAfter(tx *gorm.DB, positions []seqPosition, stats *batchStatsMap) (map
 	return result, nil
 }
 
-// buildPartitionLagMetrics progress 的 UpdatedAt 为零值表示消费组在该分区没有进度，见 withCurrent
-func buildPartitionLagMetrics(topicName string, partition int, progress *consumerprogressrepo.ProgressPO, stats batchStats, counts partitionLagCounts) PartitionLagMetrics {
+// newPartitionLag p 的 UpdatedAt 为零值表示消费组在该分区没有进度，见 withCurrent
+func newPartitionLag(p consumerprogressrepo.ProgressPO, stats batchStats, counts partitionLagCounts) PartitionLagMetrics {
 	metrics := PartitionLagMetrics{
-		Topic:             topicName,
-		Partition:         partition,
-		CurrentOffset:     -1,
-		LatestOffset:      stats.LastSeq,
-		Lag:               counts.LagCount,
-		TotalMessageCount: stats.MessageCount,
-		FirstMessageID:    stats.FirstSeq,
-		LastMessageId:     stats.LastSeq,
-		SizeBytes:         stats.SizeBytes,
-		ConsumedMessages:  counts.ConsumedCount,
-		RemainingMessages: counts.LagCount,
+		Topic:                      p.Topic,
+		Partition:                  int(p.Partition),
+		CurrentOffset:              -1,
+		LatestOffset:               stats.LastSeq,
+		Lag:                        counts.LagCount,
+		SubscriptionStartWatermark: p.SubscriptionStartWatermark,
+		TotalMessageCount:          stats.MessageCount,
+		FirstMessageID:             stats.FirstSeq,
+		LastMessageID:              stats.LastSeq,
+		SizeBytes:                  stats.SizeBytes,
+		ConsumedMessages:           counts.ConsumedCount,
+		Metadata:                   p.Metadata,
+		GenerationID:               int(p.GenerationID),
+		UpdatedAt:                  p.UpdatedAt,
 	}
-	if !progress.UpdatedAt.IsZero() {
-		metrics.CurrentOffset = progress.LastConsumedSeq
-		metrics.LatestOffset = max(stats.LastSeq, progress.LastConsumedSeq) // 消息可能已全部清理
-		metrics.SubscriptionStartWatermark = progress.SubscriptionStartWatermark
-		metrics.UpdatedAt = progress.UpdatedAt.UnixMilli()
+	if !p.UpdatedAt.IsZero() {
+		metrics.CurrentOffset = p.LastConsumedSeq
+		metrics.LatestOffset = max(stats.LastSeq, p.LastConsumedSeq) // 消息可能已全部清理
 	}
 	if total := counts.ConsumedCount + counts.LagCount; total > 0 {
 		metrics.ConsumedPercentage = float64(counts.ConsumedCount) / float64(total) * 100
-	} else if !progress.UpdatedAt.IsZero() { // 已全部消费并清理
+	} else if !p.UpdatedAt.IsZero() { // 已全部消费并清理
 		metrics.ConsumedPercentage = 100
 	}
 	return metrics

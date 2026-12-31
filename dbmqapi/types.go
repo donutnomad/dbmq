@@ -193,30 +193,39 @@ type ResendResult struct {
 // ConsumerGroupResp 消费组响应
 type ConsumerGroupResp struct {
 	GroupID       string              `json:"groupId"`
-	State         string              `json:"state"`
-	MemberCount   int                 `json:"memberCount"`
+	State         string              `json:"state"`       // 有在线成员时为 Active，否则为 Dead
+	MemberCount   int                 `json:"memberCount"` // 在线成员数
 	TotalLag      int64               `json:"totalLag"`
 	PartitionLags []PartitionLagResp  `json:"partitionLags"`
-	Members       []ConsumerMemberDTO `json:"members,omitempty"`
+	Members       []ConsumerMemberDTO `json:"members,omitzero"`       // 列表接口不返回
+	GenerationID  int64               `json:"generationId,omitempty"` // 按 Topic 查询时不返回
+	LastActivity  string              `json:"lastActivity,omitempty"` // 最近一次重新均衡的时间，按 Topic 查询时不返回
 }
 
-// PartitionLagResp 分区延迟响应
+// PartitionLagResp 消费组在一个分区的进度与积压
 type PartitionLagResp struct {
-	Topic              string  `json:"topic"`
-	Partition          int     `json:"partition"`
-	CurrentOffset      int64   `json:"currentOffset"`
-	LatestOffset       int64   `json:"latestOffset"`
-	Lag                int64   `json:"lag"`
-	ConsumedMessages   int64   `json:"consumedMessages"`   // 已消费的消息数
-	RemainingMessages  int64   `json:"remainingMessages"`  // 剩余未消费的消息数
-	ConsumedPercentage float64 `json:"consumedPercentage"` // 消费进度百分比
+	Topic                 string  `json:"topic"`
+	Partition             int     `json:"partition"`
+	CurrentOffset         int64   `json:"currentOffset"` // 没有进度时为 -1
+	LatestOffset          int64   `json:"latestOffset"`
+	Lag                   int64   `json:"lag"`
+	FirstMessageID        int64   `json:"firstMessageId"`
+	LastMessageID         int64   `json:"lastMessageId"`
+	TotalMessageCount     int64   `json:"totalMessageCount"`
+	PartitionSizeBytes    int64   `json:"partitionSizeBytes"`
+	ConsumedMessages      int64   `json:"consumedMessages"`   // 已消费的消息数
+	RemainingMessages     int64   `json:"remainingMessages"`  // 剩余未消费的消息数，与 lag 相同
+	ConsumedPercentage    float64 `json:"consumedPercentage"` // 消费进度百分比
+	InitialTopicWatermark int64   `json:"initialTopicWatermark"`
+	Metadata              string  `json:"metadata,omitempty"`
+	GenerationID          int     `json:"generationId,omitempty"`
+	UpdatedAt             string  `json:"updatedAt,omitempty"` // 最后提交进度的时间，没有进度时不返回
 }
 
 // ConsumerMemberDTO 消费者成员数据传输对象
 type ConsumerMemberDTO struct {
 	MemberID         string           `json:"memberId"`
-	ClientID         string           `json:"clientId"`
-	Host             string           `json:"host"`
+	ClientID         string           `json:"clientId"` // 与 memberId 相同
 	GenerationID     int              `json:"generationId"`
 	Offline          bool             `json:"offline"`
 	LastHeartbeat    string           `json:"lastHeartbeat"`
@@ -230,35 +239,6 @@ type ConsumerMemberDTO struct {
 type ConsumerResp struct {
 	GroupID string `json:"groupId"`
 	ConsumerMemberDTO
-}
-
-// ConsumerGroupExtendedResp 消费组扩展响应
-type ConsumerGroupExtendedResp struct {
-	Members       []ConsumerMemberDTO `json:"members"`
-	PartitionLags []PartitionLagExt   `json:"partitionLags"`
-	GenerationID  int                 `json:"generationId"`
-	LastActivity  string              `json:"lastActivity"`
-	Coordinator   string              `json:"coordinator"`
-}
-
-// PartitionLagExt 分区延迟扩展信息
-type PartitionLagExt struct {
-	Topic                 string  `json:"topic"`
-	Partition             int     `json:"partition"`
-	CurrentOffset         int64   `json:"currentOffset"`
-	LatestOffset          int64   `json:"latestOffset"`
-	Lag                   int64   `json:"lag"`
-	FirstMessageID        int64   `json:"firstMessageId"`
-	LastMessageID         int64   `json:"lastMessageId"`
-	TotalMessageCount     int64   `json:"totalMessageCount"`
-	PartitionSizeBytes    int64   `json:"partitionSizeBytes"`
-	ConsumedMessages      int64   `json:"consumedMessages"`
-	RemainingMessages     int64   `json:"remainingMessages"`
-	ConsumedPercentage    float64 `json:"consumedPercentage"`
-	Metadata              string  `json:"metadata,omitempty"`
-	UpdatedAt             string  `json:"updatedAt,omitempty"`
-	GenerationID          int     `json:"generationId,omitempty"`
-	InitialTopicWatermark *int64  `json:"initialTopicWatermark,omitempty"`
 }
 
 // ==================== Progress Cleanup API Types ====================

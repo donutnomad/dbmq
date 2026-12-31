@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq/internal/query"
+	"github.com/samber/lo"
 )
 
 // ConsumerAPI 消费者 API
@@ -24,38 +25,21 @@ func NewConsumerAPI(deps *Deps) ConsumerAPI {
 	return &consumerAPI{deps: deps}
 }
 
-func buildConsumerResponses(consumers []query.ConsumerMetrics) []ConsumerResp {
-	result := make([]ConsumerResp, len(consumers))
-	for i, consumer := range consumers {
-		assignment := make(map[string][]int)
-		for _, part := range consumer.Assignment {
-			assignment[part.Topic] = append(assignment[part.Topic], int(part.Partition))
-		}
-
-		resp := ConsumerResp{
-			GroupID: consumer.GroupID,
-			ConsumerMemberDTO: ConsumerMemberDTO{
-				MemberID:         consumer.ConsumerID,
-				ClientID:         consumer.ClientID,
-				Host:             consumer.Host,
-				GenerationID:     consumer.GenerationID,
-				Offline:          consumer.Offline,
-				LastHeartbeat:    consumer.LastHeartbeat.Format(time.RFC3339),
-				SubscribedTopics: consumer.SubscribedTopics,
-				Assignment:       assignment,
-				Status:           consumer.Status,
-			},
-		}
-
-		if consumer.OfflineAt != nil {
-			offlineAt := consumer.OfflineAt.Format(time.RFC3339)
-			resp.OfflineAt = &offlineAt
-		}
-
-		result[i] = resp
+func buildConsumerMember(m query.ConsumerMember) ConsumerMemberDTO {
+	resp := ConsumerMemberDTO{
+		MemberID:         m.ConsumerID,
+		ClientID:         m.ConsumerID,
+		GenerationID:     m.GenerationID,
+		Offline:          m.Status == query.StatusOffline,
+		LastHeartbeat:    m.LastHeartbeat.Format(time.RFC3339),
+		SubscribedTopics: m.SubscribedTopics,
+		Assignment:       m.Assignment,
+		Status:           m.Status,
 	}
-
-	return result
+	if m.OfflineAt != nil {
+		resp.OfflineAt = lo.ToPtr(m.OfflineAt.Format(time.RFC3339))
+	}
+	return resp
 }
 
 func (a *consumerAPI) List(ctx context.Context) ([]ConsumerResp, error) {
@@ -63,6 +47,7 @@ func (a *consumerAPI) List(ctx context.Context) ([]ConsumerResp, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	return buildConsumerResponses(consumers), nil
+	return lo.Map(consumers, func(m query.ConsumerMember, _ int) ConsumerResp {
+		return ConsumerResp{GroupID: m.GroupID, ConsumerMemberDTO: buildConsumerMember(m)}
+	}), nil
 }

@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/donutnomad/dbmq"
-	"github.com/donutnomad/dbmq/internal/pkg/utils"
 	"github.com/donutnomad/dbmq/internal/query"
+	"github.com/samber/lo"
 )
 
 // TopicAPI Topic 管理 API
@@ -43,81 +43,27 @@ type topicAPI struct {
 	deps *Deps
 }
 
-func buildTopicResponses(topics []query.TopicMetrics, statsByTopic map[string][]query.PartitionStats, includePartitionStats bool) []TopicResp {
-	result := make([]TopicResp, len(topics))
-	for i, topic := range topics {
-		resp := TopicResp{
-			Name:           topic.TopicName,
-			PartitionCount: uint(topic.PartitionCount),
-			MessageCount:   topic.MessageCount,
-			SizeBytes:      topic.SizeBytes,
-			CreatedAt:      topic.CreatedAt.Format(time.RFC3339),
-		}
-
-		if includePartitionStats && topic.PartitionCount > 0 {
-			partitionStats := make([]PartitionStats, topic.PartitionCount)
-			for partition := range topic.PartitionCount {
-				partitionStats[partition] = PartitionStats{
-					Partition:      uint(partition),
-					FirstMessageID: -1,
-					LastMessageID:  -1,
-				}
-			}
-			for _, stat := range statsByTopic[utils.FoldCase(topic.TopicName)] {
-				if int(stat.Partition) < topic.PartitionCount {
-					partitionStats[stat.Partition] = PartitionStats{
-						Partition:      stat.Partition,
-						FirstMessageID: stat.FirstMessageID,
-						LastMessageID:  stat.LastMessageID,
-						MessageCount:   stat.MessageCount,
-						SizeBytes:      stat.SizeBytes,
-						CreatedAt:      stat.CreatedAt,
-						UpdatedAt:      stat.UpdatedAt,
-					}
-				}
-			}
-			resp.PartitionStats = partitionStats
-		}
-
-		result[i] = resp
+func buildTopic(t query.TopicMetrics) TopicResp {
+	return TopicResp{
+		Name:           t.TopicName,
+		PartitionCount: uint(t.PartitionCount),
+		PartitionStats: lo.Map(t.Partitions, func(p query.PartitionStats, _ int) PartitionStats { return PartitionStats(p) }),
+		MessageCount:   t.MessageCount,
+		SizeBytes:      t.SizeBytes,
+		CreatedAt:      t.CreatedAt.Format(time.RFC3339),
 	}
-
-	return result
 }
 
-func buildPartitionStatsResponses(stats []query.PartitionMetricsDTO) []PartitionStats {
-	result := make([]PartitionStats, len(stats))
-	for i, stat := range stats {
-		result[i] = PartitionStats{
-			Partition:      uint(stat.Partition),
-			FirstMessageID: stat.FirstMessageID,
-			LastMessageID:  stat.LatestOffset,
-			MessageCount:   stat.MessageCount,
-			SizeBytes:      stat.SizeBytes,
-		}
-		if stat.LatestOffset < 0 {
-			result[i].FirstMessageID = -1
-			result[i].LastMessageID = -1
-		}
-	}
-	return result
+func buildTopics(topics []query.TopicMetrics) []TopicResp {
+	return lo.Map(topics, func(t query.TopicMetrics, _ int) TopicResp { return buildTopic(t) })
 }
 
 func (a *topicAPI) List(ctx context.Context, req GetTopicsReq) ([]TopicResp, error) {
-	topics, err := a.deps.TopicQuery.GetAllTopicsMetrics(ctx)
+	topics, err := a.deps.TopicQuery.GetAllTopicsMetrics(ctx, req.IncludePartitionStats)
 	if err != nil {
 		return nil, err
 	}
-
-	statsByTopic := map[string][]query.PartitionStats(nil)
-	if req.IncludePartitionStats {
-		statsByTopic, err = a.deps.TopicQuery.GetAllTopicPartitionStats(ctx)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	return buildTopicResponses(topics, statsByTopic, req.IncludePartitionStats), nil
+	return buildTopics(topics), nil
 }
 
 func (a *topicAPI) Get(ctx context.Context, topicName string) (TopicResp, error) {
@@ -125,15 +71,7 @@ func (a *topicAPI) Get(ctx context.Context, topicName string) (TopicResp, error)
 	if err != nil {
 		return TopicResp{}, err
 	}
-
-	return TopicResp{
-		Name:           topic.TopicName,
-		PartitionCount: uint(topic.PartitionCount),
-		PartitionStats: buildPartitionStatsResponses(topic.Partitions),
-		MessageCount:   topic.MessageCount,
-		SizeBytes:      topic.SizeBytes,
-		CreatedAt:      topic.CreatedAt.Format(time.RFC3339),
-	}, nil
+	return buildTopic(*topic), nil
 }
 
 func (a *topicAPI) Create(ctx context.Context, req CreateTopicReq) (MessageResp, error) {
@@ -185,5 +123,5 @@ func (a *topicAPI) ListConsumerGroups(ctx context.Context, topicName string) ([]
 		return nil, err
 	}
 
-	return buildConsumerGroupResponses(groups, true), nil
+	return buildConsumerGroups(groups, true), nil
 }

@@ -560,16 +560,16 @@ func (a *DBMQAPIWrap) GetPartitionStats(ctx *gin.Context) {
 }
 
 // GetConsumerGroupExtended
-// @Summary 获取消费组扩展信息
+// @Summary 获取单个消费组，与 /consumer-groups/{groupId} 相同
 // @Tags DBMQ
 // @Produce json
 // @Param groupId path string true "groupId"
-// @Success 200 {object} ConsumerGroupExtendedResp
+// @Success 200 {object} ConsumerGroupResp
 // @Router /consumer-groups/{groupId}/extended [get]
 func (a *DBMQAPIWrap) GetConsumerGroupExtended(ctx *gin.Context) {
 	groupId := ctx.Param("groupId")
 	result, err := a.inner.GetConsumerGroupExtended(ctx.Request.Context(), groupId)
-	onGinResponse[ConsumerGroupExtendedResp](ctx, result, err)
+	onGinResponse[ConsumerGroupResp](ctx, result, err)
 }
 
 // ResendMessages
@@ -631,7 +631,7 @@ func (a *DBMQAPIWrap) BindGetPartitionStats(router gin.IRoutes, preHandlers ...g
 func (a *DBMQAPIWrap) BindGetConsumerGroupExtended(router gin.IRoutes, preHandlers ...gin.HandlerFunc) {
 	var handlers = []gin.HandlerFunc{
 		func(c *gin.Context) {
-			c.Set("gormgen:methodcomment", "// GetConsumerGroupExtended 获取消费组扩展信息\n// @GET(/consumer-groups/{groupId}/extended)")
+			c.Set("gormgen:methodcomment", "// GetConsumerGroupExtended 获取单个消费组，与 /consumer-groups/{groupId} 相同\n// @GET(/consumer-groups/{groupId}/extended)")
 			c.Set("gormgen:interfacecomment", "// DBMQAPI DBMQ 专用 API\n// @TAG(DBMQ)")
 		},
 	}
