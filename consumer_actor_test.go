@@ -1097,13 +1097,11 @@ func TestConsumerActor_ProgressLost(t *testing.T) {
 	actor.SubscribeTopics("t")
 	require.Eventually(t, actor.IsReady, time.Second, 5*time.Millisecond)
 	beat := func() {
-		cmd := NewHeartbeatCmd(context.Background())
-		result, err := sendCmd(actor, cmd, cmd.ResultChan())
+		result, err := ask(context.Background(), actor, func() error { return actor.handleHeartbeat(context.Background()) })
 		require.NoError(t, errors.Join(result, err))
 	}
-	snapshot := func() PollSnapshotResult {
-		cmd := NewPollSnapshotCmd(context.Background())
-		snap, err := sendCmd(actor, cmd, cmd.ResultChan())
+	snapshot := func() pollSnapshot {
+		snap, err := actor.pollSnapshot(context.Background())
 		require.NoError(t, err)
 		return snap
 	}
@@ -1170,8 +1168,7 @@ func TestConsumerActor_Poll_FailingRebalanceNoSpin(t *testing.T) {
 	actor.SubscribeTopics("t")
 	rebalance := func(generation uint) {
 		mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: generation, AssignedPartitions: []types.PartitionInfo{{Topic: "t"}}})
-		cmd := NewHeartbeatCmd(context.Background())
-		_, _ = sendCmd(actor, cmd, cmd.ResultChan())
+		_, _ = ask(context.Background(), actor, func() error { return actor.handleHeartbeat(context.Background()) })
 	}
 	poll := func(timeout time.Duration) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
@@ -1729,7 +1726,7 @@ func TestConsumerActor_HeartbeatNotBlockedByPoll(t *testing.T) {
 }
 
 // TestConsumerActor_Close_NotBlockedByPoll Poll 等待期间 Close 必须能及时完成。
-// 历史 bug：CloseCmd 排在阻塞的 PollCmd 之后，若一直没有通知，
+// 历史 bug：关闭排在阻塞的 Poll 之后，若一直没有通知，
 // Close 会阻塞整个 Poll timeout。
 func TestConsumerActor_Close_NotBlockedByPoll(t *testing.T) {
 	mocks := newMockConsumerRepos()
@@ -1797,8 +1794,7 @@ func TestConsumerActor_Poll_RebalanceDuringWait(t *testing.T) {
 		GenerationID:       2,
 		AssignedPartitions: []types.PartitionInfo{{Topic: "test-topic", Partition: 0}},
 	})
-	cmd := NewHeartbeatCmd(context.Background())
-	_, err := sendCmd(actor, cmd, cmd.ResultChan())
+	_, err := ask(context.Background(), actor, func() error { return actor.handleHeartbeat(context.Background()) })
 	require.NoError(t, err)
 
 	select {
@@ -1842,8 +1838,7 @@ func TestConsumerActor_Wait_AllWakeOnRebalance(t *testing.T) {
 		GenerationID:       2,
 		AssignedPartitions: []types.PartitionInfo{{Topic: "test-topic", Partition: 0}},
 	})
-	cmd := NewHeartbeatCmd(context.Background())
-	_, err = sendCmd(actor, cmd, cmd.ResultChan())
+	_, err = ask(context.Background(), actor, func() error { return actor.handleHeartbeat(context.Background()) })
 	require.NoError(t, err)
 
 	for range 2 {
@@ -1891,8 +1886,7 @@ func TestConsumerActor_Poll_SerializesConcurrentCalls(t *testing.T) {
 		GenerationID:       2,
 		AssignedPartitions: []types.PartitionInfo{{Topic: "test-topic", Partition: 0}},
 	})
-	cmd := NewHeartbeatCmd(context.Background())
-	_, err = sendCmd(actor, cmd, cmd.ResultChan())
+	_, err = ask(context.Background(), actor, func() error { return actor.handleHeartbeat(context.Background()) })
 	require.NoError(t, err)
 
 	select {
@@ -2199,8 +2193,7 @@ func TestConsumer_PollLoop_RebalanceFetchesWithoutLongWait(t *testing.T) {
 		GenerationID:       2,
 		AssignedPartitions: []types.PartitionInfo{{Topic: "test-topic", Partition: 0}},
 	})
-	cmd := NewHeartbeatCmd(context.Background())
-	_, err := sendCmd(actor, cmd, cmd.ResultChan())
+	_, err := ask(context.Background(), actor, func() error { return actor.handleHeartbeat(context.Background()) })
 	require.NoError(t, err)
 
 	select {
@@ -2568,8 +2561,7 @@ func TestConsumerActor_Poll_SameGenAssignmentChange_UsesNewAssignment(t *testing
 		GenerationID:       1,
 		AssignedPartitions: []types.PartitionInfo{p1},
 	})
-	cmd := NewHeartbeatCmd(context.Background())
-	_, err := sendCmd(actor, cmd, cmd.ResultChan())
+	_, err := ask(context.Background(), actor, func() error { return actor.handleHeartbeat(context.Background()) })
 	require.NoError(t, err)
 
 	before := len(mocks.message.getFetchBatchCalls())
@@ -2676,11 +2668,9 @@ func TestConsumerActor_Poll_NotificationsDoNotFloodDB(t *testing.T) {
 }
 
 // getActorState 通过命令通道线程安全地读取 actor 状态
-func getActorState(t *testing.T, actor *ConsumerActor) GetStateResult {
+func getActorState(t *testing.T, actor *ConsumerActor) actorState {
 	t.Helper()
-	cmd := NewGetStateCmd(context.Background())
-	result, err := sendCmd(actor, cmd, cmd.ResultChan())
-	require.NoError(t, err)
+	result := actor.getState(context.Background())
 	return result
 }
 
@@ -2919,8 +2909,7 @@ func TestConsumerActor_AutoCommit_AcknowledgeAndRebalance(t *testing.T) {
 	require.Equal(t, int64(42), snap.Offsets[p0], "已确认的消息不应再次投递")
 
 	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 2, AssignedPartitions: []types.PartitionInfo{p1}})
-	cmd := NewHeartbeatCmd(context.Background())
-	result, err := sendCmd(actor, cmd, cmd.ResultChan())
+	result, err := ask(context.Background(), actor, func() error { return actor.handleHeartbeat(context.Background()) })
 	require.NoError(t, err)
 	require.NoError(t, result)
 
@@ -2948,8 +2937,7 @@ func TestConsumerActor_RetryFailedRebalanceWhenUnchanged(t *testing.T) {
 	actor.Start()
 	defer actor.Stop()
 	heartbeatNow := func() {
-		cmd := NewHeartbeatCmd(context.Background())
-		_, err := sendCmd(actor, cmd, cmd.ResultChan())
+		_, err := ask(context.Background(), actor, func() error { return actor.handleHeartbeat(context.Background()) })
 		require.NoError(t, err)
 	}
 	fail := func(err error) {

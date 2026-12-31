@@ -35,8 +35,8 @@ type ConsumerActor struct {
 	config ConsumerConfig
 	id     string
 
-	// 命令通道
-	cmdCh chan Command
+	// 主循环依次执行其中的函数，见 ask、do 与 post
+	cmdCh chan func()
 
 	// 状态（只在 actor 内访问，无锁）
 	stateMachine    *consumerStateMachine
@@ -150,7 +150,7 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 	actor := &ConsumerActor{
 		config:          config,
 		id:              utils.GenerateConsumerID(config.ClientID),
-		cmdCh:           make(chan Command, 100), // 带缓冲的命令通道
+		cmdCh:           make(chan func(), 100),
 		stateMachine:    newConsumerStateMachine(),
 		assignment:      nil,
 		consumedSeqs:    make(map[types.PartitionInfo]int64),
@@ -235,8 +235,8 @@ func (a *ConsumerActor) run() {
 
 	for {
 		select {
-		case cmd := <-a.cmdCh:
-			a.handleCommand(cmd)
+		case f := <-a.cmdCh:
+			f()
 		case <-a.stopCh:
 			a.logger().Debug("Actor 主循环收到停止信号", "consumer-id", a.id)
 			return
@@ -244,39 +244,7 @@ func (a *ConsumerActor) run() {
 	}
 }
 
-// sendResult 发送结果到 channel 并关闭
-func sendResult[R any](ch chan<- R, result R) {
-	defer close(ch)
-	ch <- result
-}
-
-// handleCommand 分发命令到对应的处理方法
-func (a *ConsumerActor) handleCommand(cmd Command) {
-	switch c := cmd.(type) {
-	case HeartbeatCmd:
-		sendResult(c.Result(), a.handleHeartbeat(c.context()))
-	case PollSnapshotCmd:
-		sendResult(c.Result(), a.handlePollSnapshot())
-	case CloseCmd:
-		sendResult(c.Result(), a.handleClose())
-	case GetStateCmd:
-		sendResult(c.Result(), a.handleGetState())
-	case SubscribeCmd:
-		sendResult(c.Result(), a.handleSubscribe(c.Topics))
-	case PrepareCommitCmd:
-		sendResult(c.Result(), a.handlePrepareCommit())
-	case CommittedCmd:
-		sendResult(c.Result(), a.handleCommitted(c.PendingCommit))
-	case ReloadCmd:
-		sendResult(c.Result(), a.handleReload(c.context(), c.GenerationID, c.Epoch))
-	case UpdateOffsetsCmd:
-		sendResult(c.Result(), a.handleUpdateOffsets(c.Offsets))
-	default:
-		a.logger().Warn("收到未知命令类型", "type", fmt.Sprintf("%T", cmd))
-	}
-}
-
-// heartbeatLoop 心跳循环，定期发送 HeartbeatCmd 到 actor
+// heartbeatLoop 心跳循环，定期使主循环发送心跳
 func (a *ConsumerActor) heartbeatLoop() {
 	defer a.wg.Done()
 
@@ -284,14 +252,12 @@ func (a *ConsumerActor) heartbeatLoop() {
 	defer ticker.Stop()
 
 	for {
-		// 发送心跳命令
-		cmd := NewHeartbeatCmd(a.lifecycleCtx)
-		result, err := sendCmd(a, cmd, cmd.ResultChan())
+		result, err := ask(a.lifecycleCtx, a, func() error { return a.handleHeartbeat(a.lifecycleCtx) })
 		if err != nil {
 			if a.lifecycleCtx.Err() != nil {
 				return
 			}
-			a.logger().Warn("心跳命令失败", "error", err, "consumer-id", a.id)
+			a.logger().Warn("心跳未执行", "error", err, "consumer-id", a.id)
 		} else if result != nil {
 			a.logger().Warn("心跳处理失败", "error", result, "consumer-id", a.id)
 		}
@@ -334,7 +300,7 @@ func (a *ConsumerActor) autoCommitLoop() {
 
 // ========== 命令处理方法 ==========
 
-// handleHeartbeat 处理心跳命令
+// handleHeartbeat 发送心跳，并按返回的代际与分配更新状态
 func (a *ConsumerActor) handleHeartbeat(ctx context.Context) error {
 	// 如果消费者正在停止，不发送心跳
 	if a.stateMachine.IsAny(StateStopping, StateStopped) || ctx.Err() != nil {
@@ -427,24 +393,16 @@ func (a *ConsumerActor) progressLost(progress []*consumerprogress.Progress, serv
 	})
 }
 
-// reload 使主循环重新读取消费进度，在发现数据库可能丢失了最近的事务时调用，参数为发现时的状态。
-// 不等待处理：之后的命令都排在它后面
+// reload 使主循环重新读取消费进度，在发现数据库可能丢失了最近的事务时调用，参数为发现时的状态
 func (a *ConsumerActor) reload(generationID uint, epoch int64) {
-	select {
-	case a.cmdCh <- NewReloadCmd(a.lifecycleCtx, generationID, epoch):
-	case <-a.stopCh:
-	}
-}
-
-func (a *ConsumerActor) handleReload(ctx context.Context, generationID uint, epoch int64) error {
-	if generationID != a.generationID || epoch != a.epoch || !a.stateMachine.Is(StateReady) { // 其间已重新读取过
-		return nil
-	}
-	err := a.doRebalance(ctx, a.generationID, a.assignment)
-	if err != nil { // 由之后的心跳重试
-		a.logger().Warn("重新读取消费进度失败", "error", err, "consumer-id", a.id)
-	}
-	return err
+	a.post(func() {
+		if generationID != a.generationID || epoch != a.epoch || !a.stateMachine.Is(StateReady) { // 其间已重新读取过
+			return
+		}
+		if err := a.doRebalance(a.lifecycleCtx, a.generationID, a.assignment); err != nil { // 由之后的心跳重试
+			a.logger().Warn("重新读取消费进度失败", "error", err, "consumer-id", a.id)
+		}
+	})
 }
 
 // invalidate 使这些分区此前投递的消息作废：确认时忽略，并立即重新投递
@@ -460,8 +418,8 @@ func (a *ConsumerActor) invalidate(partitions []types.PartitionInfo) {
 
 // handlePollSnapshot 返回 Poll 流程所需的状态快照（纯读，快速返回）
 // Assignment 与 Offsets 在同一条命令内克隆，保证两者一致
-func (a *ConsumerActor) handlePollSnapshot() PollSnapshotResult {
-	return PollSnapshotResult{
+func (a *ConsumerActor) handlePollSnapshot() pollSnapshot {
+	return pollSnapshot{
 		State:        a.stateMachine.Get(),
 		GenerationID: a.generationID,
 		Assignment:   slices.Clone(a.assignment),
@@ -491,9 +449,8 @@ func checkPollable(state ConsumerState, groupID string) error {
 	}
 }
 
-func (a *ConsumerActor) pollSnapshot(ctx context.Context) (PollSnapshotResult, error) {
-	cmd := NewPollSnapshotCmd(ctx)
-	return sendCmd(a, cmd, cmd.ResultChan())
+func (a *ConsumerActor) pollSnapshot(ctx context.Context) (pollSnapshot, error) {
+	return ask(ctx, a, a.handlePollSnapshot)
 }
 
 // lifecycleDone 返回 actor 生命周期结束信号。
@@ -584,8 +541,7 @@ func (a *ConsumerActor) shutdown() {
 	started := a.started
 	a.startMu.Unlock()
 	if started {
-		cmd := NewCloseCmd()
-		_, _ = sendCmd(a, cmd, cmd.ResultChan())
+		_ = a.do(context.Background(), a.handleClose)
 	} else if a.stateMachine.Transition(StateStopping) == nil {
 		a.stateMachine.MustTransition(StateStopped)
 	}
@@ -637,13 +593,13 @@ func (a *ConsumerActor) releasePoll() {
 
 // uncommitted 返回分区最近一次投递的情况；其中的消息都已提交，或已作废时 ok 为 false。
 // 重新均衡后不能使保留的分区全部作废：可能有消息正在另一个 goroutine 中处理
-func (a *ConsumerActor) uncommitted(snap PollSnapshotResult, p types.PartitionInfo) (d deliveredState, ok bool) {
+func (a *ConsumerActor) uncommitted(snap pollSnapshot, p types.PartitionInfo) (d deliveredState, ok bool) {
 	d, ok = a.delivered[p]
 	return d, ok && d.maxSeq > snap.Offsets[p] && d.epoch >= snap.ValidEpoch[p]
 }
 
 // redeliverIn 返回再等多久就应重投未提交的消息，没有时返回 timeout。须跨多次 Poll 计算：期间可能因其他分区的消息而返回
-func (a *ConsumerActor) redeliverIn(snap PollSnapshotResult, timeout time.Duration) time.Duration {
+func (a *ConsumerActor) redeliverIn(snap pollSnapshot, timeout time.Duration) time.Duration {
 	left := timeout
 	for _, p := range snap.Assignment {
 		if d, ok := a.uncommitted(snap, p); ok {
@@ -671,7 +627,7 @@ func (a *ConsumerActor) recordDelivery(messages []ConsumerMessage) {
 // 使用方处理失败后不提交、继续 Poll，若随后提交了更新的消息，失败的消息就会被越过。
 // 有未提交消息的分区，距上次投递不足 redeliverAfter 时整个跳过，否则每到一条新消息，未提交的都会重投一次。
 // 不要跳过上一次 Poll 刚返回的分区：处理慢时，失败的消息要多等一整批才能重试。
-func (a *ConsumerActor) fetchMessages(ctx context.Context, snap PollSnapshotResult, redeliverAfter time.Duration) ([]ConsumerMessage, error) {
+func (a *ConsumerActor) fetchMessages(ctx context.Context, snap pollSnapshot, redeliverAfter time.Duration) ([]ConsumerMessage, error) {
 	requests := make([]message.FetchRequest, 0, len(snap.Assignment))
 	for _, p := range snap.Assignment {
 		if d, ok := a.uncommitted(snap, p); ok && time.Since(d.at) < redeliverAfter {
@@ -754,7 +710,7 @@ const pollErrorDelay = 100 * time.Millisecond
 
 // wait 等待到 timeout、收到通知、重新均衡，或有分区此前投递的消息已全部提交：其后的新消息可以投递了。
 // notified 表示提前收到了通知
-func (a *ConsumerActor) wait(ctx context.Context, timeout time.Duration, snap PollSnapshotResult) (notified bool, err error) {
+func (a *ConsumerActor) wait(ctx context.Context, timeout time.Duration, snap pollSnapshot) (notified bool, err error) {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	var notify <-chan types.PartitionInfo
@@ -968,10 +924,10 @@ func (a *ConsumerActor) determineStartSeq(ctx context.Context, partitions []type
 }
 
 // handleClose 处理关闭命令
-func (a *ConsumerActor) handleClose() error {
+func (a *ConsumerActor) handleClose() {
 	// 状态转换到 Stopping
 	if err := a.stateMachine.Transition(StateStopping); err != nil {
-		return nil // 已经在停止中，直接返回
+		return // 已经在停止中，直接返回
 	}
 
 	// 如果是自动提交模式，执行最后一次提交
@@ -990,21 +946,10 @@ func (a *ConsumerActor) handleClose() error {
 
 	// 状态转换到 Stopped（从 Stopping -> Stopped 一定合法，不需要检查错误）
 	a.stateMachine.MustTransition(StateStopped)
-
-	return nil
-}
-
-// handleGetState 处理获取状态命令
-func (a *ConsumerActor) handleGetState() GetStateResult {
-	return GetStateResult{
-		State:        a.stateMachine.Get(),
-		GenerationID: a.generationID,
-		Assignment:   slices.Clone(a.assignment),
-	}
 }
 
 // handleSubscribe 处理订阅命令
-func (a *ConsumerActor) handleSubscribe(topics []string) SubscribeResult {
+func (a *ConsumerActor) handleSubscribe(topics []string) {
 	a.topics = topics
 
 	// 状态转换: Uninitialized -> Joining
@@ -1018,11 +963,7 @@ func (a *ConsumerActor) handleSubscribe(topics []string) SubscribeResult {
 			a.wg.Add(1)
 			go a.autoCommitLoop()
 		}
-
-		return SubscribeResult{Started: true}
 	}
-
-	return SubscribeResult{Started: false}
 }
 
 const commitTimeout = 5 * time.Second // 提交进度的时限
@@ -1048,7 +989,7 @@ func (a *ConsumerActor) commitInLoop(ctx context.Context) error {
 }
 
 // handlePrepareCommit 返回已确认而未写入数据库的位置
-func (a *ConsumerActor) handlePrepareCommit() PendingCommit {
+func (a *ConsumerActor) handlePrepareCommit() pendingCommit {
 	offsets := lo.MapValues(a.offsetsToCommit, func(seq int64, p types.PartitionInfo) consumerprogress.Offset {
 		known, ok := a.committedSeqs[p]
 		if !ok {
@@ -1056,11 +997,11 @@ func (a *ConsumerActor) handlePrepareCommit() PendingCommit {
 		}
 		return consumerprogress.Offset{Seq: seq, Known: known}
 	})
-	return PendingCommit{GenerationID: a.generationID, ServerID: a.serverID, Offsets: offsets, Epoch: a.epoch}
+	return pendingCommit{GenerationID: a.generationID, ServerID: a.serverID, Offsets: offsets, Epoch: a.epoch}
 }
 
 // handleCommitted 登记已写入数据库的位置
-func (a *ConsumerActor) handleCommitted(c PendingCommit) struct{} {
+func (a *ConsumerActor) handleCommitted(c pendingCommit) {
 	for p, o := range c.Offsets {
 		// 写入期间已重新均衡的，保留的分区同样要登记，否则会等到重新投递后才知道已提交
 		if !slices.Contains(a.assignment, p) || c.Epoch < a.validEpoch[p] {
@@ -1073,7 +1014,6 @@ func (a *ConsumerActor) handleCommitted(c PendingCommit) struct{} {
 		}
 	}
 	a.signalChanged()
-	return struct{}{}
 }
 
 // acceptOffset 判断是否接受对某个分区的确认
@@ -1088,7 +1028,7 @@ func (a *ConsumerActor) acceptOffset(partition types.PartitionInfo, seq int64) b
 }
 
 // handleUpdateOffsets 处理对消息的确认
-func (a *ConsumerActor) handleUpdateOffsets(offsets acked) struct{} {
+func (a *ConsumerActor) handleUpdateOffsets(offsets acked) {
 	outdated := false
 	for k, seq := range offsets {
 		p := k.PartitionInfo
@@ -1111,7 +1051,6 @@ func (a *ConsumerActor) handleUpdateOffsets(offsets acked) struct{} {
 	if a.config.EnableAutoCommit {
 		a.signalChanged()
 	}
-	return struct{}{}
 }
 
 // ========== 公开 API 方法 ==========
@@ -1204,8 +1143,7 @@ func (a *ConsumerActor) Poll(ctx context.Context, timeout time.Duration) ([]Cons
 // SubscribeTopics 注册消费者要监听的 Topic 列表
 // 必须在第一次调用 Poll 之前调用，同时触发消费者加入消费组并开始心跳
 func (a *ConsumerActor) SubscribeTopics(topics ...string) {
-	cmd := NewSubscribeCmd(topics)
-	_, _ = sendCmd(a, cmd, cmd.ResultChan())
+	_ = a.do(context.Background(), func() { a.handleSubscribe(topics) })
 }
 
 // Close 优雅关闭消费者，见 Consumer.Close
@@ -1227,8 +1165,7 @@ func (a *ConsumerActor) commitMessages(ctx context.Context, messages []ConsumerM
 	if a.inUserTx(ctx) {
 		return errInTransaction
 	}
-	cmd := NewUpdateOffsetsCmd(ctx, ackedOf(messages))
-	if _, err := sendCmd(a, cmd, cmd.ResultChan()); err != nil {
+	if err := a.do(ctx, func() { a.handleUpdateOffsets(ackedOf(messages)) }); err != nil {
 		return err
 	}
 	return a.commit(ctx)
@@ -1258,8 +1195,7 @@ func (a *ConsumerActor) commit(ctx context.Context) error {
 		return a.commitErr
 	}
 	current := a.commitCount.Add(1)
-	cmd := NewPrepareCommitCmd(ctx)
-	pending, err := sendCmd(a, cmd, cmd.ResultChan())
+	pending, err := ask(ctx, a, a.handlePrepareCommit)
 	if err != nil || len(pending.Offsets) == 0 {
 		return err
 	}
@@ -1270,7 +1206,7 @@ func (a *ConsumerActor) commit(ctx context.Context) error {
 	return err
 }
 
-func (a *ConsumerActor) writeProgress(ctx context.Context, pending PendingCommit) error {
+func (a *ConsumerActor) writeProgress(ctx context.Context, pending pendingCommit) error {
 	commitCtx, cancel := context.WithTimeout(ctx, commitTimeout)
 	defer cancel()
 	stale, err := a.progressRepo.Commit(commitCtx, a.config.GroupID, pending.GenerationID, pending.ServerID, pending.Offsets)
@@ -1281,12 +1217,9 @@ func (a *ConsumerActor) writeProgress(ctx context.Context, pending PendingCommit
 	if err != nil {
 		return fmt.Errorf("batch commit offsets: %w", err)
 	}
-	// 已写入，ctx 到期也须登记。不等待处理：之后的命令都排在它后面，而主循环可能正在等待数据库
+	// 已写入，ctx 到期也须登记。不等待处理：主循环可能正在等待数据库
 	pending.Offsets = lo.OmitByKeys(pending.Offsets, stale)
-	select {
-	case a.cmdCh <- NewCommittedCmd(context.Background(), pending):
-	case <-a.stopCh:
-	}
+	a.post(func() { a.handleCommitted(pending) })
 	return nil
 }
 
@@ -1296,11 +1229,12 @@ func (a *ConsumerActor) State() ConsumerState {
 }
 
 // getState 消费者已停止或 ctx 到期时，State 为 StateStopped
-func (a *ConsumerActor) getState(ctx context.Context) GetStateResult {
-	cmd := NewGetStateCmd(ctx)
-	result, err := sendCmd(a, cmd, cmd.ResultChan())
+func (a *ConsumerActor) getState(ctx context.Context) actorState {
+	result, err := ask(ctx, a, func() actorState {
+		return actorState{State: a.stateMachine.Get(), GenerationID: a.generationID, Assignment: slices.Clone(a.assignment)}
+	})
 	if err != nil {
-		return GetStateResult{State: StateStopped}
+		return actorState{State: StateStopped}
 	}
 	return result
 }
@@ -1329,8 +1263,7 @@ func (a *ConsumerActor) Acknowledge(messages ...ConsumerMessage) {
 		return
 	}
 
-	cmd := NewUpdateOffsetsCmd(context.Background(), offsets)
-	_, _ = sendCmd(a, cmd, cmd.ResultChan())
+	_ = a.do(context.Background(), func() { a.handleUpdateOffsets(offsets) })
 }
 
 func (a *ConsumerActor) logger() *slog.Logger {
