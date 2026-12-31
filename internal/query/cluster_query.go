@@ -63,7 +63,7 @@ func (q *clusterQueryMySQL) GetClusterMetrics(ctx context.Context) (*ClusterMetr
 		return nil, err
 	}
 	// 需要扫描整个批次表，而页面会自动刷新，因此缓存结果
-	messages, err := q.messages.get(ctx, 50, time.Minute, func() (n int64, err error) {
+	messages, err := q.messages.get(ctx, 50, func(ctx context.Context) (n int64, err error) {
 		err = q.db.WithContext(ctx).Model(&messagerepo.BatchPO{}).
 			Select("COALESCE(SUM(last_id - first_id + 1), 0)").Scan(&n).Error
 		return n, err
@@ -71,7 +71,7 @@ func (q *clusterQueryMySQL) GetClusterMetrics(ctx context.Context) (*ClusterMetr
 	if err != nil {
 		return nil, err
 	}
-	pending, err := q.pending.get(ctx, 50, time.Minute, func() (n int64, err error) {
+	pending, err := q.pending.get(ctx, 50, func(ctx context.Context) (n int64, err error) {
 		err = q.db.WithContext(ctx).Model(&inboxrepo.InboxPO{}).Where("`pending` = 1").Count(&n).Error
 		return n, err
 	})

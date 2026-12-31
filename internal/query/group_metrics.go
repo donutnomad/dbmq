@@ -94,7 +94,7 @@ func (q *consumerQueryMySQL) GetAllConsumerGroupsSummary(ctx context.Context) ([
 // groupLags 返回各消费组的总积压，键为小写的消费组名。
 // 只扫描积压部分，不统计整个批次表；每个打开的仪表板都会定时刷新，因此缓存结果
 func (q *consumerQueryMySQL) groupLags(ctx context.Context) (map[string]int64, error) {
-	return q.lags.get(ctx, 10, 5*time.Second, func() (map[string]int64, error) {
+	return q.lags.get(ctx, 10, func(ctx context.Context) (map[string]int64, error) {
 		lags := make(map[string]int64)
 		err := readSnapshot(ctx, q.db, func(tx *gorm.DB) error {
 			var progress []consumerprogressrepo.ProgressPO

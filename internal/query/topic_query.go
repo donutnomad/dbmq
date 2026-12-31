@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"time"
 
 	"github.com/donutnomad/dbmq/internal/interfaces"
 	"github.com/donutnomad/dbmq/internal/pkg/utils"
@@ -121,7 +120,7 @@ func loadTopicMetrics(tx *gorm.DB, topics []topicrepo.TopicPO, where string, arg
 // topicTotals 返回各 Topic 的消息总数与大小，键为 utils.FoldCase 处理后的 Topic 名。
 // 需要扫描整个批次表，而仪表板每隔几秒刷新一次，因此缓存结果
 func (q *topicQueryMySQL) topicTotals(ctx context.Context) (map[string]topicTotal, error) {
-	return q.totals.get(ctx, 50, time.Minute, func() (map[string]topicTotal, error) {
+	return q.totals.get(ctx, 50, func(ctx context.Context) (map[string]topicTotal, error) {
 		batches, err := loadBatchStats(q.db.WithContext(ctx), "")
 		if err != nil {
 			return nil, err
