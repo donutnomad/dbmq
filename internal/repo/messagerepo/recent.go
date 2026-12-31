@@ -40,7 +40,7 @@ type Recent struct {
 
 	mu         sync.Mutex
 	last       position  // 已读取到的批次
-	loadedAt   time.Time // 最近一次成功读取的开始时间
+	loadedAt   time.Time // 此时之前转发的批次都已读取到
 	resets     int       // reset 的次数
 	partitions map[types.PartitionInfo]*recentPartition
 	loaded     []recentBatch // 在内存中的批次，按读取的顺序
@@ -114,9 +114,10 @@ func (r *Recent) load(ctx context.Context) (more bool, err error) {
 	var rows []struct {
 		BatchPO
 		ServerID string `gorm:"column:server_id"`
+		Now      int64  `gorm:"column:now"`
 	}
 	// 包括 last 本身。它不存在或已改变时，说明已被清理，或主库切换、断电使最近的事务丢失，其后的批次可能使用更小的 ID
-	err = r.db.WithContext(ctx).Raw("SELECT `id`, `topic`, `partition`, `first_id`, `last_id`, `size_bytes`, `last_seq`, @@server_uuid AS `server_id` FROM "+batchTable+
+	err = r.db.WithContext(ctx).Raw("SELECT `id`, `topic`, `partition`, `first_id`, `last_id`, `size_bytes`, `last_seq`, @@server_uuid AS `server_id`, "+NowUs+" AS `now` FROM "+batchTable+
 		" FORCE INDEX (PRIMARY) WHERE `id` >= ? ORDER BY `id` LIMIT ?", r.last.ID, recentBatches+1).Scan(&rows).Error
 	if err != nil {
 		return false, err
@@ -153,6 +154,9 @@ func (r *Recent) load(ctx context.Context) (more bool, err error) {
 		r.last.ID, r.last.LastSeq = b.ID, b.LastSeq
 	}
 	r.loadedAt = start
+	if more { // 其后还有未读取的批次。seq 不小于转发时的数据库时间，据此得知读取到了何时
+		r.loadedAt = start.Add(-time.Duration(max(rows[0].Now-r.last.LastSeq, 0)) * time.Microsecond)
+	}
 	r.evict(start)
 	if len(batches) > 0 {
 		r.wake()
@@ -348,6 +352,7 @@ func (r *Recent) Wait(ctx context.Context, after Cursor, partitions []types.Part
 		if next.ServerID != "" && (all || len(changed) > 0) {
 			return next, lo.Uniq(changed), all, nil
 		}
+		after.ID = max(after.ID, next.ID) // 已检查过的批次不再重复检查，否则等待者与批次都很多时会占满 CPU，且一直持有 mu
 		select {
 		case <-updated:
 		case <-r.stopped:

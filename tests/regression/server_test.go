@@ -230,6 +230,45 @@ func TestServer_FetchFromLaggingServer(t *testing.T) {
 	require.Equal(t, next, got)
 }
 
+// 其他 Topic 突发大量消息、server 来不及读取时，拉取改为直接查询数据库，不能等到全部读完。
+func TestServer_FetchDuringBurst(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	createTopic(t, db, "big", 1, nil)
+	slow := db.Session(&gorm.Session{Logger: &sqlHook{Interface: logger.Discard, fn: func(sql string, _ time.Duration) {
+		if strings.Contains(sql, "FORCE INDEX (PRIMARY) WHERE `id` >=") {
+			time.Sleep(200 * time.Millisecond) // 每次最多读取 100 个批次
+		}
+	}}})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	recent := messagerepo.NewRecent(interfaces.Plain(slow))
+	go recent.Run(ctx)
+	partition := []types.PartitionInfo{{Topic: "t"}}
+	start, _, _, err := recent.Wait(ctx, messagerepo.Cursor{}, partition)
+	require.NoError(t, err)
+	fetch := func() []*message.Message {
+		messages, _, err := recent.FetchBatch(ctx, start.ServerID, messagerepo.Cursor{}, []message.FetchRequest{{Topic: "t", Limit: 10}})
+		require.NoError(t, err)
+		return messages
+	}
+	require.Empty(t, fetch())
+
+	const batches = 5000
+	require.NoError(t, db.Exec("INSERT INTO mq_message_batches (topic, `partition`, first_id, last_id, last_seq)"+
+		" WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 1000)"+
+		" SELECT 'big', 0, s.i, s.i, s.i FROM (SELECT (a.i - 1) * 1000 + b.i + "+messagerepo.NowUs+" AS i FROM n a, n b WHERE a.i <= ?) s ORDER BY s.i", batches/1000).Error)
+	send(t, newProducer(t, db), "t", 1)
+	relayAll(t, db)
+	require.Eventually(t, func() bool { return len(fetch()) == 1 }, 20*time.Second, 50*time.Millisecond)
+	now, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	read, _, _, err := recent.Wait(now, messagerepo.Cursor{}, partition)
+	require.NoError(t, err)
+	require.Less(t, read.ID-start.ID, int64(batches), "应在读完之前就能得到")
+}
+
 // 停止其中一个或全部 server 后恢复，不丢失消息。
 func TestServer_SwitchesToAnother(t *testing.T) {
 	t.Parallel()

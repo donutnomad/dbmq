@@ -192,9 +192,6 @@ func sameBatch(first, row pendingRow, n int, size int64) bool {
 
 var errNoSequenceCounter = errors.New("message sequence counter is not initialized, run AdminClient.InitDB first")
 
-// nowUs 数据库当前时间（Unix 微秒）。不用 UNIX_TIMESTAMP(NOW(6))：会话时区实行夏令时的话，回拨后的一小时内结果会少一小时
-const nowUs = "TIMESTAMPDIFF(MICROSECOND, '1970-01-01', UTC_TIMESTAMP(6))"
-
 // allocate 锁住计数行直到事务结束，分配 n 个连续的序号，返回第一个。
 //
 // 起始序号不小于数据库当前时间：异步复制下主库故障切换会使计数器回退到尚未复制的位置，而运行中的消费者仍以切换前的序号为消费位置；
@@ -202,7 +199,7 @@ const nowUs = "TIMESTAMPDIFF(MICROSECOND, '1970-01-01', UTC_TIMESTAMP(6))"
 func allocate(tx *gorm.DB, hint string, n int) (int64, error) {
 	result := gorm.WithResult()
 	err := tx.Clauses(result).Exec("UPDATE " + hint + messagerepo.SequencePO{}.TableName() +
-		" SET `next_seq` = LAST_INSERT_ID(GREATEST(`next_seq`, " + nowUs + ")) + " + strconv.Itoa(n) + " WHERE `id` = 1").Error
+		" SET `next_seq` = LAST_INSERT_ID(GREATEST(`next_seq`, " + messagerepo.NowUs + ")) + " + strconv.Itoa(n) + " WHERE `id` = 1").Error
 	if err != nil {
 		return 0, err
 	}
