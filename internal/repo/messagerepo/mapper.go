@@ -17,12 +17,3 @@ func ToDomain(msg *MessagePO) *message.Message {
 		CreatedAt:  msg.CreatedAt,
 	}
 }
-
-// ToDomainSlice 从数据库模型切片转换为领域实体切片
-func ToDomainSlice(msgs []MessagePO) []*message.Message {
-	result := make([]*message.Message, len(msgs))
-	for i := range msgs {
-		result[i] = ToDomain(&msgs[i])
-	}
-	return result
-}

@@ -57,7 +57,7 @@ type ConsumerActor struct {
 	heartbeatRepo consumerHeartbeatRepo
 	progressRepo  consumerProgressRepo
 	messageRepo   consumerMessageRepo
-	clock         Clock
+	newTicker     func(time.Duration) (tick <-chan time.Time, stop func()) // 测试中由假时钟代替
 	notifier      Notifier
 
 	// 以下字段仅由持有 pollPermit 的 goroutine 访问
@@ -95,49 +95,9 @@ type deliveredState struct {
 	at     time.Time
 }
 
-// ConsumerActorOption 定义 ConsumerActor 的可选配置函数
-type ConsumerActorOption func(*ConsumerActor)
-
-// WithHeartbeatRepo 设置自定义的心跳仓储实现
-func WithHeartbeatRepo(repo consumerHeartbeatRepo) ConsumerActorOption {
-	return func(a *ConsumerActor) {
-		a.heartbeatRepo = repo
-	}
-}
-
-// WithProgressRepo 设置自定义的消费进度仓储实现
-func WithProgressRepo(repo consumerProgressRepo) ConsumerActorOption {
-	return func(a *ConsumerActor) {
-		a.progressRepo = repo
-	}
-}
-
-// WithMessageRepo 设置自定义的消息仓储实现
-func WithMessageRepo(repo consumerMessageRepo) ConsumerActorOption {
-	return func(a *ConsumerActor) {
-		a.messageRepo = repo
-	}
-}
-
-// WithClock 设置自定义的时钟实现
-// 主要用于单元测试时注入 FakeClock 以控制时间
-func WithClock(clock Clock) ConsumerActorOption {
-	return func(a *ConsumerActor) {
-		a.clock = clock
-	}
-}
-
-// WithNotifier 设置自定义的通知器实现
-// 主要用于单元测试时注入 FakeNotifier
-func WithNotifier(notifier Notifier) ConsumerActorOption {
-	return func(a *ConsumerActor) {
-		a.notifier = notifier
-	}
-}
-
 // NewConsumerActor 创建一个新的 ConsumerActor
-// 可选参数 opts 用于自定义配置，如注入自定义的 Repo、Clock、Notifier 实现
-func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *ConsumerActor {
+// 可选参数 opts 用于自定义配置，见 ConsumerOption
+func NewConsumerActor(config ConsumerConfig, opts ...ConsumerOption) *ConsumerActor {
 	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
 	pollPermit := make(chan struct{}, 1)
 	pollPermit <- struct{}{}
@@ -161,7 +121,10 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerActorOption) *Consu
 		delivered:       make(map[types.PartitionInfo]deliveredState),
 		committedSeqs:   make(map[types.PartitionInfo]int64),
 		topics:          config.Topics,
-		clock:           NewRealClock(),
+		newTicker: func(d time.Duration) (<-chan time.Time, func()) {
+			ticker := time.NewTicker(d)
+			return ticker.C, ticker.Stop
+		},
 		stopCh:          make(chan struct{}),
 		closed:          make(chan struct{}),
 		lifecycleCtx:    lifecycleCtx,
@@ -222,12 +185,6 @@ func (a *ConsumerActor) Start() {
 	go a.run()
 }
 
-// Stop 优雅停止 actor，语义与 Close 一致。
-// 会等待已开始的 onMessage 回调和所有后台 goroutine 结束。
-func (a *ConsumerActor) Stop() {
-	a.shutdown()
-}
-
 // run 是 actor 的主循环
 // 所有状态修改都在此 goroutine 中执行，保证线程安全
 func (a *ConsumerActor) run() {
@@ -248,8 +205,8 @@ func (a *ConsumerActor) run() {
 func (a *ConsumerActor) heartbeatLoop() {
 	defer a.wg.Done()
 
-	ticker := a.clock.NewTicker(a.config.GetHeartbeatInterval())
-	defer ticker.Stop()
+	tick, stop := a.newTicker(a.config.GetHeartbeatInterval())
+	defer stop()
 
 	for {
 		result, err := ask(a.lifecycleCtx, a, func() error { return a.handleHeartbeat(a.lifecycleCtx) })
@@ -270,7 +227,7 @@ func (a *ConsumerActor) heartbeatLoop() {
 
 		// 等待下一次心跳
 		select {
-		case <-ticker.C():
+		case <-tick:
 		case <-a.lifecycleCtx.Done():
 			return
 		}
@@ -281,12 +238,12 @@ func (a *ConsumerActor) heartbeatLoop() {
 func (a *ConsumerActor) autoCommitLoop() {
 	defer a.wg.Done()
 
-	ticker := a.clock.NewTicker(a.config.AutoCommitInterval)
-	defer ticker.Stop()
+	tick, stop := a.newTicker(a.config.AutoCommitInterval)
+	defer stop()
 
 	for {
 		select {
-		case <-ticker.C():
+		case <-tick:
 			if err := a.commit(a.lifecycleCtx); err != nil && a.lifecycleCtx.Err() == nil {
 				a.logger().Error("自动提交失败", "error", err, "consumer-id", a.id)
 			}

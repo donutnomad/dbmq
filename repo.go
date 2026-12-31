@@ -39,6 +39,4 @@ type Notifier interface {
 	NotifyCh() <-chan types.PartitionInfo
 	// Close 关闭 notifier
 	Close() error
-	// IsHealthy 返回连接是否健康
-	IsHealthy() bool
 }

@@ -320,7 +320,7 @@ func TestConsumerActor_NewConsumerActor(t *testing.T) {
 		mocks := newMockConsumerRepos()
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message))
 
 		require.NotNil(t, actor)
 		assert.NotEmpty(t, actor.ID())
@@ -329,13 +329,13 @@ func TestConsumerActor_NewConsumerActor(t *testing.T) {
 	})
 
 	t.Run("creates actor with custom clock and notifier", func(t *testing.T) {
-		fakeClock := NewFakeClock(time.Now())
-		fakeNotifier := NewFakeNotifier()
+		fakeClock := newFakeClock()
+		fakeNotifier := newFakeNotifier()
 		mocks := newMockConsumerRepos()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock), WithNotifier(fakeNotifier))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock), WithConsumerNotifier(fakeNotifier))
 
 		require.NotNil(t, actor)
 		// Check internal state directly since State() requires actor to be started
@@ -347,7 +347,7 @@ func TestConsumerActor_NewConsumerActor(t *testing.T) {
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID:          "test-group",
 			EnableAutoCommit: true,
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message))
 
 		require.NotNil(t, actor)
 		assert.Equal(t, 5*time.Second, actor.config.AutoCommitInterval)
@@ -359,7 +359,7 @@ func TestConsumerActor_NewConsumerActor(t *testing.T) {
 			GroupID:            "test-group",
 			EnableAutoCommit:   true,
 			AutoCommitInterval: 10 * time.Second,
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message))
 
 		require.NotNil(t, actor)
 		assert.Equal(t, 10*time.Second, actor.config.AutoCommitInterval)
@@ -369,42 +369,42 @@ func TestConsumerActor_NewConsumerActor(t *testing.T) {
 func TestConsumerActor_Start_Stop(t *testing.T) {
 	t.Run("start and stop without subscription", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
 		assert.Equal(t, StateUninitialized, actor.State())
 
-		actor.Stop()
+		actor.Close()
 		// After stop, actor should no longer respond
 	})
 
 	t.Run("stop is idempotent", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
 
 		// Multiple stops should not panic
-		actor.Stop()
-		actor.Stop()
-		actor.Stop()
+		actor.Close()
+		actor.Close()
+		actor.Close()
 	})
 
 	t.Run("stop before start is safe", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message))
 
-		actor.Stop()
+		actor.Close()
 		actor.Start()
 
 		require.Equal(t, StateStopped, actor.State())
@@ -415,7 +415,7 @@ func TestConsumerActor_Start_Stop(t *testing.T) {
 		mocks := newMockConsumerRepos()
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message))
 
 		const callers = 32
 		start := make(chan struct{})
@@ -430,7 +430,7 @@ func TestConsumerActor_Start_Stop(t *testing.T) {
 					actor.Start()
 					return
 				}
-				actor.Stop()
+				actor.Close()
 			}(i%2 == 0)
 		}
 		close(start)
@@ -451,7 +451,7 @@ func TestConsumerActor_Start_Stop(t *testing.T) {
 func TestConsumerActor_SubscribeTopics(t *testing.T) {
 	t.Run("subscribing transitions state to Joining", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		// Setup mock to return nil heartbeat initially
 		mocks.heartbeat.heartbeat = nil
@@ -459,10 +459,10 @@ func TestConsumerActor_SubscribeTopics(t *testing.T) {
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID:           "test-group",
 			HeartbeatInterval: 1 * time.Second,
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		assert.Equal(t, StateUninitialized, actor.State())
 
@@ -474,15 +474,15 @@ func TestConsumerActor_SubscribeTopics(t *testing.T) {
 
 	t.Run("subscribing multiple times does not change state", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID:           "test-group",
 			HeartbeatInterval: 1 * time.Second,
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		actor.SubscribeTopics("test-topic-1")
 		assert.Equal(t, StateJoining, actor.State())
@@ -496,14 +496,14 @@ func TestConsumerActor_SubscribeTopics(t *testing.T) {
 func TestConsumerActor_State(t *testing.T) {
 	t.Run("returns current state", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		assert.Equal(t, StateUninitialized, actor.State())
 
@@ -513,14 +513,14 @@ func TestConsumerActor_State(t *testing.T) {
 
 	t.Run("returns Stopped after stop", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		actor.Stop()
+		actor.Close()
 
 		// After stop, State() should return StateStopped
 		assert.Equal(t, StateStopped, actor.State())
@@ -530,8 +530,8 @@ func TestConsumerActor_State(t *testing.T) {
 func TestConsumerActor_Heartbeat_StateTransition(t *testing.T) {
 	t.Run("heartbeat triggers state transition to Ready", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
-		fakeNotifier := NewFakeNotifier()
+		fakeClock := newFakeClock()
+		fakeNotifier := newFakeNotifier()
 
 		// Setup mock to return heartbeat with assignment
 		mocks.heartbeat.heartbeat = &heartbeat.Heartbeat{
@@ -551,10 +551,10 @@ func TestConsumerActor_Heartbeat_StateTransition(t *testing.T) {
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID:           "test-group",
 			HeartbeatInterval: 1 * time.Second,
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock), WithNotifier(fakeNotifier))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock), WithConsumerNotifier(fakeNotifier))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		// Subscribe to start heartbeat loop
 		actor.SubscribeTopics("test-topic")
@@ -579,7 +579,7 @@ func TestConsumerActor_Heartbeat_StateTransition(t *testing.T) {
 
 	t.Run("heartbeat error does not crash actor", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		// Setup mock to return error on heartbeat
 		mocks.heartbeat.upsertErr = errors.New("database connection lost")
@@ -587,10 +587,10 @@ func TestConsumerActor_Heartbeat_StateTransition(t *testing.T) {
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID:           "test-group",
 			HeartbeatInterval: 1 * time.Second,
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		actor.SubscribeTopics("test-topic")
 
@@ -605,7 +605,7 @@ func TestConsumerActor_Heartbeat_StateTransition(t *testing.T) {
 
 func TestConsumerActor_HeartbeatOperationTimeoutKeepsActorResponsive(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	upsertStarted := make(chan struct{})
 	var startedOnce sync.Once
 	mocks.heartbeat.upsertFn = func(ctx context.Context, _, _ string, _ []string) error {
@@ -618,7 +618,7 @@ func TestConsumerActor_HeartbeatOperationTimeoutKeepsActorResponsive(t *testing.
 		GroupID:                   "test-group",
 		HeartbeatInterval:         time.Second,
 		HeartbeatOperationTimeout: 20 * time.Millisecond,
-	}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+	}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 	actor.Start()
 	t.Cleanup(actor.Close)
 	actor.SubscribeTopics("test-topic")
@@ -635,7 +635,7 @@ func TestConsumerActor_HeartbeatOperationTimeoutKeepsActorResponsive(t *testing.
 
 func TestConsumerActor_CloseCancelsBlockedHeartbeat(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	upsertStarted := make(chan struct{})
 	mocks.heartbeat.upsertFn = func(ctx context.Context, _, _ string, _ []string) error {
 		close(upsertStarted)
@@ -647,7 +647,7 @@ func TestConsumerActor_CloseCancelsBlockedHeartbeat(t *testing.T) {
 		GroupID:                   "test-group",
 		HeartbeatInterval:         time.Second,
 		HeartbeatOperationTimeout: time.Hour,
-	}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+	}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 	actor.Start()
 	actor.SubscribeTopics("test-topic")
 
@@ -673,14 +673,14 @@ func TestConsumerActor_CloseCancelsBlockedHeartbeat(t *testing.T) {
 func TestConsumerActor_Poll_NotReady(t *testing.T) {
 	t.Run("Poll returns error when state is Uninitialized", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		defer cancel()
@@ -695,15 +695,15 @@ func TestConsumerActor_Poll_NotReady(t *testing.T) {
 
 	t.Run("Poll returns error when state is Joining", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID:           "test-group",
 			HeartbeatInterval: 1 * time.Second,
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		actor.SubscribeTopics("test-topic")
 		assert.Equal(t, StateJoining, actor.State())
@@ -721,15 +721,15 @@ func TestConsumerActor_Poll_NotReady(t *testing.T) {
 
 	t.Run("Poll returns error when state is Rebalancing", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID:           "test-group",
 			HeartbeatInterval: 1 * time.Second,
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		// Manually set state to Rebalancing for testing
 		actor.stateMachine.state = StateRebalancing
@@ -747,14 +747,14 @@ func TestConsumerActor_Poll_NotReady(t *testing.T) {
 
 	t.Run("Poll returns error when context is cancelled", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel() // Cancel immediately
@@ -769,17 +769,16 @@ func TestConsumerActor_Poll_NotReady(t *testing.T) {
 func TestConsumerActor_Poll_Ready(t *testing.T) {
 	t.Run("Poll returns empty when no messages", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
-		fakeNotifier := NewFakeNotifier()
-		fakeNotifier.SetHealthy(false) // Disable notifier to avoid blocking
+		fakeClock := newFakeClock()
+		fakeNotifier := newFakeNotifier()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID:           "test-group",
 			HeartbeatInterval: 10 * time.Second,
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock), WithNotifier(fakeNotifier))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock), WithConsumerNotifier(fakeNotifier))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		// Manually set up Ready state with assignment
 		actor.stateMachine.state = StateReady
@@ -810,11 +809,11 @@ func TestConsumerActor_Poll_Ready(t *testing.T) {
 func TestConsumerActor_Close(t *testing.T) {
 	t.Run("close transitions through Stopping to Stopped", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
 
@@ -826,7 +825,7 @@ func TestConsumerActor_Close(t *testing.T) {
 
 	t.Run("close with auto commit performs final commit", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		mocks.progress.committedOffsets = []*consumerprogress.Progress{}
 
@@ -834,7 +833,7 @@ func TestConsumerActor_Close(t *testing.T) {
 			GroupID:            "test-group",
 			EnableAutoCommit:   true,
 			AutoCommitInterval: 10 * time.Second,
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
 
@@ -858,11 +857,11 @@ func TestConsumerActor_Close(t *testing.T) {
 
 	t.Run("close is idempotent", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
 
@@ -895,12 +894,12 @@ func TestConsumerActor_Close(t *testing.T) {
 
 	t.Run("close from Joining state", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID:           "test-group",
 			HeartbeatInterval: 10 * time.Second,
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
 
@@ -917,7 +916,7 @@ func TestConsumerActor_Close_ConcurrentCalls(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	actor := NewConsumerActor(ConsumerConfig{
 		GroupID: "test-group",
-	}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+	}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message))
 	actor.Start()
 
 	const callers = 32
@@ -950,7 +949,7 @@ func TestConsumerActor_Stop_ConcurrentCalls(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	actor := NewConsumerActor(ConsumerConfig{
 		GroupID: "test-group",
-	}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+	}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message))
 	actor.Start()
 
 	const callers = 32
@@ -962,7 +961,7 @@ func TestConsumerActor_Stop_ConcurrentCalls(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			actor.Stop()
+			actor.Close()
 		}()
 	}
 	close(start)
@@ -983,7 +982,7 @@ func TestConsumerActor_CloseAndStopShareShutdown(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	actor := NewConsumerActor(ConsumerConfig{
 		GroupID: "test-group",
-	}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+	}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message))
 	actor.Start()
 
 	const callers = 32
@@ -999,7 +998,7 @@ func TestConsumerActor_CloseAndStopShareShutdown(t *testing.T) {
 				actor.Close()
 				return
 			}
-			actor.Stop()
+			actor.Close()
 		}(i%2 == 0)
 	}
 	close(start)
@@ -1019,17 +1018,17 @@ func TestConsumerActor_CloseAndStopShareShutdown(t *testing.T) {
 func TestConsumerActor_Acknowledge(t *testing.T) {
 	t.Run("acknowledge updates offsets to commit", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		p0 := types.PartitionInfo{Topic: "test-topic", Partition: 0}
 		p1 := types.PartitionInfo{Topic: "test-topic", Partition: 1}
 		actor.assignment = []types.PartitionInfo{p0, p1}
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		messages := []ConsumerMessage{
 			{Topic: "test-topic", Partition: 0, ID: 30, Seq: 10},
@@ -1051,25 +1050,25 @@ func TestConsumerActor_Acknowledge(t *testing.T) {
 	t.Run("acknowledge ignores messages without seq", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
 		actor := NewConsumerActor(ConsumerConfig{GroupID: "test-group"},
-			WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(NewFakeClock(time.Now())))
+			WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(newFakeClock()))
 		actor.Start()
 
 		actor.Acknowledge(ConsumerMessage{Topic: "test-topic", Partition: 0, ID: 10})
-		actor.Stop()
+		actor.Close()
 
 		assert.Empty(t, actor.offsetsToCommit)
 	})
 
 	t.Run("acknowledge with empty messages does nothing", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		// Should not panic or block
 		actor.Acknowledge()
@@ -1091,9 +1090,9 @@ func TestConsumerActor_ProgressLost(t *testing.T) {
 		mocks.progress.serverID = id
 	}
 	server("a", 5, 100)
-	actor := NewConsumerActor(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Hour, EnableAutoCommit: true, AutoCommitInterval: time.Hour}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+	actor := NewConsumerActor(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Hour, EnableAutoCommit: true, AutoCommitInterval: time.Hour}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message))
 	actor.Start()
-	defer actor.Stop()
+	defer actor.Close()
 	actor.SubscribeTopics("t")
 	require.Eventually(t, actor.IsReady, time.Second, 5*time.Millisecond)
 	beat := func() {
@@ -1155,16 +1154,16 @@ func TestConsumerActor_ProgressLost(t *testing.T) {
 	server("d", 5, 50)
 	beat()
 	epoch = snapshot().Epoch
-	actor.Stop()
+	actor.Close()
 	require.Equal(t, epoch, actor.validEpoch[p])
 }
 
 // 已等满 timeout 时，若重新均衡一直失败，Poll 不得空转。
 func TestConsumerActor_Poll_FailingRebalanceNoSpin(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	actor := NewConsumerActor(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Hour}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+	actor := NewConsumerActor(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Hour}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message))
 	actor.Start()
-	defer actor.Stop()
+	defer actor.Close()
 	actor.SubscribeTopics("t")
 	rebalance := func(generation uint) {
 		mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: generation, AssignedPartitions: []types.PartitionInfo{{Topic: "t"}}})
@@ -1192,7 +1191,7 @@ func TestConsumerActor_Poll_FailingRebalanceNoSpin(t *testing.T) {
 func TestConsumerActor_Close_InsideAndOutsideCallback(t *testing.T) {
 	mocks := newMockConsumerRepos()
 	for range 2000 {
-		actor := NewConsumerActor(ConsumerConfig{GroupID: "g"}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+		actor := NewConsumerActor(ConsumerConfig{GroupID: "g"}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message))
 		actor.Start()
 		inCallback, done := make(chan struct{}), make(chan struct{})
 		go func() {
@@ -1219,14 +1218,14 @@ func TestConsumerActor_Close_InsideAndOutsideCallback(t *testing.T) {
 func TestConsumerActor_CommitSync(t *testing.T) {
 	t.Run("commit sync commits pending offsets", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		// Setup offsets to commit
 		actor.assignment = []types.PartitionInfo{{Topic: "test-topic", Partition: 0}}
@@ -1248,14 +1247,14 @@ func TestConsumerActor_CommitSync(t *testing.T) {
 
 	t.Run("commit sync with no pending offsets succeeds", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		err := actor.CommitSync(context.Background())
 		require.NoError(t, err)
@@ -1269,14 +1268,14 @@ func TestConsumerActor_CommitSync(t *testing.T) {
 	t.Run("commit sync returns error on failure", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
 		mocks.progress.batchCommitErr = errors.New("commit failed")
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		actor.assignment = []types.PartitionInfo{{Topic: "test-topic", Partition: 0}}
 		actor.offsetsToCommit = map[types.PartitionInfo]int64{
@@ -1292,28 +1291,28 @@ func TestConsumerActor_CommitSync(t *testing.T) {
 func TestConsumerActor_IsReady(t *testing.T) {
 	t.Run("returns false when not in Ready state", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		assert.False(t, actor.IsReady())
 	})
 
 	t.Run("returns false when Ready but no partitions assigned", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		// Manually set state to Ready without assignments
 		actor.stateMachine.state = StateReady
@@ -1323,14 +1322,14 @@ func TestConsumerActor_IsReady(t *testing.T) {
 
 	t.Run("returns true when Ready with partitions assigned", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		// Manually set state to Ready with assignments
 		actor.stateMachine.state = StateReady
@@ -1347,8 +1346,8 @@ func TestConsumerActor_IsReady(t *testing.T) {
 func TestConsumerActor_Rebalance(t *testing.T) {
 	t.Run("rebalance updates generation and assignment", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
-		fakeNotifier := NewFakeNotifier()
+		fakeClock := newFakeClock()
+		fakeNotifier := newFakeNotifier()
 
 		// Setup mock for rebalance - start with generation 1
 		mocks.heartbeat.heartbeat = &heartbeat.Heartbeat{
@@ -1364,10 +1363,10 @@ func TestConsumerActor_Rebalance(t *testing.T) {
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID:           "test-group",
 			HeartbeatInterval: 1 * time.Second,
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock), WithNotifier(fakeNotifier))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock), WithConsumerNotifier(fakeNotifier))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		// Subscribe to trigger first heartbeat
 		actor.SubscribeTopics("test-topic")
@@ -1406,7 +1405,7 @@ func TestConsumerActor_Rebalance(t *testing.T) {
 
 	t.Run("rebalance failure restores state and allows retry", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		// Setup mock - 第一次心跳成功，获得分配
 		mocks.heartbeat.heartbeat = &heartbeat.Heartbeat{
@@ -1422,10 +1421,10 @@ func TestConsumerActor_Rebalance(t *testing.T) {
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID:           "test-group",
 			HeartbeatInterval: 1 * time.Second,
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		// Subscribe 并等待第一次心跳完成，进入 Ready 状态
 		actor.SubscribeTopics("test-topic")
@@ -1483,7 +1482,7 @@ func TestConsumerActor_Rebalance(t *testing.T) {
 
 func TestConsumerActor_ConsumeFromLatestPausesWhenLatestIDLookupFails(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	partition := types.PartitionInfo{Topic: "test-topic", Partition: 0}
 	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{
 		GenerationID:       1,
@@ -1495,7 +1494,7 @@ func TestConsumerActor_ConsumeFromLatestPausesWhenLatestIDLookupFails(t *testing
 		GroupID:           "test-group",
 		HeartbeatInterval: time.Second,
 		ConsumeStrategy:   ConsumeFromLatest,
-	}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+	}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 	actor.Start()
 	defer actor.Close()
 	actor.SubscribeTopics("test-topic")
@@ -1542,7 +1541,7 @@ func TestConsumerActor_ConsumeFromLatestPausesWhenLatestIDLookupFails(t *testing
 func TestBug_CoordinatorRaceWindow(t *testing.T) {
 	t.Run("heartbeat with empty partitions during coordinator two-phase commit self-heals", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		// 初始状态：消费者刚订阅，数据库里 generation=0，分区为空
 		mocks.heartbeat.heartbeat = &heartbeat.Heartbeat{
@@ -1554,10 +1553,10 @@ func TestBug_CoordinatorRaceWindow(t *testing.T) {
 			GroupID:           "test-group",
 			HeartbeatInterval: 1 * time.Second,
 			ConsumeStrategy:   ConsumeFromEarliest,
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 		actor.SubscribeTopics("test-topic")
 
 		// 首次心跳：dbGen=0 == currentGen=0，不触发 rebalance，消费者保持 Joining
@@ -1630,12 +1629,12 @@ func TestBug_CoordinatorRaceWindow(t *testing.T) {
 
 // waitingNotifier 在 Poll 进入等待时向 waitCalled 发信号，消除 sleep 竞态
 type waitingNotifier struct {
-	*FakeNotifier
+	*fakeNotifier
 	waitCalled chan struct{}
 }
 
 func newWaitingNotifier() *waitingNotifier {
-	return &waitingNotifier{FakeNotifier: NewFakeNotifier(), waitCalled: make(chan struct{}, 10)}
+	return &waitingNotifier{fakeNotifier: newFakeNotifier(), waitCalled: make(chan struct{}, 10)}
 }
 
 func (n *waitingNotifier) NotifyCh() <-chan types.PartitionInfo {
@@ -1643,11 +1642,11 @@ func (n *waitingNotifier) NotifyCh() <-chan types.PartitionInfo {
 	case n.waitCalled <- struct{}{}:
 	default:
 	}
-	return n.FakeNotifier.NotifyCh()
+	return n.fakeNotifier.NotifyCh()
 }
 
 // startReadyActorWithConfig 创建并驱动一个消费者到 Ready(gen=1, [test-topic:0]) 状态。
-func startReadyActorWithConfig(t *testing.T, mocks *mockConsumerRepos, fakeClock *FakeClock, notifier Notifier, config ConsumerConfig) *ConsumerActor {
+func startReadyActorWithConfig(t *testing.T, mocks *mockConsumerRepos, fakeClock *fakeClock, notifier Notifier, config ConsumerConfig) *ConsumerActor {
 	t.Helper()
 
 	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{
@@ -1657,7 +1656,7 @@ func startReadyActorWithConfig(t *testing.T, mocks *mockConsumerRepos, fakeClock
 		},
 	})
 
-	actor := NewConsumerActor(config, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock), WithNotifier(notifier))
+	actor := NewConsumerActor(config, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock), WithConsumerNotifier(notifier))
 
 	actor.Start()
 	actor.SubscribeTopics("test-topic")
@@ -1672,7 +1671,7 @@ func startReadyActorWithConfig(t *testing.T, mocks *mockConsumerRepos, fakeClock
 }
 
 // startReadyActor 使用默认测试配置创建 Ready actor。
-func startReadyActor(t *testing.T, mocks *mockConsumerRepos, fakeClock *FakeClock, notifier Notifier) *ConsumerActor {
+func startReadyActor(t *testing.T, mocks *mockConsumerRepos, fakeClock *fakeClock, notifier Notifier) *ConsumerActor {
 	t.Helper()
 	return startReadyActorWithConfig(t, mocks, fakeClock, notifier, ConsumerConfig{
 		GroupID:           "test-group",
@@ -1687,11 +1686,11 @@ func startReadyActor(t *testing.T, mocks *mockConsumerRepos, fakeClock *FakeCloc
 // 超过 HeartbeatTimeout 后消费者被协调器误判死亡并清空分区。
 func TestConsumerActor_HeartbeatNotBlockedByPoll(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	notifier := newWaitingNotifier()
 
 	actor := startReadyActor(t, mocks, fakeClock, notifier)
-	defer actor.Stop()
+	defer actor.Close()
 
 	// 启动一个长时间等待的 Poll
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1730,7 +1729,7 @@ func TestConsumerActor_HeartbeatNotBlockedByPoll(t *testing.T) {
 // Close 会阻塞整个 Poll timeout。
 func TestConsumerActor_Close_NotBlockedByPoll(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	notifier := newWaitingNotifier()
 
 	actor := startReadyActor(t, mocks, fakeClock, notifier)
@@ -1771,11 +1770,11 @@ func TestConsumerActor_Close_NotBlockedByPoll(t *testing.T) {
 // TestConsumerActor_Poll_RebalanceDuringWait 等待期间 generation 变化应返回 ErrRebalanceInProgress
 func TestConsumerActor_Poll_RebalanceDuringWait(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	notifier := newWaitingNotifier()
 
 	actor := startReadyActor(t, mocks, fakeClock, notifier)
-	defer actor.Stop()
+	defer actor.Close()
 
 	pollResult := make(chan error, 1)
 	go func() {
@@ -1810,11 +1809,11 @@ func TestConsumerActor_Poll_RebalanceDuringWait(t *testing.T) {
 // rebalance channel 的广播语义。Poll 入口会在此层之上串行化。
 func TestConsumerActor_Wait_AllWakeOnRebalance(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	notifier := newWaitingNotifier()
 
 	actor := startReadyActor(t, mocks, fakeClock, notifier)
-	defer actor.Stop()
+	defer actor.Close()
 	snap, err := actor.pollSnapshot(context.Background())
 	require.NoError(t, err)
 
@@ -1853,11 +1852,11 @@ func TestConsumerActor_Wait_AllWakeOnRebalance(t *testing.T) {
 
 func TestConsumerActor_Poll_SerializesConcurrentCalls(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	notifier := newWaitingNotifier()
 
 	actor := startReadyActor(t, mocks, fakeClock, notifier)
-	defer actor.Stop()
+	defer actor.Close()
 
 	firstResult := make(chan error, 1)
 	go func() {
@@ -1900,7 +1899,7 @@ func TestConsumerActor_Poll_SerializesConcurrentCalls(t *testing.T) {
 
 func TestConsumerActor_Poll_CloseCancelsActiveAndQueuedCalls(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	notifier := newWaitingNotifier()
 
 	actor := startReadyActor(t, mocks, fakeClock, notifier)
@@ -1941,14 +1940,14 @@ func TestConsumerActor_Poll_CloseCancelsActiveAndQueuedCalls(t *testing.T) {
 // FetchBatch 超时后 PollLoop 仍应保活，并在下一次尝试中消费积压消息。
 func TestConsumer_PollLoop_RetriesInternalFetchTimeout(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	actor := startReadyActorWithConfig(t, mocks, fakeClock, nil, ConsumerConfig{
 		GroupID:           "test-group",
 		HeartbeatInterval: time.Second,
 		PollFetchTimeout:  20 * time.Millisecond,
 		ConsumeStrategy:   ConsumeFromEarliest,
 	})
-	defer actor.Stop()
+	defer actor.Close()
 
 	var attempt int
 	mocks.message.fetchBatchFn = func(ctx context.Context, _ []message.FetchRequest) ([]*message.Message, error) {
@@ -2013,7 +2012,7 @@ func TestDefaultFetchRetryDelayBounds(t *testing.T) {
 
 func TestConsumer_PollLoop_FetchBackoffResetsAfterSuccess(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	actor := startReadyActor(t, mocks, fakeClock, nil)
 	defer actor.Close()
 
@@ -2058,14 +2057,14 @@ func TestConsumer_PollLoop_FetchBackoffResetsAfterSuccess(t *testing.T) {
 
 func TestConsumerActor_Poll_InternalFetchTimeoutPreservesCause(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	actor := startReadyActorWithConfig(t, mocks, fakeClock, nil, ConsumerConfig{
 		GroupID:           "test-group",
 		HeartbeatInterval: time.Second,
 		PollFetchTimeout:  20 * time.Millisecond,
 		ConsumeStrategy:   ConsumeFromEarliest,
 	})
-	defer actor.Stop()
+	defer actor.Close()
 
 	mocks.message.fetchBatchFn = func(ctx context.Context, _ []message.FetchRequest) ([]*message.Message, error) {
 		<-ctx.Done()
@@ -2081,8 +2080,8 @@ func TestConsumerActor_Poll_InternalFetchTimeoutPreservesCause(t *testing.T) {
 // 无法连接数据库时查询立即失败，Poll 须稍等再报错，否则使用方直接循环调用 Poll 时会空转
 func TestConsumerActor_Poll_PausesOnError(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	actor := startReadyActor(t, mocks, NewFakeClock(time.Now()), nil)
-	defer actor.Stop()
+	actor := startReadyActor(t, mocks, newFakeClock(), nil)
+	defer actor.Close()
 	mocks.message.fetchBatchFn = func(context.Context, []message.FetchRequest) ([]*message.Message, error) {
 		return nil, errors.New("connection refused")
 	}
@@ -2104,9 +2103,9 @@ func TestConsumerActor_Poll_PausesOnError(t *testing.T) {
 func TestConsumer_PollLoop_StopsOnParentCancellation(t *testing.T) {
 	t.Run("before poll", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 		actor := startReadyActor(t, mocks, fakeClock, nil)
-		defer actor.Stop()
+		defer actor.Close()
 
 		consumer := &Consumer{config: actor.config, actor: actor}
 		ctx, cancel := context.WithCancel(context.Background())
@@ -2119,14 +2118,14 @@ func TestConsumer_PollLoop_StopsOnParentCancellation(t *testing.T) {
 
 	t.Run("during fetch", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 		actor := startReadyActorWithConfig(t, mocks, fakeClock, nil, ConsumerConfig{
 			GroupID:           "test-group",
 			HeartbeatInterval: time.Second,
 			PollFetchTimeout:  time.Hour,
 			ConsumeStrategy:   ConsumeFromEarliest,
 		})
-		defer actor.Stop()
+		defer actor.Close()
 
 		fetchStarted := make(chan struct{})
 		mocks.message.fetchBatchFn = func(ctx context.Context, _ []message.FetchRequest) ([]*message.Message, error) {
@@ -2163,11 +2162,11 @@ func TestConsumer_PollLoop_StopsOnParentCancellation(t *testing.T) {
 // rebalance 后的恢复链：唤醒长等待 Poll，随后立即查询数据库积压。
 func TestConsumer_PollLoop_RebalanceFetchesWithoutLongWait(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	notifier := newWaitingNotifier()
 
 	actor := startReadyActor(t, mocks, fakeClock, notifier)
-	defer actor.Stop()
+	defer actor.Close()
 
 	consumer := &Consumer{config: actor.config, actor: actor}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2215,8 +2214,8 @@ func TestConsumer_PollLoop_RebalanceFetchesWithoutLongWait(t *testing.T) {
 // timeout 为 0 且没有消息时，PollLoop 不得不停地查询数据库。
 func TestConsumer_PollLoop_ZeroTimeoutDoesNotSpin(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	actor := startReadyActor(t, mocks, NewFakeClock(time.Now()), nil)
-	defer actor.Stop()
+	actor := startReadyActor(t, mocks, newFakeClock(), nil)
+	defer actor.Close()
 	mocks.message.fetchBatchFn = func(context.Context, []message.FetchRequest) ([]*message.Message, error) {
 		return []*message.Message{}, nil
 	}
@@ -2233,12 +2232,12 @@ func TestConsumer_PollLoop_ZeroTimeoutDoesNotSpin(t *testing.T) {
 // newSpacedActor 返回已分到 Topic t 的两个分区、启用通知的消费者。last 为各分区最后一条消息的 seq，从 1 开始，调用期间不能并发修改
 func newSpacedActor(t *testing.T, interval time.Duration) (c *Consumer, mocks *mockConsumerRepos, last map[types.PartitionInfo]int64) {
 	mocks, last = newMockConsumerRepos(), make(map[types.PartitionInfo]int64)
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	actor := NewConsumerActor(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Second, PollFetchLimit: 5, MinPollInterval: interval},
-		WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock), WithNotifier(NewFakeNotifier()))
+		WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock), WithConsumerNotifier(newFakeNotifier()))
 	mocks.heartbeat.setHeartbeat(&heartbeat.Heartbeat{GenerationID: 1, AssignedPartitions: []types.PartitionInfo{{Topic: "t"}, {Topic: "t", Partition: 1}}})
 	actor.Start()
-	t.Cleanup(actor.Stop)
+	t.Cleanup(actor.Close)
 	actor.SubscribeTopics("t")
 	require.Eventually(t, func() bool { fakeClock.Advance(2 * time.Second); return getActorState(t, actor).State == StateReady }, 3*time.Second, 20*time.Millisecond)
 	mocks.message.fetchBatchFn = func(_ context.Context, requests []message.FetchRequest) (ret []*message.Message, _ error) {
@@ -2345,8 +2344,8 @@ func TestConsumer_Poll_CommittedBacklogNotSpacedOut(t *testing.T) {
 // ctx 的期限很短时（定时任务、单个请求中调用），PollLoop 也能收到积压的消息。
 func TestConsumer_PollLoop_ShortContext(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	actor := startReadyActor(t, mocks, NewFakeClock(time.Now()), nil)
-	defer actor.Stop()
+	actor := startReadyActor(t, mocks, newFakeClock(), nil)
+	defer actor.Close()
 	mocks.message.mu.Lock()
 	mocks.message.fetchedMessages = []*message.Message{{ID: 1, Seq: 1, Topic: "test-topic", Partition: 0}}
 	mocks.message.mu.Unlock()
@@ -2364,9 +2363,9 @@ func TestConsumer_PollLoop_ShortContext(t *testing.T) {
 // 数据库不响应时，主循环被心跳占用，CommitMessage 与 PollLoop 仍须在 ctx 到期时返回。
 func TestConsumer_ContextHonoredWhileActorBusy(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	actor := startReadyActor(t, mocks, fakeClock, nil)
-	defer actor.Stop()
+	defer actor.Close()
 	entered, release := make(chan struct{}), make(chan struct{})
 	defer close(release)
 	var once sync.Once
@@ -2400,7 +2399,7 @@ func TestConsumer_ContextHonoredWhileActorBusy(t *testing.T) {
 
 func TestConsumer_PollLoop_StopsWhenConsumerClosesDuringTimer(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	actor := startReadyActor(t, mocks, fakeClock, nil)
 	consumer := &Consumer{config: actor.config, actor: actor}
 	t.Cleanup(consumer.Close)
@@ -2430,7 +2429,7 @@ func TestConsumer_PollLoop_StopsWhenConsumerClosesDuringTimer(t *testing.T) {
 
 func TestConsumer_PollLoop_CloseDuringFetchPreventsDelivery(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	actor := startReadyActorWithConfig(t, mocks, fakeClock, nil, ConsumerConfig{
 		GroupID:           "test-group",
 		HeartbeatInterval: time.Second,
@@ -2480,7 +2479,7 @@ func TestConsumer_PollLoop_CloseDuringFetchPreventsDelivery(t *testing.T) {
 
 func TestConsumer_CloseWaitsForInFlightCallback(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	actor := startReadyActor(t, mocks, fakeClock, nil)
 	mocks.message.fetchedMessages = []*message.Message{{ID: 45, Topic: "test-topic", Partition: 0}}
 	consumer := &Consumer{config: actor.config, actor: actor}
@@ -2535,13 +2534,13 @@ func TestConsumer_CloseWaitsForInFlightCallback(t *testing.T) {
 // fetch 必须使用等待后的新 assignment，不能使用等待前的快照
 func TestConsumerActor_Poll_SameGenAssignmentChange_UsesNewAssignment(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	notifier := newWaitingNotifier()
 
 	p1 := types.PartitionInfo{Topic: "test-topic", Partition: 1}
 
 	actor := startReadyActor(t, mocks, fakeClock, notifier) // Ready: gen=1, [p0]
-	defer actor.Stop()
+	defer actor.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	pollDone := make(chan struct{})
@@ -2587,7 +2586,7 @@ func TestConsumerActor_Poll_SameGenAssignmentChange_UsesNewAssignment(t *testing
 // 等待期间 commit 会推进消费位置，使用等待前的快照会重复拉取已确认的消息
 func TestConsumerActor_Poll_OffsetsTakenAfterWait(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 	notifier := newWaitingNotifier()
 
 	// 初始已提交位置为 10
@@ -2596,7 +2595,7 @@ func TestConsumerActor_Poll_OffsetsTakenAfterWait(t *testing.T) {
 	}
 
 	actor := startReadyActor(t, mocks, fakeClock, notifier)
-	defer actor.Stop()
+	defer actor.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	pollDone := make(chan struct{})
@@ -2645,7 +2644,7 @@ func TestConsumerActor_Poll_NotificationsDoNotFloodDB(t *testing.T) {
 		return len(mocks.message.getFetchBatchCalls()) - before
 	}
 	assert.Equal(t, 2, poll(100*time.Millisecond), "没有通知时只在开始与结束时各查一次")
-	c.actor.notifier.(*FakeNotifier).Notify(types.PartitionInfo{Topic: "t"})
+	c.actor.notifier.(*fakeNotifier).Notify(types.PartitionInfo{Topic: "t"})
 	assert.LessOrEqual(t, poll(time.Second), 3)
 	assert.Equal(t, 1, poll(0))
 
@@ -2655,7 +2654,7 @@ func TestConsumerActor_Poll_NotificationsDoNotFloodDB(t *testing.T) {
 		for tick := time.Tick(time.Millisecond); ; {
 			select {
 			case <-tick:
-				c.actor.notifier.(*FakeNotifier).Notify(types.PartitionInfo{Topic: "t"})
+				c.actor.notifier.(*fakeNotifier).Notify(types.PartitionInfo{Topic: "t"})
 			case <-stop:
 				return
 			}
@@ -2679,7 +2678,7 @@ func getActorState(t *testing.T, actor *ConsumerActor) actorState {
 // 心跳必须触发自愈同步，而不是因 generation 相等而跳过
 func TestConsumerActor_Heartbeat_SameGenAssignmentDrift_SelfHeals(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 
 	p0 := types.PartitionInfo{Topic: "test-topic", Partition: 0}
 	p1 := types.PartitionInfo{Topic: "test-topic", Partition: 1}
@@ -2693,10 +2692,10 @@ func TestConsumerActor_Heartbeat_SameGenAssignmentDrift_SelfHeals(t *testing.T) 
 		GroupID:           "test-group",
 		HeartbeatInterval: 1 * time.Second,
 		ConsumeStrategy:   ConsumeFromEarliest,
-	}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+	}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 	actor.Start()
-	defer actor.Stop()
+	defer actor.Close()
 	actor.SubscribeTopics("test-topic")
 
 	// 驱动到 Ready: gen=1, assignment=[p0]
@@ -2725,7 +2724,7 @@ func TestConsumerActor_Heartbeat_SameGenAssignmentDrift_SelfHeals(t *testing.T) 
 // 会很快推进行 generation）。固化该语义，防止未来改成拒绝回退导致永久卡死。
 func TestConsumerActor_Heartbeat_GenerationRegression_Adopts(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	fakeClock := NewFakeClock(time.Now())
+	fakeClock := newFakeClock()
 
 	p0 := types.PartitionInfo{Topic: "test-topic", Partition: 0}
 	p1 := types.PartitionInfo{Topic: "test-topic", Partition: 1}
@@ -2739,10 +2738,10 @@ func TestConsumerActor_Heartbeat_GenerationRegression_Adopts(t *testing.T) {
 		GroupID:           "test-group",
 		HeartbeatInterval: 1 * time.Second,
 		ConsumeStrategy:   ConsumeFromEarliest,
-	}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+	}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 	actor.Start()
-	defer actor.Stop()
+	defer actor.Close()
 	actor.SubscribeTopics("test-topic")
 
 	// 驱动到 Ready: gen=5, assignment=[p0]
@@ -2769,15 +2768,15 @@ func TestConsumerActor_Heartbeat_GenerationRegression_Adopts(t *testing.T) {
 func TestConsumerActor_ConcurrentAccess(t *testing.T) {
 	t.Run("concurrent state reads are safe", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID:           "test-group",
 			HeartbeatInterval: 10 * time.Second,
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		actor.SubscribeTopics("test-topic")
 
@@ -2798,14 +2797,14 @@ func TestConsumerActor_ConcurrentAccess(t *testing.T) {
 
 	t.Run("concurrent acknowledge calls are safe", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		var wg sync.WaitGroup
 		for i := 0; i < 10; i++ {
@@ -2831,11 +2830,11 @@ func TestConsumerActor_ID(t *testing.T) {
 
 		actor1 := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message))
 
 		actor2 := NewConsumerActor(ConsumerConfig{
 			GroupID: "test-group",
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message))
 
 		assert.NotEmpty(t, actor1.ID())
 		assert.NotEmpty(t, actor2.ID())
@@ -2846,18 +2845,18 @@ func TestConsumerActor_ID(t *testing.T) {
 func TestConsumerActor_AutoCommitLoop(t *testing.T) {
 	t.Run("auto commit loop commits periodically", func(t *testing.T) {
 		mocks := newMockConsumerRepos()
-		fakeClock := NewFakeClock(time.Now())
+		fakeClock := newFakeClock()
 
 		actor := NewConsumerActor(ConsumerConfig{
 			GroupID:            "test-group",
 			EnableAutoCommit:   true,
 			AutoCommitInterval: 1 * time.Second,
 			HeartbeatInterval:  10 * time.Second,
-		}, WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message), WithClock(fakeClock))
+		}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message), withClock(fakeClock))
 
 		actor.assignment = []types.PartitionInfo{{Topic: "test-topic", Partition: 0}}
 		actor.Start()
-		defer actor.Stop()
+		defer actor.Close()
 
 		// Subscribe to start auto commit loop
 		actor.SubscribeTopics("test-topic")
@@ -2892,14 +2891,14 @@ func TestConsumerActor_AutoCommitLoop(t *testing.T) {
 // 自动提交模式：确认后拉取位置立即前进；重平衡时先以旧代际提交，再读取新分配的进度。
 func TestConsumerActor_AutoCommit_AcknowledgeAndRebalance(t *testing.T) {
 	mocks := newMockConsumerRepos()
-	actor := startReadyActorWithConfig(t, mocks, NewFakeClock(time.Now()), newWaitingNotifier(), ConsumerConfig{
+	actor := startReadyActorWithConfig(t, mocks, newFakeClock(), newWaitingNotifier(), ConsumerConfig{
 		GroupID:            "test-group",
 		HeartbeatInterval:  time.Second,
 		ConsumeStrategy:    ConsumeFromEarliest,
 		EnableAutoCommit:   true,
 		AutoCommitInterval: time.Hour,
 	}) // Ready: gen=1, [p0]
-	defer actor.Stop()
+	defer actor.Close()
 
 	p0 := types.PartitionInfo{Topic: "test-topic", Partition: 0}
 	p1 := types.PartitionInfo{Topic: "test-topic", Partition: 1}
@@ -2933,9 +2932,9 @@ func TestConsumerActor_RetryFailedRebalanceWhenUnchanged(t *testing.T) {
 		return &heartbeat.Heartbeat{GenerationID: 1, AssignedPartitions: []types.PartitionInfo{{Topic: "a"}, {Topic: "b"}}}, nil
 	}
 	actor := NewConsumerActor(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Hour},
-		WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(mocks.progress), WithMessageRepo(mocks.message))
+		WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message))
 	actor.Start()
-	defer actor.Stop()
+	defer actor.Close()
 	heartbeatNow := func() {
 		_, err := ask(context.Background(), actor, func() error { return actor.handleHeartbeat(context.Background()) })
 		require.NoError(t, err)
@@ -2977,9 +2976,9 @@ func TestConsumerActor_InitialPositionRegisteredByOther(t *testing.T) {
 	mocks.message.latestSeqs[partition] = 200
 	progress := registeredByOther{mocks.progress, []*consumerprogress.Progress{{Topic: "a", LastConsumedSeq: 100}}}
 	actor := NewConsumerActor(ConsumerConfig{GroupID: "g", HeartbeatInterval: time.Hour, ConsumeStrategy: ConsumeFromLatest},
-		WithHeartbeatRepo(mocks.heartbeat), WithProgressRepo(progress), WithMessageRepo(mocks.message))
+		WithConsumerRepos(mocks.heartbeat, progress, mocks.message))
 	actor.Start()
-	defer actor.Stop()
+	defer actor.Close()
 	actor.SubscribeTopics("a")
 	require.Eventually(t, func() bool { return actor.State() == StateReady }, 5*time.Second, 10*time.Millisecond)
 	snap, err := actor.pollSnapshot(context.Background())
@@ -3016,7 +3015,7 @@ func TestNew_RequiresConfig(t *testing.T) {
 	require.PanicsWithValue(t, "CoordinatorConfig.DB is required", func() { NewCoordinator(CoordinatorConfig{LockTable: "t", NodeAddr: "a", DB: unset}) })
 
 	mocks := newMockConsumerRepos()
-	c, err := NewConsumer(ConsumerConfig{GroupID: "g"}, ConsumerOption(WithHeartbeatRepo(mocks.heartbeat)), ConsumerOption(WithProgressRepo(mocks.progress)), ConsumerOption(WithMessageRepo(mocks.message)))
+	c, err := NewConsumer(ConsumerConfig{GroupID: "g"}, WithConsumerRepos(mocks.heartbeat, mocks.progress, mocks.message))
 	require.NoError(t, err, "已注入全部仓储")
 	c.Close()
 }
@@ -3032,7 +3031,7 @@ func TestConsumer_Poll_SpacingWithinDeadline(t *testing.T) {
 	}()
 	time.Sleep(700 * time.Millisecond)
 	for range 2 {
-		c.actor.notifier.(*FakeNotifier).Notify(types.PartitionInfo{Topic: "t"})
+		c.actor.notifier.(*fakeNotifier).Notify(types.PartitionInfo{Topic: "t"})
 		time.Sleep(100 * time.Millisecond)
 	}
 	assert.InDelta(t, 1, (<-done).Seconds(), 0.3)
@@ -3060,7 +3059,7 @@ func TestConsumer_Poll_UncommittedPartitionNotified(t *testing.T) {
 		done <- result{ms, time.Now()}
 	}()
 	for range 50 {
-		c.actor.notifier.(*FakeNotifier).Notify(p)
+		c.actor.notifier.(*fakeNotifier).Notify(p)
 		time.Sleep(10 * time.Millisecond)
 	}
 	assert.LessOrEqual(t, len(mocks.message.getFetchBatchCalls())-before, 1)

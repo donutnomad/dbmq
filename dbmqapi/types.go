@@ -4,9 +4,6 @@ import "time"
 
 // ==================== Common Types ====================
 
-// EmptyResp 空响应
-type EmptyResp struct{}
-
 // MessageResp 消息响应
 type MessageResp struct {
 	Message string `json:"message"`

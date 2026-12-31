@@ -28,19 +28,3 @@ func ToDomainSlice(assignments []AssignmentPO) []*manualassignment.Assignment {
 	}
 	return result
 }
-
-// ToPO 从领域实体转换为数据库模型
-func ToPO(a *manualassignment.Assignment) *AssignmentPO {
-	if a == nil {
-		return nil
-	}
-	return &AssignmentPO{
-		ID:                a.ID,
-		GroupID:           a.GroupID,
-		ConsumerIDPattern: a.ConsumerIDPattern,
-		Topic:             a.Topic,
-		Partition:         a.Partition,
-		CreatedAt:         a.CreatedAt,
-		UpdatedAt:         a.UpdatedAt,
-	}
-}

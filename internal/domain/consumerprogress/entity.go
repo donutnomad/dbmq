@@ -12,7 +12,6 @@ type Progress struct {
 	Topic                      string    // Topic名称
 	Partition                  uint      // 分区号
 	LastConsumedSeq            int64     // 最后成功消费的消息序号(seq)
-	SubscriptionRegisteredAt   time.Time // 消费组首次订阅此分区的时间
 	SubscriptionStartWatermark int64     // 订阅时topic的最新消息序号(seq)
 	GenerationID               uint      // 最后更新此记录时的代际ID
 	Metadata                   string    // 可选的元数据信息

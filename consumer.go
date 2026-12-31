@@ -29,8 +29,7 @@ type Consumer struct {
 // ConsumerOption 定义 Consumer 的可选配置函数
 type ConsumerOption func(*ConsumerActor)
 
-// WithConsumerRepos 设置自定义的数据访问层实现
-// 主要用于单元测试时注入 mock 实现
+// WithConsumerRepos 替换数据访问层，如 dbmqclient 换成对 server 的请求
 func WithConsumerRepos(heartbeatRepo consumerHeartbeatRepo, progressRepo consumerProgressRepo, messageRepo consumerMessageRepo) ConsumerOption {
 	return func(a *ConsumerActor) {
 		a.heartbeatRepo = heartbeatRepo
@@ -39,16 +38,7 @@ func WithConsumerRepos(heartbeatRepo consumerHeartbeatRepo, progressRepo consume
 	}
 }
 
-// WithConsumerClock 设置自定义的时钟实现
-// 主要用于单元测试时注入 FakeClock 以控制时间
-func WithConsumerClock(clock Clock) ConsumerOption {
-	return func(a *ConsumerActor) {
-		a.clock = clock
-	}
-}
-
-// WithConsumerNotifier 设置自定义的通知器实现
-// 主要用于单元测试时注入 FakeNotifier
+// WithConsumerNotifier 替换接收通知的方式，如 dbmqclient 换成对 server 的长轮询
 func WithConsumerNotifier(notifier Notifier) ConsumerOption {
 	return func(a *ConsumerActor) {
 		a.notifier = notifier
@@ -78,13 +68,7 @@ func NewConsumer(config ConsumerConfig, opts ...ConsumerOption) (*Consumer, erro
 		config.Redis = nil
 	}
 
-	actorOpts := make([]ConsumerActorOption, 0, len(opts))
-	// 将 ConsumerOption 转换为 ConsumerActorOption
-	for _, opt := range opts {
-		actorOpts = append(actorOpts, ConsumerActorOption(opt))
-	}
-
-	actor := NewConsumerActor(config, actorOpts...)
+	actor := NewConsumerActor(config, opts...)
 	if actor.heartbeatRepo == nil || actor.progressRepo == nil || actor.messageRepo == nil {
 		return nil, errors.New("ConsumerConfig.DB is required")
 	}
@@ -133,12 +117,6 @@ func (c *Consumer) State() ConsumerState {
 // IsAutoCommitEnabled 返回是否启用了自动提交
 func (c *Consumer) IsAutoCommitEnabled() bool {
 	return c.config.EnableAutoCommit
-}
-
-// GetLastAutoCommitTime 返回最后一次自动提交的时间
-// 注意: Actor 模型下不再单独跟踪此时间，返回当前时间
-func (c *Consumer) GetLastAutoCommitTime() time.Time {
-	return time.Now()
 }
 
 // Acknowledge 确认一批消息，以及各分区在它们之前的消息，都已经成功处理。

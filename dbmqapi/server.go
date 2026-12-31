@@ -37,11 +37,10 @@ type ServerConfig struct {
 }
 
 type Server struct {
-	config    ServerConfig
-	deps      *Deps
-	engine    gin.IRouter
-	server    *http.Server
-	startTime time.Time
+	config ServerConfig
+	deps   *Deps
+	engine gin.IRouter
+	server *http.Server
 
 	registerOnce sync.Once
 }
@@ -87,10 +86,9 @@ func NewServer(config ServerConfig) (*Server, error) {
 	engine.Use(corsMiddleware())
 	engine.Use(loggingMiddleware())
 	return &Server{
-		config:    config,
-		startTime: time.Now(),
-		deps:      newDeps(db),
-		engine:    engine,
+		config: config,
+		deps:   newDeps(db),
+		engine: engine,
 		server: &http.Server{
 			Addr:         fmt.Sprintf("%s:%d", config.Host, config.Port),
 			Handler:      engine,
@@ -126,9 +124,4 @@ func (s *Server) Stop(ctx context.Context) error {
 // Engine 返回 gin 引擎（用于测试或自定义路由）
 func (s *Server) Engine() gin.IRoutes {
 	return s.engine
-}
-
-// Deps 返回依赖（用于测试）
-func (s *Server) Deps() *Deps {
-	return s.deps
 }

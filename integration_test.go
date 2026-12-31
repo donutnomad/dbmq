@@ -176,7 +176,7 @@ func TestIntegration_TriggerRebalanceWakesPollLoop(t *testing.T) {
 		HeartbeatInterval: 100 * time.Millisecond,
 		ConsumeStrategy:   ConsumeFromEarliest,
 	}
-	actor := NewConsumerActor(consumerConfig, WithNotifier(notifier))
+	actor := NewConsumerActor(consumerConfig, WithConsumerNotifier(notifier))
 	actor.Start()
 	consumer := &Consumer{config: consumerConfig, actor: actor}
 	consumer.SubscribeTopics(topic)

@@ -65,13 +65,6 @@ func NewTopicAPIWrap(inner TopicAPI, handler TopicAPIHandler) *TopicAPIWrap {
 	}
 }
 
-func NewTopicProxyAPIWrap(inner TopicProxyAPI, handler TopicProxyAPIHandler) *TopicProxyAPIWrap {
-	return &TopicProxyAPIWrap{
-		inner:   inner,
-		handler: handler,
-	}
-}
-
 type ClusterAPIHandler interface {
 	PreHandlers() []gin.HandlerFunc
 }
@@ -101,10 +94,6 @@ type ManualAssignmentAPIHandler interface {
 }
 
 type TopicAPIHandler interface {
-	PreHandlers() []gin.HandlerFunc
-}
-
-type TopicProxyAPIHandler interface {
 	PreHandlers() []gin.HandlerFunc
 }
 
@@ -1118,132 +1107,6 @@ func (a *TopicAPIWrap) BindAll(router gin.IRoutes, preHandlers ...gin.HandlerFun
 	a.BindDelete(router, preHandlers...)
 	a.BindGetMetrics(router, preHandlers...)
 	a.BindListConsumerGroups(router, preHandlers...)
-}
-
-type TopicProxyAPIWrap struct {
-	inner   TopicProxyAPI
-	handler TopicProxyAPIHandler
-}
-
-func (a *TopicProxyAPIWrap) bind(router gin.IRoutes, method, path string, preHandlers, innerHandlers []gin.HandlerFunc, f gin.HandlerFunc) {
-	var basePath string
-	if v, ok := router.(interface {
-		BasePath() string
-	}); ok {
-		basePath = v.BasePath()
-	}
-	handlers := make([]gin.HandlerFunc, 0, len(preHandlers)+len(innerHandlers)+1)
-	handlers = append(handlers, preHandlers...)
-	handlers = append(handlers, innerHandlers...)
-	handlers = append(handlers, f)
-	router.Handle(method, strings.TrimPrefix(path, basePath), handlers...)
-}
-
-// ListTopics
-// @Summary 获取 Topic 列表
-// @Tags Topic-Proxy
-// @Produce json
-// @Success 200 {object} []string
-// @Router /1/topics [get]
-func (a *TopicProxyAPIWrap) ListTopics(ctx *gin.Context) {
-	result, err := a.inner.ListTopics(ctx.Request.Context())
-	onGinResponse[[]string](ctx, result, err)
-}
-
-// GetTopicInfo
-// @Summary 获取 Topic 信息
-// @Tags Topic-Proxy
-// @Produce json
-// @Param topicName path string true "topicName"
-// @Success 200 {object} TopicResp
-// @Router /1/topics/{topicName} [get]
-func (a *TopicProxyAPIWrap) GetTopicInfo(ctx *gin.Context) {
-	topicName := ctx.Param("topicName")
-	result, err := a.inner.GetTopicInfo(ctx.Request.Context(), topicName)
-	onGinResponse[TopicResp](ctx, result, err)
-}
-
-// GetPartitions
-// @Summary 获取分区信息
-// @Tags Topic-Proxy
-// @Produce json
-// @Param topicName path string true "topicName"
-// @Success 200 {object} []PartitionStats
-// @Router /1/topics/{topicName}/partitions [get]
-func (a *TopicProxyAPIWrap) GetPartitions(ctx *gin.Context) {
-	topicName := ctx.Param("topicName")
-	result, err := a.inner.GetPartitions(ctx.Request.Context(), topicName)
-	onGinResponse[[]PartitionStats](ctx, result, err)
-}
-
-// ListBrokers
-// @Summary 获取 Broker 列表
-// @Tags Topic-Proxy
-// @Produce json
-// @Success 200 {object} []BrokerResp
-// @Router /1/brokers [get]
-func (a *TopicProxyAPIWrap) ListBrokers(ctx *gin.Context) {
-	result, err := a.inner.ListBrokers(ctx.Request.Context())
-	onGinResponse[[]BrokerResp](ctx, result, err)
-}
-
-func (a *TopicProxyAPIWrap) BindListTopics(router gin.IRoutes, preHandlers ...gin.HandlerFunc) {
-	var handlers = []gin.HandlerFunc{
-		func(c *gin.Context) {
-			c.Set("gormgen:methodcomment", "// ListTopics 获取 Topic 列表\n// @GET(/topics)")
-			c.Set("gormgen:interfacecomment", "// TopicProxyAPI Topic 代理 API（提供简化的 Topic 和 Broker 接口）\n// @TAG(Topic-Proxy)\n// @PREFIX(/1)")
-		},
-	}
-	if a.handler != nil {
-		handlers = append(handlers, a.handler.PreHandlers()...)
-	}
-	a.bind(router, "GET", "/1/topics", preHandlers, handlers, a.ListTopics)
-}
-
-func (a *TopicProxyAPIWrap) BindGetTopicInfo(router gin.IRoutes, preHandlers ...gin.HandlerFunc) {
-	var handlers = []gin.HandlerFunc{
-		func(c *gin.Context) {
-			c.Set("gormgen:methodcomment", "// GetTopicInfo 获取 Topic 信息\n// @GET(/topics/{topicName})")
-			c.Set("gormgen:interfacecomment", "// TopicProxyAPI Topic 代理 API（提供简化的 Topic 和 Broker 接口）\n// @TAG(Topic-Proxy)\n// @PREFIX(/1)")
-		},
-	}
-	if a.handler != nil {
-		handlers = append(handlers, a.handler.PreHandlers()...)
-	}
-	a.bind(router, "GET", "/1/topics/:topicName", preHandlers, handlers, a.GetTopicInfo)
-}
-
-func (a *TopicProxyAPIWrap) BindGetPartitions(router gin.IRoutes, preHandlers ...gin.HandlerFunc) {
-	var handlers = []gin.HandlerFunc{
-		func(c *gin.Context) {
-			c.Set("gormgen:methodcomment", "// GetPartitions 获取分区信息\n// @GET(/topics/{topicName}/partitions)")
-			c.Set("gormgen:interfacecomment", "// TopicProxyAPI Topic 代理 API（提供简化的 Topic 和 Broker 接口）\n// @TAG(Topic-Proxy)\n// @PREFIX(/1)")
-		},
-	}
-	if a.handler != nil {
-		handlers = append(handlers, a.handler.PreHandlers()...)
-	}
-	a.bind(router, "GET", "/1/topics/:topicName/partitions", preHandlers, handlers, a.GetPartitions)
-}
-
-func (a *TopicProxyAPIWrap) BindListBrokers(router gin.IRoutes, preHandlers ...gin.HandlerFunc) {
-	var handlers = []gin.HandlerFunc{
-		func(c *gin.Context) {
-			c.Set("gormgen:methodcomment", "// ListBrokers 获取 Broker 列表\n// @GET(/brokers)")
-			c.Set("gormgen:interfacecomment", "// TopicProxyAPI Topic 代理 API（提供简化的 Topic 和 Broker 接口）\n// @TAG(Topic-Proxy)\n// @PREFIX(/1)")
-		},
-	}
-	if a.handler != nil {
-		handlers = append(handlers, a.handler.PreHandlers()...)
-	}
-	a.bind(router, "GET", "/1/brokers", preHandlers, handlers, a.ListBrokers)
-}
-
-func (a *TopicProxyAPIWrap) BindAll(router gin.IRoutes, preHandlers ...gin.HandlerFunc) {
-	a.BindListTopics(router, preHandlers...)
-	a.BindGetTopicInfo(router, preHandlers...)
-	a.BindGetPartitions(router, preHandlers...)
-	a.BindListBrokers(router, preHandlers...)
 }
 
 //
