@@ -216,6 +216,30 @@ func TestFailover_ProgressRowLost(t *testing.T) {
 	}
 }
 
+// 消费组刚分到分区就发生切换，分配与登记都丢失：重新分到后，latest 策略也不能跳过切换后发送的消息。
+func TestFailover_AssignmentLost(t *testing.T) {
+	t.Parallel()
+	db := newDB(t)
+	createTopic(t, db, "t", 1, nil)
+	p := newPrimary(t, db)
+	startCoordinator(t, p.db)
+	c := startConsumer(t, dbmq.ConsumerConfig{DB: p.db, GroupID: "g", ConsumeStrategy: dbmq.ConsumeFromLatest}, "t")
+	waitReady(t, c)
+
+	for _, table := range []string{"mq_consumer_group_progress", "mq_consumer_heartbeats", "mq_consumer_group_generations"} {
+		require.NoError(t, db.Exec("DELETE FROM "+table).Error)
+	}
+	p.failover()
+	sent := send(t, newProducer(t, db), "t", 5)
+	waitRelayed(t, db)
+	require.Eventually(t, func() bool { // 不调用 Poll，由心跳发现
+		var n int64
+		require.NoError(t, db.Raw("SELECT COUNT(*) FROM mq_consumer_group_progress").Scan(&n).Error)
+		return n == 1
+	}, readyTimeout, pollWait, "应重新分到分区并登记")
+	assert.ElementsMatch(t, sent, numbersOf(pollBatch(t, c, 5)))
+}
+
 // 已提交的进度与处理结果随故障切换丢失，此时已有新消息：切换后的首次 Poll 就须从数据库中的进度开始投递，
 // 不能先按内存中的位置投递新消息，使它们先于丢失了处理结果的旧消息处理
 func TestFailover_FirstPoll(t *testing.T) {

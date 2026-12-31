@@ -120,6 +120,7 @@ func NewConsumerActor(config ConsumerConfig, opts ...ConsumerOption) *ConsumerAc
 		changed:         make(chan struct{}),
 		delivered:       make(map[types.PartitionInfo]deliveredState),
 		committedSeqs:   make(map[types.PartitionInfo]int64),
+		startSeqs:       make(map[types.PartitionInfo]int64),
 		topics:          config.Topics,
 		newTicker: func(d time.Duration) (<-chan time.Time, func()) {
 			ticker := time.NewTicker(d)
@@ -802,9 +803,8 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 		if err != nil {
 			return err
 		}
-		if lost { // 登记也已丢失，其后的消息可能已投递过，不能再从最新的开始
-			maps.Copy(partitionStartSeqs, lo.PickByKeys(a.startSeqs, addedPartitions))
-		}
+		// 登记已随故障切换丢失，其后的消息可能已投递过，不能再从最新的开始
+		maps.Copy(partitionStartSeqs, lo.PickByKeys(a.startSeqs, addedPartitions))
 		initial := make(map[types.PartitionInfo]consumerprogress.ProgressWithWatermark)
 		for p, startSeq := range partitionStartSeqs {
 			initial[p] = consumerprogress.ProgressWithWatermark{LastConsumedSeq: startSeq - 1, SubscriptionStartWatermark: startSeq}
@@ -844,7 +844,7 @@ func (a *ConsumerActor) clearAndFetchOffsetsForNewAssignment(ctx context.Context
 	}
 
 	// 更新各分区的消费位置
-	a.startSeqs = startSeqs
+	maps.Copy(a.startSeqs, startSeqs) // 保留已撤销的分区：分配也随故障切换丢失时，会先撤销、再重新分到同一分区
 	a.committedSeqs = maps.Clone(offsets)
 	maps.Copy(a.consumedSeqs, offsets)
 
