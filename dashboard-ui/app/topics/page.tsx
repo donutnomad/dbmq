@@ -1,9 +1,9 @@
 'use client';
 
-import React, { useState, useEffect, useCallback, Suspense } from 'react';
+import React, { useState, useEffect, useCallback, useRef, Suspense } from 'react';
 import {useRouter, useSearchParams} from 'next/navigation';
 import { DBMQAPIClient } from '@/lib/api';
-import { TopicMetrics, Message, PartitionStats, ConsumerGroupMetrics, GroupMember } from '@/lib/types';
+import { TopicMetrics, Message, ConsumerGroupMetrics } from '@/lib/types';
 import { formatNumber, formatBytes, formatTimestamp } from '@/lib/utils';
 import { StatCard } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -50,51 +50,32 @@ function TopicDetailContent() {
   const topicName = safeDecodeURIComponent(searchParams.get('name') || '');
 
   const [topic, setTopic] = useState<TopicMetrics | null>(null);
-  const [hasSubscribers, setHasSubscribers] = useState(false);
   const [subscribedGroups, setSubscribedGroups] = useState<ConsumerGroupMetrics[]>([]);
   const [deletingTopic, setDeletingTopic] = useState(false);
-  const [messages, setMessages] = useState<Message[]>([]);
   const [loading, setLoading] = useState(true);
-  const [messagesLoading, setMessagesLoading] = useState(false);
-  const [showLoading, setShowLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [partitionStats, setPartitionStats] = useState<PartitionStats[]>([]);
 
-  // 消息查询参数
-  const [selectedPartition, setSelectedPartition] = useState<string>('');
+  // 输入框中的查询条件，点击“查询”后才生效
+  const [selectedPartition, setSelectedPartition] = useState('');
   const [searchText, setSearchText] = useState('');
   const [messageLimit, setMessageLimit] = useState(10);
+  // 已生效的查询条件，每次更新（包括内容不变）都会重新加载消息
+  const [query, setQuery] = useState({ partition: '', search: '', limit: 10, page: 1 });
 
-  // 添加实际搜索条件的状态
-  const [activeSearchParams, setActiveSearchParams] = useState({
-    partition: '',
-    search: '',
-    limit: 10
-  });
-
-  const [expandedMessages, setExpandedMessages] = useState<Set<string>>(new Set());
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [resending, setResending] = useState(false);
-  const [currentPage, setCurrentPage] = useState(1);
-  const [totalPages, setTotalPages] = useState(1);
+  const [messages, setMessages] = useState<Message[]>([]);
   const [totalMessages, setTotalMessages] = useState(0);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [messagesError, setMessagesError] = useState<string | null>(null);
+  const [showLoading, setShowLoading] = useState(false);
+  const [expandedMessages, setExpandedMessages] = useState<Set<number>>(new Set());
+  const keepExpanded = useRef(false); // 点过“展开全部”，翻页后仍全部展开
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [resending, setResending] = useState(false);
 
-  const memberConsumesTopic = useCallback((member: GroupMember, targetTopic: string): boolean => {
-    if (member.subscribedTopics?.includes(targetTopic)) {
-      return true;
-    }
-
-    const assignment = member.assignment;
-    if (!assignment || typeof assignment !== 'object') {
-      return false;
-    }
-
-    if (Array.isArray(assignment)) {
-      return assignment.some(item => item.Topic === targetTopic);
-    }
-
-    return Object.prototype.hasOwnProperty.call(assignment, targetTopic);
-  }, []);
+  const currentPage = query.page;
+  const totalPages = Math.ceil(totalMessages / query.limit);
+  const partitionStats = topic?.partitionStats ?? [];
+  const latestId = Math.max(-1, ...partitionStats.map(stats => stats.lastMessageId));
 
   // 监听加载状态变化
   useEffect(() => {
@@ -117,29 +98,13 @@ function TopicDetailContent() {
   const loadTopicDetail = useCallback(async () => {
     try {
       setLoading(true);
-      const topicData = await DBMQAPIClient.getTopic(topicName);
+      const [topicData, topicGroups] = await Promise.all([
+        DBMQAPIClient.getTopic(topicName),
+        DBMQAPIClient.getTopicConsumerGroups(topicName),
+      ]);
       setTopic(topicData);
-      const topicGroups = await DBMQAPIClient.getTopicConsumerGroups(topicName);
-      setHasSubscribers(topicGroups.length > 0);
       setSubscribedGroups(topicGroups);
       setError(null);
-
-      if (topicData.partitionStats && topicData.partitionStats.length > 0) {
-        setPartitionStats(topicData.partitionStats);
-      } else if (topicData.partitionCount) {
-        const statsPromises: Promise<PartitionStats>[] = [];
-        for (let i = 0; i < topicData.partitionCount; i++) {
-          statsPromises.push(DBMQAPIClient.getPartitionStats(topicName, i));
-        }
-
-        try {
-          const stats = await Promise.all(statsPromises);
-          setPartitionStats(stats);
-        } catch (err) {
-          console.warn('Failed to load partition stats:', err);
-          // 分区统计信息加载失败不影响主要功能
-        }
-      }
     } catch (err) {
       console.error('Failed to load topic detail:', err);
       setError(err instanceof Error ? err.message : '加载Topic详情失败');
@@ -149,7 +114,7 @@ function TopicDetailContent() {
   }, [topicName]);
 
   const handleDeleteTopic = useCallback(async () => {
-    if (hasSubscribers || deletingTopic) return;
+    if (deletingTopic) return;
     if (!confirm(`确定要删除 Topic ${topicName} 吗？全部消息会一起删除；消息很多时需要数分钟，中断后可再次删除。`)) return;
 
     setDeletingTopic(true);
@@ -162,68 +127,50 @@ function TopicDetailContent() {
     } finally {
       setDeletingTopic(false);
     }
-  }, [topicName, hasSubscribers, deletingTopic, router]);
+  }, [topicName, deletingTopic, router]);
 
-  // 加载消息列表
-  const loadMessages = useCallback(async () => {
-    if (messagesLoading) return; // 防止重复加载
-
-    try {
-      setMessagesLoading(true);
-      const params: Record<string, string | number> = {
-        limit: activeSearchParams.limit,
-        offset: (currentPage - 1) * activeSearchParams.limit
-      };
-
-      if (activeSearchParams.partition) {
-        params.partition = parseInt(activeSearchParams.partition);
-      }
-      if (activeSearchParams.search) {
-        params.search = activeSearchParams.search;
-      }
-
-      const result = await DBMQAPIClient.getTopicMessages(topicName, params);
+  // 加载消息。条件变化后，之前的请求即使后返回也不采用
+  useEffect(() => {
+    if (!topicName) return;
+    let outdated = false;
+    setMessagesLoading(true);
+    DBMQAPIClient.getTopicMessages(topicName, {
+      limit: query.limit,
+      offset: (query.page - 1) * query.limit,
+      partition: query.partition ? Number(query.partition) : undefined,
+      search: query.search || undefined,
+    }).then(result => {
+      if (outdated) return;
       setMessages(result.messages);
-      setTotalMessages(result.total || 0);
-      setTotalPages(Math.ceil((result.total || 0) / activeSearchParams.limit));
-
-      // 检查全局状态
-      const allExpanded = document.querySelector('[data-expand-all="true"]') !== null;
-
-      // 根据全局状态设置新消息的状态
-      if (allExpanded) {
-        setExpandedMessages(new Set(result.messages.map(m => m.id)));
-      }
-    } catch (err) {
-      console.error('Failed to load messages:', err);
-      setError(err instanceof Error ? err.message : '加载消息失败');
-    } finally {
+      setTotalMessages(result.total);
+      setExpandedMessages(new Set(keepExpanded.current ? result.messages.map(m => m.id) : []));
+      setSelectedIds(new Set());
+      setMessagesError(null);
       setMessagesLoading(false);
-    }
-  }, [topicName, currentPage, activeSearchParams]);
-
-  // 处理搜索按钮点击
-  const handleSearch = useCallback(() => {
-    // 如果搜索条件没有变化，不需要重新加载
-    if (
-        activeSearchParams.search === searchText &&
-        activeSearchParams.limit === messageLimit &&
-        activeSearchParams.partition === selectedPartition
-    ) {
-      return;
-    }
-
-    // 更新搜索参数并重置页码
-    setCurrentPage(1);
-    setActiveSearchParams({
-      search: searchText,
-      limit: messageLimit,
-      partition: selectedPartition
+    }).catch(err => {
+      if (outdated) return;
+      console.error('Failed to load messages:', err);
+      setMessages([]);
+      setTotalMessages(0);
+      setMessagesError(err instanceof Error ? err.message : '未知错误');
+      setMessagesLoading(false);
     });
-  }, [searchText, messageLimit, selectedPartition, activeSearchParams]);
+    return () => {
+      outdated = true;
+    };
+  }, [topicName, query]);
+
+  const reload = () => {
+    loadTopicDetail();
+    setQuery(prev => ({ ...prev }));
+  };
+
+  const handleSearch = () => {
+    setQuery({ partition: selectedPartition, search: searchText, limit: messageLimit, page: 1 });
+  };
 
   // 切换消息展开状态
-  const toggleMessage = useCallback((messageId: string) => {
+  const toggleMessage = useCallback((messageId: number) => {
     const newExpanded = new Set(expandedMessages);
     if (newExpanded.has(messageId)) {
       newExpanded.delete(messageId);
@@ -243,7 +190,7 @@ function TopicDetailContent() {
   }, [messages, selectedIds]);
 
   // 切换单个选择
-  const toggleSelection = useCallback((id: string) => {
+  const toggleSelection = useCallback((id: number) => {
     setSelectedIds(prev => {
       const newSet = new Set(prev);
       if (newSet.has(id)) {
@@ -282,25 +229,15 @@ function TopicDetailContent() {
 
     setResending(true);
     try {
-      const selectedMessages = messages.filter(m => selectedIds.has(m.id));
-      const request = {
-        messages: selectedMessages.map(m => ({
-          topic: m.topic,
-          messageId: parseInt(m.id),
-          key: undefined, // 使用原消息的 key
-        })),
-      };
-
-      const result = await DBMQAPIClient.resendMessages(request);
+      const result = await DBMQAPIClient.resendMessages({
+        messages: messages.filter(m => selectedIds.has(m.id)).map(m => ({ topic: m.topic, messageId: m.id })),
+      });
 
       // 显示结果
       alert(`重发完成！\n成功: ${result.successCount} 条\n失败: ${result.failedCount} 条`);
 
-      // 清除选择
-      setSelectedIds(new Set());
-
-      // 刷新消息列表
-      await loadMessages();
+      // 刷新消息列表，同时清除选择
+      setQuery(prev => ({ ...prev }));
     } catch (err) {
       console.error('Failed to resend messages:', err);
       alert(`重发失败: ${err instanceof Error ? err.message : '未知错误'}`);
@@ -310,21 +247,15 @@ function TopicDetailContent() {
   }, [messages, selectedIds]);
 
   // 展开/折叠所有消息
-  const toggleAllMessages = useCallback(() => {
-    if (expandedMessages.size === messages.length) {
-      setExpandedMessages(new Set());
-      document.querySelector('[data-expand-all]')?.setAttribute('data-expand-all', 'false');
-    } else {
-      setExpandedMessages(new Set(messages.map(m => m.id)));
-      document.querySelector('[data-expand-all]')?.setAttribute('data-expand-all', 'true');
-    }
-  }, [messages, expandedMessages]);
+  const allExpanded = messages.length > 0 && expandedMessages.size === messages.length;
+  const toggleAllMessages = () => {
+    keepExpanded.current = !allExpanded;
+    setExpandedMessages(allExpanded ? new Set() : new Set(messages.map(m => m.id)));
+  };
 
-  // 页码变更处理
-  const handlePageChange = useCallback((page: number) => {
-    if (page === currentPage || messagesLoading) return;
-    setCurrentPage(page);
-  }, [currentPage, messagesLoading]);
+  const handlePageChange = (page: number) => {
+    setQuery(prev => ({ ...prev, page }));
+  };
 
   // 计算要显示的页码范围
   const getPageNumbers = useCallback(() => {
@@ -370,30 +301,15 @@ function TopicDetailContent() {
     return pageNumbers;
   }, [currentPage, totalPages]);
 
-  // 当页码或活动搜索参数变化时重新加载数据
-  useEffect(() => {
-    const shouldLoad = currentPage > 0 && activeSearchParams.limit > 0;
-
-    if (shouldLoad) {
-      loadMessages();
-    }
-  }, [currentPage, activeSearchParams, loadMessages]);
-
   // 初始加载
   useEffect(() => {
     if (topicName) {
       loadTopicDetail();
-      loadMessages();
     } else {
       // 如果没有 topicName，说明是直接访问 /topics，设置 loading 为 false
       setLoading(false);
     }
-  }, [topicName, loadTopicDetail, loadMessages]);
-
-  // 处理分区选择变化
-  const handlePartitionChange = useCallback((partition: string) => {
-    setSelectedPartition(partition);
-  }, []);
+  }, [topicName, loadTopicDetail]);
 
   if (loading && !topic) {
     return (
@@ -414,10 +330,7 @@ function TopicDetailContent() {
               <p className="font-bold">错误</p>
               <p>{error}</p>
             </div>
-            <Button onClick={() => {
-              loadTopicDetail();
-              loadMessages();
-            }} variant="primary">
+            <Button onClick={reload} variant="primary">
               重试
             </Button>
           </div>
@@ -467,19 +380,16 @@ function TopicDetailContent() {
                 <Button
                     size="sm"
                     variant="outline"
-                    className={hasSubscribers ? 'text-gray-300' : 'text-red-600 hover:text-red-800 border-red-200 hover:bg-red-50'}
-                    disabled={hasSubscribers || deletingTopic}
-                    title={hasSubscribers ? 'Topic 有消费组订阅，无法删除' : '删除 Topic'}
+                    className="text-red-600 hover:text-red-800 border-red-200 hover:bg-red-50"
+                    disabled={deletingTopic}
+                    title="删除 Topic。仍有消费组使用时会被拒绝并说明原因"
                     onClick={handleDeleteTopic}
                 >
                   <Trash2 className="h-4 w-4 mr-1" />
                   {deletingTopic ? '删除中...' : '删除'}
                 </Button>
                 <Button
-                  onClick={() => {
-                    loadTopicDetail();
-                    loadMessages();
-                  }}
+                  onClick={reload}
                   size="sm"
                   variant="outline"
                   className="text-gray-600 hover:text-gray-800"
@@ -492,29 +402,32 @@ function TopicDetailContent() {
         </header>
 
         <main className="page-shell py-6">
+          {error && (
+            <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded mb-4 text-sm">{error}</div>
+          )}
           {/* 统计卡片 */}
           <div className="grid grid-cols-2 md:grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
             <StatCard
                 title="分区数"
-                value={topic?.partitionCount || topic?.partitions?.length || 0}
+                value={topic?.partitionCount ?? 0}
                 icon={<Database className="h-5 w-5 text-blue-500" />}
                 className="bg-blue-50 border-none"
             />
             <StatCard
                 title="消息总数"
-                value={formatNumber(topic?.messageCount || 0)}
+                value={formatNumber(topic?.messageCount ?? 0)}
                 icon={<MessageSquare className="h-5 w-5 text-purple-500" />}
                 className="bg-purple-50 border-none"
             />
             <StatCard
                 title="存储大小"
-                value={formatBytes((topic as TopicMetrics & { sizeBytes?: number })?.sizeBytes || 0)}
+                value={formatBytes(topic?.sizeBytes ?? 0)}
                 icon={<HardDrive className="h-5 w-5 text-orange-500" />}
                 className="bg-orange-50 border-none"
             />
             <StatCard
                 title="最新ID"
-                value={formatNumber((topic as TopicMetrics & { latestOffset?: number })?.latestOffset || 0)}
+                value={latestId < 0 ? '无' : latestId}
                 icon={<Hash className="h-5 w-5 text-indigo-500" />}
                 className="bg-indigo-50 border-none"
             />
@@ -541,10 +454,9 @@ function TopicDetailContent() {
                 <tbody className="divide-y divide-gray-100">
                 {subscribedGroups.length > 0 ? (
                   subscribedGroups.map((group) => {
-                    const groupId = group.groupId || group.name || '--';
-                    const topicLags = (group.partitionLags || []).filter(lag => lag.topic === topicName);
-                    const totalLag = topicLags.reduce((sum, lag) => sum + (lag.lag || 0), 0);
-                    const topicMembers = (group.members || []).filter(member => memberConsumesTopic(member, topicName));
+                    const groupId = group.groupId;
+                    const topicMembers = (group.members ?? []).filter(member =>
+                      member.subscribedTopics?.includes(topicName) || Object.keys(member.assignment).length > 0);
 
                     return (
                       <tr key={groupId} className="hover:bg-gray-50">
@@ -557,10 +469,10 @@ function TopicDetailContent() {
                           </Link>
                         </td>
                         <td className="px-4 py-2 text-sm text-gray-700">
-                          {topicLags.length}
+                          {group.partitionLags.length}
                         </td>
                         <td className="px-4 py-2 text-sm text-gray-700">
-                          {formatNumber(totalLag)}
+                          {formatNumber(group.totalLag)}
                         </td>
                         <td className="px-4 py-2">
                           {topicMembers.length > 0 ? (
@@ -610,8 +522,7 @@ function TopicDetailContent() {
                 </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
-                {partitionStats.length > 0 ? (
-                    partitionStats.map((stats) => (
+                {partitionStats.map((stats) => (
                         <tr key={stats.partition} className="hover:bg-gray-50">
                           <td className="px-4 py-2">
                             <div className="flex items-center">
@@ -624,13 +535,13 @@ function TopicDetailContent() {
                               <div>
                                 <span className="text-gray-500">首个:</span>
                                 <span className="ml-1 font-mono text-gray-700">
-                              {stats.firstMessageId === -1 ? '无' : formatNumber(stats.firstMessageId)}
+                              {stats.firstMessageId === -1 ? '无' : stats.firstMessageId}
                             </span>
                               </div>
                               <div>
                                 <span className="text-gray-500">最新:</span>
                                 <span className="ml-1 font-mono text-gray-700">
-                              {stats.lastMessageId === -1 ? '无' : formatNumber(stats.lastMessageId)}
+                              {stats.lastMessageId === -1 ? '无' : stats.lastMessageId}
                             </span>
                               </div>
                             </div>
@@ -668,44 +579,7 @@ function TopicDetailContent() {
                             </div>
                           </td>
                         </tr>
-                    ))
-                ) : topic?.partitionCount ? (
-                    // 如果分区统计信息还在加载中，显示骨架屏
-                    Array.from({ length: topic.partitionCount }, (_, index) => (
-                        <tr key={index} className="animate-pulse">
-                          <td className="px-4 py-2">
-                            <div className="flex items-center">
-                              <div className="h-4 w-4 bg-gray-200 rounded mr-2"></div>
-                              <div className="h-4 w-16 bg-gray-200 rounded"></div>
-                            </div>
-                          </td>
-                          <td className="px-4 py-2">
-                            <div className="space-y-1">
-                              <div className="h-3 w-20 bg-gray-200 rounded"></div>
-                              <div className="h-3 w-20 bg-gray-200 rounded"></div>
-                            </div>
-                          </td>
-                          <td className="px-4 py-2">
-                            <div className="h-4 w-12 bg-gray-200 rounded"></div>
-                          </td>
-                          <td className="px-4 py-2">
-                            <div className="h-4 w-16 bg-gray-200 rounded"></div>
-                          </td>
-                          <td className="px-4 py-2">
-                            <div className="space-y-1">
-                              <div className="h-3 w-24 bg-gray-200 rounded"></div>
-                              <div className="h-3 w-24 bg-gray-200 rounded"></div>
-                            </div>
-                          </td>
-                        </tr>
-                    ))
-                ) : (
-                    <tr>
-                      <td colSpan={5} className="px-4 py-4 text-sm text-gray-500 text-center">
-                        暂无分区数据
-                      </td>
-                    </tr>
-                )}
+                    ))}
                 </tbody>
               </table>
             </div>
@@ -725,10 +599,9 @@ function TopicDetailContent() {
                       size="sm"
                       onClick={toggleAllMessages}
                       className="text-gray-600 hover:text-gray-800"
-                      data-expand-all={expandedMessages.size === messages.length}
                   >
                     <Maximize2 className="h-4 w-4 mr-1" />
-                    {expandedMessages.size === messages.length ? '折叠全部' : '展开全部'}
+                    {allExpanded ? '折叠全部' : '展开全部'}
                   </Button>
                 </div>
               </div>
@@ -743,13 +616,13 @@ function TopicDetailContent() {
                   </label>
                   <select
                       value={selectedPartition}
-                      onChange={(e) => handlePartitionChange(e.target.value)}
+                      onChange={(e) => setSelectedPartition(e.target.value)}
                       className="w-full px-3 py-1.5 border border-gray-200 rounded-md text-sm focus:ring-blue-500 focus:border-blue-500"
                   >
                     <option value="">所有分区</option>
-                    {topic?.partitions?.map((partition, index) => (
-                        <option key={index} value={partition.partition || index}>
-                          分区 {partition.partition || index}
+                    {Array.from({ length: topic?.partitionCount ?? 0 }, (_, i) => (
+                        <option key={i} value={i}>
+                          分区 {i}
                         </option>
                     ))}
                   </select>
@@ -851,7 +724,11 @@ function TopicDetailContent() {
 
               {/* 消息列表 */}
               <div className="mb-4 overflow-x-auto">
-                {messagesLoading && showLoading ? (
+                {messagesError ? (
+                    <div className="bg-red-50 border border-red-200 text-red-700 px-3 py-2 rounded-md text-sm">
+                      加载消息失败：{messagesError}
+                    </div>
+                ) : messagesLoading && showLoading ? (
                     <div className="min-h-[400px] flex items-center justify-center">
                       <div className="text-center">
                         <RefreshCw className="h-8 w-8 animate-spin mx-auto mb-4 text-blue-600" />

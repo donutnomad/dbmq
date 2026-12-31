@@ -3,7 +3,7 @@
 import React, { useState, useEffect, useCallback, useRef, Suspense } from 'react';
 import {useRouter, useSearchParams} from 'next/navigation';
 import { DBMQAPIClient } from '@/lib/api';
-import { ConsumerGroupMetrics, PartitionLag, ManualAssignment, CreateManualAssignmentRequest, TopicMetrics } from '@/lib/types';
+import { ConsumerGroupMetrics, GroupMember, ManualAssignment, CreateManualAssignmentRequest, TopicMetrics } from '@/lib/types';
 import { formatNumber, formatTimestamp, formatBytes } from '@/lib/utils';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -24,6 +24,11 @@ import {
   WifiOff,
 } from 'lucide-react';
 import Link from 'next/link';
+
+// 成员分配到的分区总数
+function countPartitions(member: GroupMember): number {
+  return Object.values(member.assignment).reduce((total, partitions) => total + partitions.length, 0);
+}
 
 function ConsumerGroupDetailContent() {
   const router = useRouter();
@@ -55,16 +60,7 @@ function ConsumerGroupDetailContent() {
   const silentLoadingRef = useRef(false);
 
   // 派生状态：计算总分区数
-  const totalAssignedPartitions = group?.members?.reduce(
-      (sum, member) => {
-        if (!member.assignment || typeof member.assignment !== 'object') return sum;
-        // assignment现在是对象格式 {"topic": [partitions...]}
-        return sum + Object.values(member.assignment).reduce((total: number, partitions: any) => {
-          return total + (Array.isArray(partitions) ? partitions.length : 0);
-        }, 0);
-      },
-      0
-  ) ?? 0;
+  const totalAssignedPartitions = (group?.members ?? []).reduce((sum, member) => sum + countPartitions(member), 0);
 
   // 加载消费组详情（完整加载，显示 loading 状态）
   const loadConsumerGroupDetail = useCallback(async () => {
@@ -75,7 +71,7 @@ function ConsumerGroupDetailContent() {
       const [groupData, assignmentData, topicData] = await Promise.all([
         DBMQAPIClient.getConsumerGroup(groupId),
         DBMQAPIClient.getManualAssignments(groupId),
-        DBMQAPIClient.getTopics(true),
+        DBMQAPIClient.getTopics(),
       ]);
       setGroup(groupData);
       setManualAssignments(assignmentData);
@@ -116,34 +112,6 @@ function ConsumerGroupDetailContent() {
     loadFunctionRef.current = refreshDataSilently;
   }, [refreshDataSilently]);
 
-  // 获取状态徽章类型
-  const getStatusVariant = (status: string | undefined): 'default' | 'success' | 'warning' | 'error' => {
-    if (!status) return 'default';
-
-    const statusMap: Record<string, 'default' | 'success' | 'warning' | 'error'> = {
-      'Active': 'success',
-      'Stable': 'success',
-      'Empty': 'default',
-      'Dead': 'error'
-    };
-
-    return statusMap[status] || 'default';
-  };
-
-  // 获取状态显示文本
-  const getStatusText = (status: string | undefined): string => {
-    if (!status) return '未知';
-
-    const statusMap: Record<string, string> = {
-      'Active': '活跃',
-      'Stable': '稳定',
-      'Empty': '空闲',
-      'Dead': '停止'
-    };
-
-    return statusMap[status] || status;
-  };
-
   // 切换成员详情显示
   const toggleMemberDetails = (memberId: string) => {
     setShowMemberDetails(prev => ({
@@ -152,14 +120,9 @@ function ConsumerGroupDetailContent() {
     }));
   };
 
-  const getPartitionCount = (): number => {
-    const topic = topics.find(t => (t.name || t.topicName) === formData.topic);
-    return topic?.partitionCount || topic?.partitions?.length || 1;
-  };
+  const selectedTopicPartitions = topics.find(t => t.name === formData.topic)?.partitionCount ?? 1;
 
-  const groupTopicNames = Array.from(
-    new Set((group?.partitionLags || []).map(lag => lag.topic).filter((topic): topic is string => Boolean(topic)))
-  );
+  const groupTopicNames = Array.from(new Set((group?.partitionLags ?? []).map(lag => lag.topic)));
 
   const buildConsumerPatternOptions = (consumerId: string): string[] => {
     const parts = consumerId.split(':').filter(Boolean);
@@ -179,7 +142,7 @@ function ConsumerGroupDetailContent() {
     const patternOptions = consumerId
       ? buildConsumerPatternOptions(consumerId)
       : Array.from(
-          new Set((group?.members || []).flatMap(member => buildConsumerPatternOptions(member.memberId || '')))
+          new Set((group?.members ?? []).flatMap(member => buildConsumerPatternOptions(member.memberId)))
         );
     setConsumerPatternOptions(patternOptions);
     setFormData({
@@ -270,39 +233,13 @@ function ConsumerGroupDetailContent() {
   };
 
   // 获取延迟严重程度
-  const getLagSeverity = (lag: number | undefined): string => {
-    if (!lag) return 'bg-green-100 text-green-800';
+  const getLagSeverity = (lag: number): string => {
     if (lag > 1000) return 'bg-red-100 text-red-800';
     if (lag > 100) return 'bg-yellow-100 text-yellow-800';
     return 'bg-green-100 text-green-800';
   };
 
-  // 判断消费者是否在线
-  const isConsumerOnline = (lastHeartbeat: string | number | Date | undefined): boolean => {
-    if (!lastHeartbeat) return false;
-    const heartbeatTime = new Date(lastHeartbeat).getTime();
-    const now = Date.now();
-    const heartbeatTimeout = 30000; // 30秒超时
-    return (now - heartbeatTime) < heartbeatTimeout;
-  };
-
-  const onlineMemberCount = (group?.members || []).filter(member => isConsumerOnline(member.lastHeartbeat)).length;
-  const canDeleteGroup = Boolean(groupId) && onlineMemberCount === 0;
-
-  // 获取消费者状态的行样式
-  const getConsumerRowStyle = (lastHeartbeat: string | number | Date | undefined): string => {
-    return isConsumerOnline(lastHeartbeat)
-        ? 'hover:bg-gray-50 transition-colors'
-        : 'bg-red-50 hover:bg-red-100 transition-colors';
-  };
-
-  // 计算消费进度百分比
-  const calculateProgressPercentage = (lag: PartitionLag): number => {
-    const total = lag.totalMessageCount || 0;
-    const pending = lag.lag || 0;
-    if (total <= 0) return 100;
-    return ((total - pending) / total) * 100;
-  };
+  const canDeleteGroup = Boolean(groupId) && !group?.memberCount;
 
   useEffect(() => {
     if (groupId) {
@@ -370,8 +307,8 @@ function ConsumerGroupDetailContent() {
                 </div>
               </div>
               <div className="flex items-center space-x-3">
-                <Badge variant={getStatusVariant(group?.state || group?.status)} className="px-3 py-1">
-                  {getStatusText(group?.state || group?.status)}
+                <Badge variant={group?.state === 'Active' ? 'success' : 'error'} className="px-3 py-1">
+                  {group?.state === 'Active' ? '活跃' : '停止'}
                 </Badge>
 
                 <Button
@@ -434,15 +371,15 @@ function ConsumerGroupDetailContent() {
                 <div className="flex items-center gap-2">
                   <Users className="h-4 w-4 text-blue-500" />
                   <div>
-                    <div className="text-xs text-gray-500">成员数</div>
-                    <div className="font-semibold text-gray-900">{group?.memberCount || group?.members?.length || 0}</div>
+                    <div className="text-xs text-gray-500">在线成员</div>
+                    <div className="font-semibold text-gray-900">{group?.memberCount ?? 0}</div>
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
                   <Clock className="h-4 w-4 text-orange-500" />
                   <div>
                     <div className="text-xs text-gray-500">待消费</div>
-                    <div className="font-semibold text-gray-900">{formatNumber(group?.totalLag || group?.lag || 0)}</div>
+                    <div className="font-semibold text-gray-900">{formatNumber(group?.totalLag ?? 0)}</div>
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
@@ -475,11 +412,9 @@ function ConsumerGroupDetailContent() {
                 <CardContent>
                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                     {groupTopicNames.map((topic) => {
-                      const topicPartitions = group.partitionLags?.filter(lag => lag.topic === topic) || [];
-                      const avgProgress = topicPartitions.length > 0
-                          ? topicPartitions.reduce((sum, lag) => sum + calculateProgressPercentage(lag), 0) / topicPartitions.length
-                          : 0;
-                      const totalLag = topicPartitions.reduce((sum, lag) => sum + (lag.lag || 0), 0);
+                      const lags = group.partitionLags.filter(lag => lag.topic === topic);
+                      const avgProgress = lags.reduce((sum, lag) => sum + lag.consumedPercentage, 0) / lags.length;
+                      const totalLag = lags.reduce((sum, lag) => sum + lag.lag, 0);
 
                       return (
                           <div key={topic} className="bg-gray-50 rounded-lg p-3">
@@ -598,7 +533,7 @@ function ConsumerGroupDetailContent() {
                             className="w-full rounded-md border border-gray-200 px-3 py-2 text-sm shadow-sm focus:border-blue-500 focus:ring-blue-500"
                             disabled={!formData.topic}
                           >
-                            {Array.from({ length: getPartitionCount() }, (_, i) => (
+                            {Array.from({ length: selectedTopicPartitions }, (_, i) => (
                               <option key={i} value={i}>
                                 分区 {i}
                               </option>
@@ -650,18 +585,18 @@ function ConsumerGroupDetailContent() {
                             </td>
                           </tr>
                       ) : (
-                          group.members.map((member, index) => (
-                              <React.Fragment key={member.memberId || index}>
-                                <tr className={getConsumerRowStyle(member.lastHeartbeat)}>
+                          group.members.map((member) => (
+                              <React.Fragment key={member.memberId}>
+                                <tr className={member.status === 'online' ? 'hover:bg-gray-50 transition-colors' : 'bg-red-50 hover:bg-red-100 transition-colors'}>
                                   <td className="px-3 py-2 whitespace-nowrap">
                                     <div className="flex items-center">
-                                      {isConsumerOnline(member.lastHeartbeat) ? (
+                                      {member.status === 'online' ? (
                                         <Wifi className="h-4 w-4 mr-2 text-green-600" />
                                       ) : (
                                         <WifiOff className="h-4 w-4 mr-2 text-red-600" />
                                       )}
-                                      <span className="text-gray-900">{member.memberId || '--'}</span>
-                                      {!isConsumerOnline(member.lastHeartbeat) && (
+                                      <span className="text-gray-900">{member.memberId}</span>
+                                      {member.status !== 'online' && (
                                           <Badge variant="error" className="ml-2 text-xs bg-red-100 text-red-700 border-red-200">
                                             离线
                                           </Badge>
@@ -670,17 +605,12 @@ function ConsumerGroupDetailContent() {
                                   </td>
                                   <td className="px-3 py-2 whitespace-nowrap">
                                 <span className="text-gray-600">
-                                  {member.lastHeartbeat ? formatTimestamp(member.lastHeartbeat) : '--'}
+                                  {formatTimestamp(member.lastHeartbeat)}
                                 </span>
                                   </td>
                                   <td className="px-3 py-2 whitespace-nowrap">
                                     <Badge variant="outline" className="bg-blue-50 text-blue-700 border-blue-200">
-                                      {(() => {
-                                        if (!member.assignment || typeof member.assignment !== 'object') return 0;
-                                        return Object.values(member.assignment).reduce((total: number, partitions: any) => {
-                                          return total + (Array.isArray(partitions) ? partitions.length : 0);
-                                        }, 0);
-                                      })()}
+                                      {countPartitions(member)}
                                     </Badge>
                                   </td>
                                   <td className="px-3 py-2 whitespace-nowrap">
@@ -727,7 +657,7 @@ function ConsumerGroupDetailContent() {
                                           {/* 分区分配 */}
                                           <div>
                                             <h4 className="text-xs font-semibold text-gray-700 mb-1">分区分配</h4>
-                                            {member.assignment && typeof member.assignment === 'object' && Object.keys(member.assignment).length > 0 ? (
+                                            {Object.keys(member.assignment).length > 0 ? (
                                                 <div className="space-y-2">
                                                   {Object.entries(member.assignment).map(([topic, partitions]) => (
                                                       <div key={topic} className="bg-white rounded shadow-sm p-2">
@@ -736,7 +666,7 @@ function ConsumerGroupDetailContent() {
                                                             {topic}
                                                           </Badge>
                                                           <span className="text-xs text-gray-500">
-                                                  分区: {Array.isArray(partitions) ? partitions.join(', ') : '无'}
+                                                  分区: {partitions.join(', ')}
                                                 </span>
                                                         </div>
                                                       </div>
@@ -862,7 +792,7 @@ function ConsumerGroupDetailContent() {
                       <th className="px-3 py-2 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">
                         当前Offset
                       </th>
-                      <th className="px-3 py-2 text-right text-xs font-medium text-gray-500 uppercase tracking-wider" title="未消费的实际消息条数（非offset差值，因消息清理后ID不连续）">
+                      <th className="px-3 py-2 text-right text-xs font-medium text-gray-500 uppercase tracking-wider" title="未消费的消息条数。Offset 不连续，不能直接相减">
                         待消费
                       </th>
                       <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider min-w-[200px]">
@@ -881,44 +811,31 @@ function ConsumerGroupDetailContent() {
                           </td>
                         </tr>
                     ) : (
-                        group.partitionLags.map((lag, index) => {
-                          const latest = lag.latestOffset || 0;
-                          const current = lag.currentOffset || 0;
-                          const watermark = lag.initialTopicWatermark ?? 0;
-                          const total = lag.totalMessageCount || 0;
-                          const pending = lag.lag || 0;
-                          // 基于实际消息数计算进度: (总消息数 - 待消费数) / 总消息数
-                          let progressPct = total > 0 ? ((total - pending) / total) * 100 : 0;
-                          // 水位在进度条中的位置百分比
-                          const watermarkPct = latest > 0 ? Math.min(100, (watermark / latest) * 100) : 0;
+                        group.partitionLags.map((lag) => {
+                          const watermark = lag.initialTopicWatermark;
                           return (
-                              <tr key={index} className="hover:bg-gray-50 transition-colors">
+                              <tr key={`${lag.topic}/${lag.partition}`} className="hover:bg-gray-50 transition-colors">
                                 <td className="px-3 py-2">
                                   <Link
-                                      href={`/topics?name=${encodeURIComponent(lag.topic || '')}`}
+                                      href={`/topics?name=${encodeURIComponent(lag.topic)}`}
                                       className="text-blue-600 hover:text-blue-800 font-medium text-sm"
                                   >
-                                    {lag.topic || '--'}
+                                    {lag.topic}
                                   </Link>
-                                  <div className="text-xs text-gray-500">分区 {lag.partition ?? '--'}</div>
+                                  <div className="text-xs text-gray-500">分区 {lag.partition}</div>
                                 </td>
                                 <td className="px-3 py-2 text-right font-mono text-sm text-gray-700">
-                                  {latest.toLocaleString()}
+                                  {lag.latestOffset < 0 ? '无' : lag.latestOffset}
                                 </td>
                                 <td className="px-3 py-2 text-right font-mono text-sm text-blue-600 font-medium">
-                                  {current.toLocaleString()}
+                                  {lag.currentOffset < 0 ? '无' : lag.currentOffset}
                                 </td>
                                 <td className="px-3 py-2 text-right">
                                   <div title="未消费的实际消息条数">
                                     <Badge className={`${getLagSeverity(lag.lag)} font-medium text-xs`}>
-                                      {(lag.lag || 0).toLocaleString()} 条
+                                      {lag.lag.toLocaleString()} 条
                                     </Badge>
                                   </div>
-                                  {latest - current !== (lag.lag || 0) && latest - current > 0 && (
-                                      <div className="text-[10px] text-gray-400 mt-0.5" title="Offset差值，因消息清理后ID不连续，与实际待消费数不同">
-                                        offset差: {(latest - current).toLocaleString()}
-                                      </div>
-                                  )}
                                 </td>
                                 <td className="px-3 py-2">
                                   <div className="space-y-1">
@@ -928,33 +845,23 @@ function ConsumerGroupDetailContent() {
                                           {/* 已消费部分 */}
                                           <div
                                               className="h-full bg-blue-500 rounded-full"
-                                              style={{ width: `${progressPct}%` }}
+                                              style={{ width: `${lag.consumedPercentage}%` }}
                                           />
                                         </div>
-                                        {/* 初始水位标记线 */}
-                                        {watermark > 0 && watermarkPct > 0.5 && watermarkPct < 99.5 && (
-                                            <div
-                                                className="absolute top-[-2px] w-0.5 h-3 bg-orange-500"
-                                                style={{ left: `${watermarkPct}%` }}
-                                                title={`初始水位: ${watermark.toLocaleString()}`}
-                                            />
-                                        )}
                                       </div>
-                                      <span className="text-xs font-medium text-gray-700 w-14 text-right">{progressPct.toFixed(4)}%</span>
+                                      <span className="text-xs font-medium text-gray-700 w-14 text-right">{lag.consumedPercentage.toFixed(4)}%</span>
                                     </div>
                                     {watermark > 0 && (
                                         <div className="flex items-center gap-1 text-[10px] text-orange-600">
                                           <div className="w-2 h-0.5 bg-orange-500 rounded" />
-                                          <span>水位: {watermark.toLocaleString()}</span>
+                                          <span>水位: {watermark}</span>
                                         </div>
                                     )}
                                   </div>
                                 </td>
                                 <td className="px-3 py-2 text-right text-xs text-gray-700">
-                                  <div>{(lag.totalMessageCount || 0).toLocaleString()} 条</div>
-                                  {lag.partitionSizeBytes !== undefined && (
-                                      <div className="text-gray-500">{formatBytes(lag.partitionSizeBytes)}</div>
-                                  )}
+                                  <div>{lag.totalMessageCount.toLocaleString()} 条</div>
+                                  <div className="text-gray-500">{formatBytes(lag.partitionSizeBytes)}</div>
                                 </td>
                               </tr>
                           );

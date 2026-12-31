@@ -152,7 +152,7 @@ export function PartitionStatsGrid({ partitionStats, partitionLags = [], classNa
         const lag = partitionLags.find(l => l.partition === stats.partition);
         return (
           <PartitionStatsCard
-            key={`${stats.topic}-${stats.partition}`}
+            key={stats.partition}
             partitionStats={stats}
             partitionLag={lag}
           />

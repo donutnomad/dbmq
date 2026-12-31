@@ -224,8 +224,8 @@ export default function ProducerPage() {
                       >
                         <option value="">选择Topic...</option>
                         {topics.map((topic) => (
-                          <option key={topic.name || topic.topicName} value={topic.name || topic.topicName}>
-                            {topic.name || topic.topicName}
+                          <option key={topic.name} value={topic.name}>
+                            {topic.name}
                           </option>
                         ))}
                       </select>

@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { APIResponse, DashboardData, TopicMetrics, ConsumerGroupMetrics, Consumer, NewTopicRequest, Message, PartitionStats, ManualAssignment, CreateManualAssignmentRequest, ClusterInfo, ClusterMetricsDetail, BrokerInfo, DBMQStats, ResendMessagesRequest, ResendMessagesResponse, StaleProgress, DetachedProgress } from './types';
+import { APIResponse, DashboardData, TopicMetrics, ConsumerGroupMetrics, Consumer, NewTopicRequest, Message, ManualAssignment, CreateManualAssignmentRequest, ClusterInfo, ClusterMetricsDetail, BrokerInfo, DBMQStats, ResendMessagesRequest, ResendMessagesResponse, StaleProgress, DetachedProgress } from './types';
 import { apiConfig, getFullAPIURL } from '@/config/api.config';
 
 // 创建axios实例
@@ -59,12 +59,9 @@ export class DBMQAPIClient {
     throw new Error(response.data.error || 'Failed to fetch dashboard data');
   }
 
-  // 获取所有Topics
-  static async getTopics(includePartitionStats = false): Promise<TopicMetrics[]> {
-    const url = includePartitionStats
-      ? '/topics?includePartitionStats=true'
-      : '/topics';
-    const response = await apiClient.get<APIResponse<TopicMetrics[]>>(url);
+  // 获取所有Topics，不含分区明细
+  static async getTopics(): Promise<TopicMetrics[]> {
+    const response = await apiClient.get<APIResponse<TopicMetrics[]>>('/topics');
     if (response.data.success && response.data.data) {
       return response.data.data;
     }
@@ -128,30 +125,11 @@ export class DBMQAPIClient {
 
   // 获取单个消费组信息
   static async getConsumerGroup(groupId: string): Promise<ConsumerGroupMetrics> {
-    try {
-      // 获取基本信息
-      const response = await apiClient.get<APIResponse<ConsumerGroupMetrics>>(`/consumer-groups/${encodeURIComponent(groupId)}`);
-      if (!response.data.success || !response.data.data) {
-        throw new Error(response.data.error || 'Failed to fetch consumer group');
-      }
-
-      const groupData = response.data.data;
-
-      // 获取扩展信息（如果有）
-      try {
-        const extendedResponse = await apiClient.get<APIResponse<any>>(`/consumer-groups/${encodeURIComponent(groupId)}/extended`);
-        if (extendedResponse.data.success && extendedResponse.data.data) {
-          Object.assign(groupData, extendedResponse.data.data);
-        }
-      } catch (extErr) {
-        console.warn('Extended consumer group API not available:', extErr);
-      }
-
-      return groupData;
-    } catch (err) {
-      console.error('Error fetching consumer group details:', err);
-      throw err;
+    const response = await apiClient.get<APIResponse<ConsumerGroupMetrics>>(`/consumer-groups/${encodeURIComponent(groupId)}`);
+    if (response.data.success && response.data.data) {
+      return response.data.data;
     }
+    throw new Error(response.data.error || 'Failed to fetch consumer group');
   }
 
   // 触发消费组 rebalance
@@ -222,40 +200,11 @@ export class DBMQAPIClient {
     // }
   }
 
-  // 获取分区统计信息
-  static async getPartitionStats(topicName: string, partitionId: number): Promise<PartitionStats> {
-    const response = await apiClient.get<APIResponse<PartitionStats>>(
-      `/topics/${encodeURIComponent(topicName)}/partitions/${partitionId}/stats`
-    );
-    if (response.data.success && response.data.data) {
-      return response.data.data;
-    }
-    throw new Error(response.data.error || 'Failed to fetch partition stats');
-  }
-
-  // 健康检查
-  static async healthCheck(): Promise<Record<string, unknown>> {
-    const response = await apiClient.get<APIResponse>('/health');
-    if (response.data.success && response.data.data) {
-      return response.data.data as Record<string, unknown>;
-    }
-    throw new Error(response.data.error || 'Health check failed');
-  }
-
   // 获取手动分配列表
   static async getManualAssignments(groupId: string): Promise<ManualAssignment[]> {
     const response = await apiClient.get<APIResponse<ManualAssignment[]>>(
       `/manual-assignments?group_id=${encodeURIComponent(groupId)}`
     );
-    if (response.data.success && response.data.data) {
-      return response.data.data;
-    }
-    throw new Error(response.data.error || 'Failed to fetch manual assignments');
-  }
-
-  // 获取全部手动分配列表
-  static async getAllManualAssignments(): Promise<ManualAssignment[]> {
-    const response = await apiClient.get<APIResponse<ManualAssignment[]>>('/manual-assignments');
     if (response.data.success && response.data.data) {
       return response.data.data;
     }
@@ -313,15 +262,6 @@ export class DBMQAPIClient {
       return response.data.data;
     }
     throw new Error(response.data.error || 'Failed to fetch DBMQ stats');
-  }
-
-  // 获取 Topic 指标
-  static async getTopicMetrics(topicName: string): Promise<TopicMetrics> {
-    const response = await apiClient.get<APIResponse<TopicMetrics>>(`/topics/${encodeURIComponent(topicName)}/metrics`);
-    if (response.data.success && response.data.data) {
-      return response.data.data;
-    }
-    throw new Error(response.data.error || 'Failed to fetch topic metrics');
   }
 
   // 获取消费严重滞后的进度列表

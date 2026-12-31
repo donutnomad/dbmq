@@ -6,36 +6,20 @@ export interface APIResponse<T = unknown> {
   message?: string;
 }
 
-// Topic相关类型
+// 以下类型与后端 dbmqapi/types.go 的 JSON 一一对应，增删字段时两边一起改
+
+// Topic
 export interface TopicMetrics {
-  name?: string;
-  topicName?: string;
-  partitionCount?: number;
-  partitions?: PartitionInfo[];
-  messageCount?: number;
-  status?: string;
-  bytesIn?: number;
-  bytesOut?: number;
-  messagesIn?: number;
-  messagesOut?: number;
-  description?: string;
-  createdAt?: string;
-  sizeBytes?: number;
-  // 新增：分区级别的统计信息
-  partitionStats?: PartitionStats[];
+  name: string;
+  partitionCount: number;
+  messageCount: number;
+  sizeBytes: number;
+  createdAt: string;
+  partitionStats?: PartitionStats[]; // 仅查询单个 Topic 时返回
 }
 
-// 分区信息类型
-export interface PartitionInfo {
-  partition: number;
-  leader?: number;
-  replicas?: number[];
-  isr?: number[];
-}
-
-// 分区统计信息
+// 分区统计信息，没有消息时 firstMessageId 与 lastMessageId 为 -1
 export interface PartitionStats {
-  topic: string;
   partition: number;
   firstMessageId: number;
   lastMessageId: number;
@@ -45,91 +29,61 @@ export interface PartitionStats {
   updatedAt?: string;
 }
 
-// 分区延迟信息
+// 消费组在一个分区的进度与积压
 export interface PartitionLag {
-  topic?: string;
-  partition?: number;
-  currentOffset?: number;
-  latestOffset?: number;
-  lag?: number;
-  updatedAt?: string;
-  metadata?: string;
-  generationId?: number;
-  // 新增：分区级别的详细信息
-  firstMessageId?: number;
-  lastMessageId?: number;
-  totalMessageCount?: number;
-  partitionSizeBytes?: number;
-  consumedMessages?: number;
-  remainingMessages?: number;
-  consumedPercentage: number;
-  // 新增：初始水位线信息
-  initialTopicWatermark?: number | null;
-}
-
-// 分区分配信息
-export interface PartitionAssignmentInfo {
   topic: string;
   partition: number;
+  currentOffset: number; // 没有进度时为 -1
+  latestOffset: number; // 没有消息时为 -1
+  lag: number;
+  firstMessageId: number;
+  lastMessageId: number;
+  totalMessageCount: number;
+  partitionSizeBytes: number;
+  consumedMessages: number;
+  remainingMessages: number;
+  consumedPercentage: number;
+  initialTopicWatermark: number;
+  metadata?: string;
+  generationId?: number;
+  updatedAt?: string;
 }
 
-// 消费组相关类型
+// 消费组
 export interface ConsumerGroupMetrics {
-  groupId?: string;
-  name?: string;
-  state?: string;
-  status?: string;
-  memberCount?: number;
-  members?: GroupMember[];
-  lag?: number;
-  totalLag?: number;
-  generationId?: string | number;
-  assignedTopics?: string[];
-  partitionLags?: PartitionLag[];
-  coordinator?: string;
+  groupId: string;
+  state: 'Active' | 'Dead';
+  memberCount: number; // 在线成员数
+  totalLag: number;
+  partitionLags: PartitionLag[]; // 列表接口返回空数组
+  members?: GroupMember[]; // 列表接口不返回
+  generationId?: number;
   lastActivity?: string;
-  createdAt?: number;
 }
 
-export interface Assignment {
-  Topic: string;
-  Partition: number;
-}
-
-// 消费组成员类型
+// 消费组成员
 export interface GroupMember {
   memberId: string;
-  clientId?: string;
-  host?: string;
-  assignment?: Assignment[]; // 更新为对象格式：{"topic": [partitions...]}
-  lastHeartbeat?: string;
-  subscribedTopics?: string[];
-  offline?: boolean;
+  clientId: string;
+  generationId: number;
+  offline: boolean;
+  lastHeartbeat: string;
   offlineAt?: string;
-  status?: 'online' | 'offline' | 'timeout';
-  generationId?: number;
+  subscribedTopics?: string[];
+  assignment: Record<string, number[]>;
+  status: 'online' | 'offline' | 'timeout';
 }
 
-export interface Consumer {
+export interface Consumer extends GroupMember {
   groupId: string;
-  memberId: string;
-  clientId?: string;
-  host?: string;
-  generationId?: number;
-  offline?: boolean;
-  lastHeartbeat?: string;
-  offlineAt?: string;
-  subscribedTopics?: string[];
-  assignment?: Record<string, number[]>;
-  status?: 'online' | 'offline' | 'timeout' | string;
 }
 
 // 仪表板数据类型
 export interface DashboardData {
   topics: TopicMetrics[];
   consumerGroups: ConsumerGroupMetrics[];
-  stats?: DBMQStats;
-  manualAssignments?: ManualAssignment[];
+  stats: DBMQStats;
+  manualAssignments: ManualAssignment[];
   system: {
     uptime: number;
     version: string;
@@ -137,25 +91,17 @@ export interface DashboardData {
   timestamp: string;
 }
 
-// 集群指标类型
-export interface ClusterMetrics {
-  brokerId?: string;
-  topicCount?: number;
-  partitionCount?: number;
-  messageCount?: number;
-}
-
 // 消息类型
 export interface Message {
-  id: string;
+  id: number;
   topic: string;
   partition: number;
   offset: number;
-  key?: string;
+  key: string;
   value: string;
   timestamp: string;
   size: number;
-  headers?: Record<string, string>;
+  headers: Record<string, string> | null;
 }
 
 // Topic创建请求类型
@@ -165,19 +111,6 @@ export interface NewTopicRequest {
   config?: {
     retention_ms?: number;
   };
-}
-
-// 系统信息类型
-export interface SystemInfo {
-  uptime: number;
-  version: string;
-  timestamp: string;
-}
-
-export interface SystemMetrics {
-  uptime: number;
-  version: string;
-  load: number;
 }
 
 // 集群相关类型

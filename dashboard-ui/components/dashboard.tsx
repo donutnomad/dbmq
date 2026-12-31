@@ -38,8 +38,8 @@ export function Dashboard() {
     try {
       const dashboardData = await DBMQAPIClient.getDashboardData();
       setData(dashboardData);
-      setDbmqStats(dashboardData.stats || null);
-      setManualAssignments(dashboardData.manualAssignments || []);
+      setDbmqStats(dashboardData.stats);
+      setManualAssignments(dashboardData.manualAssignments);
       setError(null);
       setLastUpdate(new Date());
     } catch (err) {
@@ -296,7 +296,7 @@ function TopicsList({ topics }: { topics: TopicMetrics[] }) {
               </tr>
             ) : (
               topics.map((topic) => {
-                const topicName = topic.name || topic.topicName || '--';
+                const topicName = topic.name;
                 return (
                   <tr key={topicName} className="hover:bg-gray-50 transition-colors group">
                     <td className="px-4 py-2 whitespace-nowrap">
@@ -314,7 +314,7 @@ function TopicsList({ topics }: { topics: TopicMetrics[] }) {
                         href={`/topics/?name=${encodeURIComponent(topicName)}`}
                         className="block w-full h-full"
                       >
-                        {topic.partitionCount || topic.partitions?.length || '--'}
+                        {topic.partitionCount}
                       </Link>
                     </td>
                     <td className="px-4 py-2 whitespace-nowrap text-xs text-gray-600">
@@ -322,7 +322,7 @@ function TopicsList({ topics }: { topics: TopicMetrics[] }) {
                         href={`/topics/?name=${encodeURIComponent(topicName)}`}
                         className="block w-full h-full"
                       >
-                        {formatNumber(topic.messageCount || 0)}
+                        {formatNumber(topic.messageCount)}
                       </Link>
                     </td>
                   </tr>
@@ -347,7 +347,7 @@ function ConsumerGroupsList({
   const [manualOnly, setManualOnly] = useState(false);
   const manualGroupIds = new Set(manualAssignments.map(item => item.group_id));
   const visibleGroups = manualOnly
-    ? consumerGroups.filter(group => manualGroupIds.has(group.groupId || group.name || ''))
+    ? consumerGroups.filter(group => manualGroupIds.has(group.groupId))
     : consumerGroups;
 
   return (
@@ -398,15 +398,9 @@ function ConsumerGroupsList({
                 </td>
               </tr>
             ) : (
-              [...visibleGroups].sort((a, b) => {
-                const stateA = a.state || a.status || '';
-                const stateB = b.state || b.status || '';
-                const isDeadA = stateA === 'Dead' ? 1 : 0;
-                const isDeadB = stateB === 'Dead' ? 1 : 0;
-                return isDeadA - isDeadB;
-              }).map((group) => {
-                const groupId = group.groupId || group.name || '--';
-                const isDead = (group.state || group.status || '') === 'Dead';
+              [...visibleGroups].sort((a, b) => Number(a.state === 'Dead') - Number(b.state === 'Dead')).map((group) => {
+                const groupId = group.groupId;
+                const isDead = group.state === 'Dead';
                 const hasManualAssignment = manualGroupIds.has(groupId);
                 return (
                   <tr
@@ -435,7 +429,7 @@ function ConsumerGroupsList({
                         href={`/consumer-groups/?id=${encodeURIComponent(groupId)}`}
                         className="block w-full h-full"
                       >
-                        {group.memberCount || group.members?.length || 0}
+                        {group.memberCount}
                       </Link>
                     </td>
                     <td className={`px-4 py-2 whitespace-nowrap text-xs ${isDead ? 'text-gray-400' : 'text-gray-600'}`}>
@@ -443,7 +437,7 @@ function ConsumerGroupsList({
                         href={`/consumer-groups/?id=${encodeURIComponent(groupId)}`}
                         className="block w-full h-full"
                       >
-                        {formatNumber(group.totalLag ?? group.lag ?? 0)}
+                        {formatNumber(group.totalLag)}
                       </Link>
                     </td>
                   </tr>
